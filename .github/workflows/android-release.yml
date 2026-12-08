@@ -1,0 +1,87 @@
+name: Android Release
+
+on:
+  push:
+    tags:
+      - "v*-android.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  release-apk:
+    name: Build and publish signed Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: npm ci
+      - run: npm run plugins:setup
+      - run: npm run build
+      - run: node scripts/build-server.mjs
+      - name: Install Android native packaging tools
+        run: sudo apt-get update && sudo apt-get install -y binutils libarchive-tools patchelf
+      - name: Install pinned Android NDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+      - name: Install pinned Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1; fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install 1.99.1 --profile minimal --target aarch64-linux-android
+      - run: python3 android/prepare.py
+      - name: Decode release keystore (if configured)
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.LH_ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > /tmp/learnharness-release.jks
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Assemble release APK
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          LH_KEYSTORE_PATH: /tmp/learnharness-release.jks
+          LH_KEYSTORE_PASSWORD: ${{ secrets.LH_ANDROID_KEYSTORE_PASSWORD }}
+          LH_KEY_ALIAS: ${{ secrets.LH_ANDROID_KEY_ALIAS }}
+          LH_KEY_PASSWORD: ${{ secrets.LH_ANDROID_KEY_PASSWORD }}
+        run: android/gradlew -p android testDebugUnitTest assembleRelease lintRelease
+      - name: Assemble debug APK fallback (when signing secrets are unset)
+        if: steps.signing.outputs.signed != 'true'
+        run: android/gradlew -p android testDebugUnitTest assembleDebug lintDebug
+      - name: Verify APK
+        run: |
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            apk=android/app/build/outputs/apk/release/app-release.apk
+          else
+            apk=android/app/build/outputs/apk/debug/app-debug.apk
+          fi
+          test "$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id "$apk")" = "ai.learnharness.android"
+          python3 android/verify_apk.py --application-id ai.learnharness.android "$apk"
+          python3 -m unittest android.tests.test_verify_apk
+          echo "APK_PATH=$apk" >> "$GITHUB_ENV"
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: learnharness-android-apk
+          path: ${{ env.APK_PATH }}
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.APK_PATH }}
+          generate_release_notes: true

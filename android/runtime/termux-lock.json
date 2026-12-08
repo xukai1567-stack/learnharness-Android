@@ -1,0 +1,57 @@
+{
+  "nodejs": {
+    "Version": "26.14.0",
+    "Filename": "pool/main/n/nodejs/nodejs_26.14.0_aarch64.deb",
+    "SHA256": "04d8939b6fc4ff3d7c42d46c9700a214813e51e1385451eb2d52725bf269618c"
+  },
+  "libc++": {
+    "Version": "30",
+    "Filename": "pool/main/libc/libc++/libc++_30_aarch64.deb",
+    "SHA256": "53d0b84a7ba7459024257cb94d5b136fe13ef858567f65a8064b35950799f2ca"
+  },
+  "openssl": {
+    "Version": "1:3.6.5",
+    "Filename": "pool/main/o/openssl/openssl_1:3.6.5_aarch64.deb",
+    "SHA256": "a2fb7856875e63ef6b90442752e05974813372c3ca86d2513a78ea43c67a0f8b"
+  },
+  "ca-certificates": {
+    "Version": "1:2026.12.03",
+    "Filename": "pool/main/c/ca-certificates/ca-certificates_1:2026.12.03_all.deb",
+    "SHA256": "88f0589eed0543064cf74b3c327e5dfe17a83dd00081e285c778872fddce7540"
+  },
+  "zlib": {
+    "Version": "1.4",
+    "Filename": "pool/main/z/zlib/zlib_1.4_aarch64.deb",
+    "SHA256": "e3027565ae50bcd8ba5113c988b589754ae192c9cc3e6afbe3e4ed7c06b2598e"
+  },
+  "c-ares": {
+    "Version": "1.34.9",
+    "Filename": "pool/main/c/c-ares/c-ares_1.34.9_aarch64.deb",
+    "SHA256": "623d84855e176f3f2a415d24c0e1d2f529356f4b5439bb3313e6d7ff0da4585c"
+  },
+  "resolv-conf": {
+    "Version": "1.3-1",
+    "Filename": "pool/main/r/resolv-conf/resolv-conf_1.3-1_all.deb",
+    "SHA256": "0305ab0dfde3fdc5adafb673f4b920d20f4532a19cbfa9981429e2428601e974"
+  },
+  "libicu": {
+    "Version": "79.1",
+    "Filename": "pool/main/libi/libicu/libicu_79.1_aarch64.deb",
+    "SHA256": "83c980a010e957738e3567127801d66a1b9bd7e404a4fda98788048ee57d606c"
+  },
+  "libsqlite": {
+    "Version": "3.54.1-2",
+    "Filename": "pool/main/libs/libsqlite/libsqlite_3.54.1-2_aarch64.deb",
+    "SHA256": "3f6368dbaa1faf4d6edf2844f6312d5eea25ebf1aea5912bd5cf622f7cb0083c"
+  },
+  "libffi": {
+    "Version": "3.8.3",
+    "Filename": "pool/main/libf/libffi/libffi_3.8.3_aarch64.deb",
+    "SHA256": "b02d4d1ce52c70c621f2c550d4b79b465b5ab4b89a0f29719657ccef946de73b"
+  },
+  "termux-licenses": {
+    "Version": "2.2",
+    "Filename": "pool/main/t/termux-licenses/termux-licenses_2.2_all.deb",
+    "SHA256": "a3265cd1cf7d04754f2fb683eaf5b21918263792fd714457127900c1d6d9bcd9"
+  }
+}

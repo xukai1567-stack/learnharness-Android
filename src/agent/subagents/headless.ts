@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { PDFPageProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { pdfWasmDir, standardFontsDir } from "./pdf-ops";
 import { svgImageSource } from "../../../lib/svg-image-source";
+import { runAndroidDemo } from "./android-demo.ts";
 
 /**
  * Verification engines for sub-agents: demos use the app's own Electron
@@ -366,6 +367,9 @@ export async function loadIsolatedPage(page: IsolatedPage, html: string): Promis
 // ─── Demo execution ──────────────────────────────────────────────────────────
 
 async function runDemo(html: string, opts: RunDemoOptions = {}): Promise<DemoRunResult> {
+	if (process.platform === "android" && process.env.LH_ANDROID_DEMO_SOCKET) {
+		return runAndroidDemo(process.env.LH_ANDROID_DEMO_SOCKET, html, opts);
+	}
 	return withBrowserPage(page => runDemoOnPage(page, html, opts));
 }
 
@@ -676,11 +680,13 @@ async function renderPdfPages(
 
 export const realHeadless: HeadlessApi = {
 	available() {
+		if (process.platform === "android" && process.env.LH_ANDROID_DEMO_SOCKET) return true;
 		// The helper binary exists by construction in the packaged app; in dev
 		// it resolves via the electron package. System Chrome widens coverage.
 		return browserServiceBinary() !== null || resolveChromeExecutablePath() !== null;
 	},
 	unavailableReason() {
+		if (process.platform === "android" && process.env.LH_ANDROID_DEMO_SOCKET) return null;
 		return browserServiceBinary() === null && resolveChromeExecutablePath() === null ? NO_CHROME_MESSAGE : null;
 	},
 	runDemo,

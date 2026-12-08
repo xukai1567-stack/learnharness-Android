@@ -22,6 +22,22 @@ export function slugFilename(title: string): string {
 /** Save text (or bytes) as a downloaded file. The blob URL is revoked right
  *  after the click — Chromium keeps the download alive past the revoke. */
 export function downloadFile(name: string, content: string | Uint8Array<ArrayBuffer>, mime: string): void {
+	const win = window as Window & {
+		lhAndroidSaveText?: (name: string, text: string, mime: string) => void;
+		lhAndroidSaveBase64?: (name: string, base64: string, mime: string) => void;
+	};
+	if (typeof content === "string" && win.lhAndroidSaveText) {
+		win.lhAndroidSaveText(name, content, mime);
+		return;
+	}
+	if (content instanceof Uint8Array && win.lhAndroidSaveBase64) {
+		let binary = "";
+		for (let i = 0; i < content.length; i += 8192) {
+			binary += String.fromCharCode(...content.subarray(i, i + 8192));
+		}
+		win.lhAndroidSaveBase64(name, btoa(binary), mime);
+		return;
+	}
 	const blob = new Blob([content], { type: mime });
 	const url = URL.createObjectURL(blob);
 	const a = document.createElement("a");

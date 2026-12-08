@@ -34,6 +34,48 @@ jobs:
       - run: python3 -B -m unittest discover -s tests/skills -v
       - run: npm run lint
 
+  android:
+    name: Android debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: npm ci
+      - run: npm run plugins:setup
+      - run: npm run build
+      - run: node scripts/build-server.mjs
+      - name: Install Android native packaging tools
+        run: sudo apt-get update && sudo apt-get install -y binutils libarchive-tools patchelf
+      - name: Install pinned Android NDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+      - name: Install pinned Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1; fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install 1.99.1 --profile minimal --target aarch64-linux-android
+      - run: python3 android/prepare.py
+      - run: android/gradlew -p android testDebugUnitTest assembleDebug lintDebug
+      - name: Verify package identity and native payload
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          test "$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id "$apk")" = "ai.learnharness.android"
+          python3 android/verify_apk.py --application-id ai.learnharness.android "$apk"
+          python3 -m unittest android.tests.test_verify_apk
+      - name: Upload Android debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: learnharness-android-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
   standalone:
     name: Standalone (${{ matrix.platform }})
     strategy:
