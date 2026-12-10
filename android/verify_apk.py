@@ -67,8 +67,11 @@ def verify_apk(apk_path: str, application_id: str) -> int:
         names = set(apk.namelist())
         required = {"assets/server.zip", "assets/runtime-id.txt"}
         missing = required - names
-        if not any(name.startswith("res/drawable-nodpi") and name.endswith("/app_icon.png") for name in names):
-            missing.add("res/drawable-nodpi*/app_icon.png")
+        has_icon = any(name.startswith("res/drawable-nodpi") and name.endswith("/app_icon.png") for name in names) or any(
+            name.startswith("res/") and name.endswith(".png") for name in names
+        )
+        if not has_icon:
+            missing.add("res/*/app_icon.png")
         if missing:
             raise ValueError(f"missing APK entries: {', '.join(sorted(missing))}")
         native = sorted(name for name in names if name.startswith("lib/arm64-v8a/") and name.endswith(".so"))

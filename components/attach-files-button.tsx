@@ -134,13 +134,16 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 	const chooseFolder = async () => {
 		if (choosingFolder.current) return;
 		const editor = editorRef.current;
-		const choose = window.lh?.chooseAttachmentFolder;
+		const androidPickFolder = (window as Window & { lhAndroidPickFolder?: () => Promise<string | null> }).lhAndroidPickFolder;
+		const choose = window.lh?.chooseAttachmentFolder ?? (android ? androidPickFolder : undefined);
 		setOpen(false);
 		setNotice("");
 		if (!choose) { setNotice(BROWSER_NOTICE); return; }
 		choosingFolder.current = true;
+		if (android) setNotice("Importing folder…");
 		try {
 			const chosen = await choose();
+			setNotice("");
 			if (chosen === null) return; // Native cancellation leaves the draft intact.
 			const path = directoryReferencePath(chosen);
 			if (editor?.isConnected && editor === editorRef.current) editor.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: [path] }));
@@ -210,19 +213,19 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 					}
 				}}
 			/>
-			<Hint label={desktop ? "Attach files or a folder" : android ? "Attach files" : BROWSER_NOTICE}>
+			<Hint label={canAttach ? "Attach files or a folder" : BROWSER_NOTICE}>
 				<button
 					ref={buttonRef}
 					type="button"
 					aria-label="Attach files"
 					aria-disabled={!canAttach || uploading}
-					aria-haspopup={desktop ? "menu" : undefined}
-					aria-expanded={desktop ? open : undefined}
+					aria-haspopup="menu"
+					aria-expanded={open}
 					data-testid="attach-files"
 					onClick={() => {
-						if (uploading) return;
-						if (desktop) { setNotice(""); setOpen(!open); }
-						else if (android) { setNotice(""); pickerRef.current?.click(); }
+						if (uploading || !canAttach) return;
+						setNotice("");
+						setOpen(!open);
 					}}
 					className="flex size-10 shrink-0 items-center justify-center rounded-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground aria-disabled:cursor-default aria-disabled:opacity-40 aria-disabled:hover:bg-transparent aria-disabled:hover:text-muted-foreground"
 				>

@@ -5,6 +5,7 @@ import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.util.Base64;
@@ -22,8 +23,10 @@ import org.json.*;
 
 public class MainActivity extends Activity {
     private static final String TAG = "LearnHarness";
+    static final String EXTRA_OPEN_OPS = "ai.learnharness.android.OPEN_OPS";
     private WebView web;
     private TextView status;
+    private TextView opsHandle;
     private FrameLayout root;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ValueCallback<Uri[]> fileCallback;
@@ -31,6 +34,7 @@ public class MainActivity extends Activity {
     private PermissionRequest audioRequest;
     private String exportPath;
     private int exportPickerRequest;
+    private String pendingFolderReqId;
     private boolean loaded;
     private static final int MAX_EXPORT = 25 * 1024 * 1024;
     private static final long MAX_STREAM_EXPORT = 512L * 1024 * 1024;
@@ -39,6 +43,7 @@ public class MainActivity extends Activity {
     private static final int REQ_RECORD_AUDIO = 2;
     private static final int REQ_CREATE_DOCUMENT = 3;
     private static final int REQ_POST_NOTIFICATIONS = 4;
+    private static final int REQ_OPEN_TREE = 5;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -56,20 +61,126 @@ public class MainActivity extends Activity {
         });
         setContentView(root);
         status = new TextView(this);
-        status.setText("Starting LearnHarness…\n\nThe first launch unpacks the app on your device.");
+        status.setText("正在启动 LearnHarness…\n\n首次启动会解压本地运行环境。");
         status.setTextColor(Color.rgb(230, 230, 230));
         status.setGravity(Gravity.CENTER);
         status.setPadding(48, 48, 48, 48);
         root.addView(status, new FrameLayout.LayoutParams(-1, -1));
+        attachOpsHandle();
         requestNotificationPermissionIfNeeded();
         startForegroundService(new Intent(this, RuntimeService.class));
         handler.post(this::awaitRuntime);
+        if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_OPEN_OPS, false)) {
+            handler.post(this::openOpsPanel);
+        }
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, () -> {
             if (web == null) { moveTaskToBack(true); return; }
             web.evaluateJavascript("(() => { const layer = [...document.querySelectorAll('[data-lh-menu], [role=dialog], [role=menu], [data-testid=chain-table-overlay]')].filter(e=>e.getBoundingClientRect().width>0).at(-1); if(layer) { layer.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})); return true; } const sidebar = document.querySelector('.lh-sidebar'); if(sidebar && getComputedStyle(sidebar).position === 'fixed' && sidebar.getAttribute('aria-hidden') === 'false') { sidebar.querySelector('[aria-label=\"Close sidebar\"]')?.click(); return true; } return false; })()", consumed -> {
                 if (!"true".equals(consumed)) { if (web.canGoBack()) web.goBack(); else moveTaskToBack(true); }
             });
         });
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getBooleanExtra(EXTRA_OPEN_OPS, false)) {
+            handler.post(this::openOpsPanel);
+        }
+    }
+
+    private void attachOpsHandle() {
+        float density = getResources().getDisplayMetrics().density;
+        int size = Math.round(38 * density);
+        int margin = Math.round(10 * density);
+        opsHandle = new TextView(this);
+        opsHandle.setText("⚙");
+        opsHandle.setTextColor(Color.argb(220, 240, 240, 240));
+        opsHandle.setTextSize(16f);
+        opsHandle.setGravity(Gravity.CENTER);
+        opsHandle.setContentDescription("LearnHarness 运维面板");
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(Color.argb(140, 38, 38, 42));
+        bg.setStroke(Math.max(1, Math.round(density)), Color.argb(90, 255, 255, 255));
+        opsHandle.setBackground(bg);
+        opsHandle.setAlpha(0.55f);
+        opsHandle.setElevation(8 * density);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size);
+        lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        lp.setMargins(margin, margin, margin, margin);
+        opsHandle.setVisibility(OpsPanel.isFloatingHandleVisible(this) ? View.VISIBLE : View.GONE);
+        opsHandle.setOnTouchListener(new View.OnTouchListener() {
+            private float downRawX, downRawY, startX, startY;
+            private boolean dragged;
+            private final int slop = ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
+
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downRawX = event.getRawX();
+                        downRawY = event.getRawY();
+                        startX = v.getX();
+                        startY = v.getY();
+                        dragged = false;
+                        v.setAlpha(0.95f);
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = event.getRawX() - downRawX;
+                        float dy = event.getRawY() - downRawY;
+                        if (Math.hypot(dx, dy) > slop) dragged = true;
+                        if (dragged) {
+                            int maxX = Math.max(0, root.getWidth() - root.getPaddingLeft() - root.getPaddingRight() - v.getWidth());
+                            int maxY = Math.max(0, root.getHeight() - root.getPaddingTop() - root.getPaddingBottom() - v.getHeight());
+                            v.setX(Math.max(0, Math.min(maxX, startX + dx)));
+                            v.setY(Math.max(0, Math.min(maxY, startY + dy)));
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        v.setAlpha(0.55f);
+                        if (!dragged && event.getActionMasked() == MotionEvent.ACTION_UP) {
+                            openOpsPanel();
+                        } else if (dragged) {
+                            int contentW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
+                            float targetX = (v.getX() + v.getWidth() / 2f < contentW / 2f)
+                                ? margin : Math.max(margin, contentW - v.getWidth() - margin);
+                            v.animate().x(targetX).setDuration(160).start();
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+        root.addView(opsHandle, lp);
+    }
+
+    private void openOpsPanel() {
+        OpsPanel.show(this, new OpsPanel.Actions() {
+            @Override public void onRestartRuntime() { restartRuntime(); }
+            @Override public void onToggleFloatingHandle(boolean visible) {
+                if (opsHandle != null) opsHandle.setVisibility(visible ? View.VISIBLE : View.GONE);
+            }
+        });
+    }
+
+    private void restartRuntime() {
+        if (isFinishing() || isDestroyed()) return;
+        Toast.makeText(this, "正在重启本地服务…", Toast.LENGTH_SHORT).show();
+        handler.removeCallbacksAndMessages(null);
+        if (exportPort != null) { exportPort.close(); exportPort = null; }
+        if (web != null) { root.removeView(web); web.destroy(); web = null; }
+        loaded = false;
+        status.setText("正在重启本地服务…");
+        status.setVisibility(View.VISIBLE);
+        stopService(new Intent(this, RuntimeService.class));
+        handler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            startForegroundService(new Intent(this, RuntimeService.class));
+            handler.postDelayed(this::awaitRuntime, 350);
+        }, 400);
     }
 
     private void requestNotificationPermissionIfNeeded() {
@@ -87,7 +198,7 @@ public class MainActivity extends Activity {
         root.removeView(web);
         web.destroy();
         web = null;
-        status.setText("Starting LearnHarness…");
+        status.setText("正在启动 LearnHarness…");
         status.setVisibility(View.VISIBLE);
         startForegroundService(new Intent(this, RuntimeService.class));
         handler.postDelayed(this::awaitRuntime, 250);
@@ -101,10 +212,10 @@ public class MainActivity extends Activity {
     private void awaitRuntime() {
         if (isFinishing() || isDestroyed()) return;
         if (RuntimeService.failure != null) {
-            status.setText("LearnHarness could not start.\n\n" + RuntimeService.failure + "\n\nTap to retry.");
+            status.setText("LearnHarness 启动失败。\n\n" + RuntimeService.failure + "\n\n点击重试（或点右侧 ⚙ 查看日志）。");
             status.setOnClickListener(view -> {
                 status.setOnClickListener(null);
-                status.setText("Starting LearnHarness…");
+                status.setText("正在启动 LearnHarness…");
                 startForegroundService(new Intent(this, RuntimeService.class));
                 handler.postDelayed(this::awaitRuntime, 500);
             });
@@ -163,6 +274,10 @@ public class MainActivity extends Activity {
                                 return;
                             }
                             JSONObject payload = new JSONObject(raw);
+                            if ("pickFolder".equals(payload.optString("type"))) {
+                                launchFolderPicker(payload.optString("reqId"));
+                                return;
+                            }
                             String name = payload.getString("name");
                             String mime = payload.optString("mime", "application/octet-stream");
                             byte[] bytes;
@@ -173,7 +288,7 @@ public class MainActivity extends Activity {
                             }
                             saveDocument(name, mime, bytes);
                         } catch (JSONException | IllegalArgumentException error) {
-                            Toast.makeText(MainActivity.this, "Cannot export this file", Toast.LENGTH_LONG).show();
+                            Toast.makeText(MainActivity.this, "Cannot handle native bridge request", Toast.LENGTH_LONG).show();
                         }
                     }
                 });
@@ -183,8 +298,11 @@ public class MainActivity extends Activity {
                         + "if(e.data !== " + JSONObject.quote(nonce) + " || !e.ports[0]) return; "
                         + "window.removeEventListener('message', receive); "
                         + "const port=e.ports[0]; "
+                        + "const pending=new Map(); "
+                        + "port.onmessage=ev=>{ try{ const msg=JSON.parse(ev.data); if(msg.type==='folderResult'&&pending.has(msg.reqId)){ const cb=pending.get(msg.reqId); pending.delete(msg.reqId); if(msg.error) cb.reject(new Error(msg.error)); else cb.resolve(msg.path||null); } }catch{} }; "
                         + "window.lhAndroidSaveText=(name,text,mime)=>port.postMessage(JSON.stringify({name,text,mime})); "
                         + "window.lhAndroidSaveBase64=(name,base64,mime)=>port.postMessage(JSON.stringify({name,base64,mime})); "
+                        + "window.lhAndroidPickFolder=()=>new Promise((resolve,reject)=>{ const reqId=String(Date.now())+'-'+Math.random().toString(36).slice(2); pending.set(reqId,{resolve,reject}); port.postMessage(JSON.stringify({type:'pickFolder',reqId})); }); "
                         + "});",
                     ignored -> view.postWebMessage(new WebMessage(nonce, new WebMessagePort[]{ports[1]}), Uri.parse(RuntimeService.origin)));
             }
@@ -192,7 +310,7 @@ public class MainActivity extends Activity {
                 if (request.isForMainFrame()) {
                     Log.w(TAG, "Main frame load error: " + error.getErrorCode() + " " + error.getDescription());
                     status.setVisibility(View.VISIBLE);
-                    status.setText("The local page could not load. Tap to retry.");
+                    status.setText("本地页面加载失败，点击重试。");
                     status.setOnClickListener(v -> {
                         if (RuntimeService.ready) web.reload();
                         else {
@@ -279,7 +397,30 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(web, 0, new FrameLayout.LayoutParams(-1, -1));
+        if (opsHandle != null) opsHandle.bringToFront();
         web.loadUrl(RuntimeService.origin);
+    }
+
+    private void launchFolderPicker(String reqId) {
+        if (isFinishing() || isDestroyed()) { replyFolderResult(reqId, null, "Activity unavailable"); return; }
+        if (pendingFolderReqId != null) { replyFolderResult(reqId, null, "Another folder import is in progress"); return; }
+        pendingFolderReqId = reqId;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        try { startActivityForResult(intent, REQ_OPEN_TREE); }
+        catch (ActivityNotFoundException error) {
+            pendingFolderReqId = null;
+            replyFolderResult(reqId, null, "No folder picker app is installed");
+        }
+    }
+
+    private void replyFolderResult(String reqId, String path, String error) {
+        if (exportPort == null || reqId == null) return;
+        try {
+            JSONObject msg = new JSONObject().put("type", "folderResult").put("reqId", reqId);
+            if (path != null) msg.put("path", path);
+            if (error != null) msg.put("error", error);
+            exportPort.postMessage(new WebMessage(msg.toString()));
+        } catch (JSONException ignored) {}
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
@@ -311,6 +452,27 @@ public class MainActivity extends Activity {
             fileCallback.onReceiveValue(parseDocumentPickerResult(result, data));
             fileCallback = null;
         }
+        if (code == REQ_OPEN_TREE && pendingFolderReqId != null) {
+            final String reqId = pendingFolderReqId;
+            pendingFolderReqId = null;
+            if (result != RESULT_OK || data == null || data.getData() == null) {
+                replyFolderResult(reqId, null, null);
+                return;
+            }
+            final Uri treeUri = data.getData();
+            new Thread(() -> {
+                try {
+                    FolderImporter.Result imported = FolderImporter.importTree(this, treeUri);
+                    runOnUiThread(() -> {
+                        Toast.makeText(this, "已导入文件夹（" + imported.copiedFiles + " 个文件）", Toast.LENGTH_SHORT).show();
+                        replyFolderResult(reqId, imported.path, null);
+                    });
+                } catch (Exception error) {
+                    Log.e(TAG, "Folder import failed", error);
+                    runOnUiThread(() -> replyFolderResult(reqId, null, "导入文件夹失败，请重试"));
+                }
+            }, "learnharness-folder-import").start();
+        }
         if (code == exportPickerRequest && code == REQ_CREATE_DOCUMENT) {
             File staged = exportPath == null ? null : new File(exportPath);
             exportPath = null;
@@ -321,8 +483,8 @@ public class MainActivity extends Activity {
                     try (InputStream input = new FileInputStream(staged); OutputStream output = getContentResolver().openOutputStream(destination, "wt")) {
                         if (output == null) throw new IOException("No destination");
                         input.transferTo(output);
-                        runOnUiThread(() -> Toast.makeText(this, "File saved", Toast.LENGTH_SHORT).show());
-                    } catch (IOException error) { runOnUiThread(() -> Toast.makeText(this, "Could not save the file. Try exporting again.", Toast.LENGTH_LONG).show()); }
+                        runOnUiThread(() -> Toast.makeText(this, "文件已保存", Toast.LENGTH_SHORT).show());
+                    } catch (IOException error) { runOnUiThread(() -> Toast.makeText(this, "保存失败，请重试。", Toast.LENGTH_LONG).show()); }
                     finally { staged.delete(); }
                 }, "learnharness-save").start();
             } else if (staged != null) staged.delete();
@@ -371,7 +533,7 @@ public class MainActivity extends Activity {
         if (exportPort != null) { exportPort.close(); exportPort = null; }
         if (web != null) { root.removeView(web); web.destroy(); web = null; }
         loaded = false;
-        status.setText("LearnHarness is restoring this screen…");
+        status.setText("LearnHarness 正在恢复页面…");
         status.setVisibility(View.VISIBLE);
         if (!RuntimeService.ready) startForegroundService(new Intent(this, RuntimeService.class));
         handler.removeCallbacksAndMessages(null);

@@ -38,8 +38,11 @@ public class RuntimeService extends Service {
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel("runtime", "Learning sessions", NotificationManager.IMPORTANCE_LOW));
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        Intent opsIntent = new Intent(this, MainActivity.class).putExtra(MainActivity.EXTRA_OPEN_OPS, true);
+        PendingIntent openOps = PendingIntent.getActivity(this, 1, opsIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         startForeground(1, new Notification.Builder(this, "runtime").setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
-            .setContentTitle("LearnHarness").setContentText("Your learning server is running on this device")
+            .setContentTitle("LearnHarness").setContentText("本地学习服务运行中")
+            .addAction(new Notification.Action.Builder(null, "运维面板", openOps).build())
             .setContentIntent(open).setOngoing(true).build());
         new Thread(this::startRuntime, "learnharness-runtime").start();
     }
