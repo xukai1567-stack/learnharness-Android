@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import test from 'node:test';
 import { downloadFile } from '../components/artifacts/download.ts';
+import { sanitizeAttachmentFilename, saveAndroidAttachments } from '../src/server/android-attachments.ts';
 
-const { authorized } = createRequire(import.meta.url)('../android/runtime/entry.cjs');
+const { authorized, ensureBuiltinPlugins } = createRequire(import.meta.url)('../android/runtime/entry.cjs');
 test('Android local server requires its per-launch capability and exact host/origin', () => {
     const token = 'a'.repeat(64);
     const headers = { host: '127.0.0.1:49152', cookie: `other=value; lh_android=${token}`, origin: 'http://127.0.0.1:49152' };
@@ -39,5 +43,44 @@ test('Android binary artifact downloads encode bytes as base64 for the native pi
     } finally {
         if (previous) Object.defineProperty(globalThis, 'window', previous);
         else Reflect.deleteProperty(globalThis, 'window');
+    }
+});
+
+test('Android session attachments sanitize filenames and persist into profile/imports', async () => {
+    assert.equal(sanitizeAttachmentFilename('../数学笔记/微积分.pdf'), '微积分.pdf');
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-attach-'));
+    try {
+        const file = new File(['hello notes'], '微积分.md', { type: 'text/markdown' });
+        const paths = await saveAndroidAttachments([file], tmpHome);
+        assert.equal(paths.length, 1);
+        assert.equal(paths[0], path.join(tmpHome, 'imports', '微积分.md'));
+        assert.equal(fs.readFileSync(paths[0]!, 'utf8'), 'hello notes');
+    } finally {
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+});
+
+test('Android built-in plugins auto-install and enable once while respecting user disable', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-builtin-'));
+    try {
+        const serverDir = path.join(tmp, 'server');
+        const dataDir = path.join(tmp, 'data');
+        const srcDist = path.join(serverDir, 'builtin-plugins', 'zh-cn-ui', 'dist');
+        fs.mkdirSync(srcDist, { recursive: true });
+        fs.writeFileSync(path.join(srcDist, 'manifest.json'), JSON.stringify({ id: 'zh-cn-ui', version: '1.1.0' }));
+        ensureBuiltinPlugins(dataDir, serverDir);
+        assert.equal(fs.existsSync(path.join(dataDir, 'plugins', 'zh-cn-ui', 'dist', 'manifest.json')), true);
+        const state1 = JSON.parse(fs.readFileSync(path.join(dataDir, 'plugins-state.json'), 'utf8'));
+        assert.equal(state1.communityEnabled, true);
+        assert.equal(state1.enabled['zh-cn-ui'], true);
+
+        // User explicitly disables it -> must NOT be re-enabled on next boot.
+        state1.enabled['zh-cn-ui'] = false;
+        fs.writeFileSync(path.join(dataDir, 'plugins-state.json'), JSON.stringify(state1));
+        ensureBuiltinPlugins(dataDir, serverDir);
+        const state2 = JSON.parse(fs.readFileSync(path.join(dataDir, 'plugins-state.json'), 'utf8'));
+        assert.equal(state2.enabled['zh-cn-ui'], false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
     }
 });

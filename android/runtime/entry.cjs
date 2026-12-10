@@ -43,13 +43,74 @@ function recoverDataRestore(dataDir) {
     fs.rmSync(journalFile, { force: true });
 }
 
-module.exports = { authorized, recoverDataRestore };
+function compareSemver(a, b) {
+    const pa = String(a || '').split('.').map(n => Number(n) || 0);
+    const pb = String(b || '').split('.').map(n => Number(n) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+        const diff = (pa[i] || 0) - (pb[i] || 0);
+        if (diff !== 0) return diff;
+    }
+    return 0;
+}
+
+function ensureBuiltinPlugins(dataDir, serverDir) {
+    if (!dataDir) return;
+    const builtinRoot = path.join(serverDir, 'builtin-plugins');
+    if (!fs.existsSync(builtinRoot)) return;
+    let ids;
+    try { ids = fs.readdirSync(builtinRoot); } catch { return; }
+    const pluginsDir = path.join(dataDir, 'plugins');
+    const stateFile = path.join(dataDir, 'plugins-state.json');
+    let state = null;
+    try {
+        state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : { version: 1, communityEnabled: true, enabled: {}, catalog: {} };
+    } catch { state = null; }
+    let stateChanged = false;
+    for (const id of ids) {
+        const srcDist = path.join(builtinRoot, id, 'dist');
+        const srcManifestPath = path.join(srcDist, 'manifest.json');
+        if (!fs.existsSync(srcManifestPath)) continue;
+        try {
+            const bundledVer = JSON.parse(fs.readFileSync(srcManifestPath, 'utf8')).version;
+            const targetPlugin = path.join(pluginsDir, id);
+            const targetDist = path.join(targetPlugin, 'dist');
+            const targetManifestPath = path.join(targetDist, 'manifest.json');
+            let currentVer = null;
+            if (fs.existsSync(targetManifestPath)) {
+                try { currentVer = JSON.parse(fs.readFileSync(targetManifestPath, 'utf8')).version; } catch {}
+            }
+            if (!currentVer || (bundledVer && compareSemver(bundledVer, currentVer) > 0)) {
+                fs.mkdirSync(targetPlugin, { recursive: true });
+                fs.rmSync(targetDist, { recursive: true, force: true });
+                fs.cpSync(srcDist, targetDist, { recursive: true });
+            }
+            if (state && typeof state === 'object') {
+                if (state.version === undefined) { state.version = 1; stateChanged = true; }
+                if (state.communityEnabled === undefined) { state.communityEnabled = true; stateChanged = true; }
+                if (!state.enabled || typeof state.enabled !== 'object') { state.enabled = {}; stateChanged = true; }
+                if (!state.catalog || typeof state.catalog !== 'object') { state.catalog = {}; stateChanged = true; }
+                if (!(id in state.enabled)) { state.enabled[id] = true; stateChanged = true; }
+            }
+        } catch { /* Never block server boot on a built-in plugin error. */ }
+    }
+    if (stateChanged && state) {
+        try {
+            fs.mkdirSync(dataDir, { recursive: true });
+            const tmp = path.join(dataDir, '.plugins-state.json.tmp');
+            fs.writeFileSync(tmp, JSON.stringify(state, null, '\t'), 'utf8');
+            fs.renameSync(tmp, stateFile);
+        } catch {}
+    }
+}
+
+module.exports = { authorized, recoverDataRestore, ensureBuiltinPlugins };
 
 if (require.main === module) {
     const port = Number(process.env.PORT);
     const token = process.env.LH_ANDROID_TOKEN;
     if (!Number.isInteger(port) || port < 1024 || !token || token.length !== 64) throw new Error('Missing Android runtime capability');
     recoverDataRestore(process.env.LH_DATA_DIR);
+    ensureBuiltinPlugins(process.env.LH_DATA_DIR, __dirname);
     const emit = http.Server.prototype.emit;
     http.Server.prototype.emit = function (event, ...args) {
         if ((event === 'request' || event === 'upgrade') && this.address()?.port === port && !authorized(args[0], port, token)) {

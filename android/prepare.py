@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Bundle the existing production server and checksum-pinned Android runtime."""
+import argparse
 import base64
 import hashlib
 import json
@@ -128,83 +129,129 @@ def is_host_native_binary(file: Path) -> bool:
 
 
 def main():
-    ndk = find_ndk()
-    readelf_bin = find_readelf(ndk)
-    if not shutil.which("patchelf"):
-        raise RuntimeError("Install patchelf and ensure it is on PATH")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reuse-native", action="store_true", help="Reuse existing jniLibs/arm64-v8a and cert/notices from the previous build")
+    args = parser.parse_args()
+
     CACHE.mkdir(parents=True, exist_ok=True)
     ASSETS.mkdir(parents=True, exist_ok=True)
-    if NATIVE.exists():
-        shutil.rmtree(NATIVE)
-    NATIVE.mkdir(parents=True)
-    unpacked = CACHE / "termux"
-    if unpacked.exists():
-        shutil.rmtree(unpacked)
-    unpacked.mkdir()
-    packages = json.loads((ROOT / "runtime/termux-lock.json").read_text())
-    for name, package in packages.items():
-        file = CACHE / (name + ".deb")
-        download(BASE + package["Filename"], file, "sha256", bytes.fromhex(package["SHA256"]))
-        member = next(x for x in run("bsdtar", "-tf", str(file)).splitlines() if x.startswith("data.tar."))
-        data = subprocess.check_output(["bsdtar", "-xOf", str(file), member])
-        subprocess.run(["bsdtar", "-xf", "-", "-C", str(unpacked)], input=data, check=True)
-    prefix = unpacked / "data/data/com.termux/files/usr"
-    libraries = prefix / "lib"
-    # Android extracts lib*.so from the APK into an executable, read-only directory.
-    mapping = {}
-
-    def copy_library(name, source=None, destination=None):
-        if name in mapping:
-            return
-        source = source or libraries / name
-        if not source.exists():  # Android's public libc/libm/libdl/liblog.
-            if name not in {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so"}:
-                raise RuntimeError(f"Missing native dependency: {name}")
-            return
-        destination = destination or re.sub(r"\.so(?:\..*)?$", ".so", name)
-        mapping[name] = destination
-        shutil.copyfile(source, NATIVE / destination)
-        for dependency in needed(source, readelf_bin):
-            copy_library(dependency)
-
-    copy_library("node", prefix / "bin/node", "libnode.so")
-    lock = json.loads((REPO / "package-lock.json").read_text())["packages"]
-    platform_packages = [
-        ("@napi-rs/canvas-android-arm64", "skia.android-arm64.node", "liblh_canvas.so"),
-        ("@resvg/resvg-js-android-arm64", "resvgjs.android-arm64.node", "liblh_resvg.so"),
-    ]
-    resvg_binary = build_resvg(ndk)
     standalone = REPO / ".next/standalone"
     if not (standalone / "server.js").is_file():
         raise RuntimeError("Run npm run build and node scripts/build-server.mjs first")
-    for name, binary, destination in platform_packages:
-        package = lock["node_modules/" + name]
-        algorithm, expected = package["integrity"].split("-", 1)
-        file = CACHE / (name.split("/")[-1] + ".tgz")
-        download(package["resolved"], file, algorithm, base64.b64decode(expected))
-        folder = CACHE / name.split("/")[-1]
-        folder.mkdir(exist_ok=True)
-        subprocess.run(["bsdtar", "-xf", str(file), "-C", str(folder)], check=True)
-        native = resvg_binary if name == "@resvg/resvg-js-android-arm64" else folder / "package" / binary
-        copy_library(name, native, destination)
-        target = standalone / "node_modules" / name
-        target.mkdir(parents=True, exist_ok=True)
-        metadata = json.loads((folder / "package/package.json").read_text())
-        metadata["main"] = "binding.cjs"
-        (target / "package.json").write_text(json.dumps(metadata))
-        (target / "binding.cjs").write_text(f"process.dlopen(module, require('node:path').join(process.env.LH_NATIVE_DIR, '{destination}'));\n")
-        for license_file in (folder / "package").glob("*LICENSE*"):
-            shutil.copyfile(license_file, target / license_file.name)
-    for file in NATIVE.iterdir():
-        for dependency in needed(file, readelf_bin):
-            if dependency in mapping and mapping[dependency] != dependency:
-                run("patchelf", "--page-size", "16384", "--replace-needed", dependency, mapping[dependency], str(file))
-        run("patchelf", "--page-size", "16384", "--set-rpath", "$ORIGIN", str(file))
-        if file.name != "libnode.so":
-            run("patchelf", "--page-size", "16384", "--set-soname", file.name, str(file))
-        file.chmod(0o755)
+
+    if args.reuse_native:
+        if not (NATIVE / "libnode.so").is_file() or not (NATIVE / "liblh_resvg.so").is_file():
+            raise RuntimeError("--reuse-native requires existing native libraries in jniLibs/arm64-v8a")
+        existing_zip = ASSETS / "server.zip"
+        if not existing_zip.is_file():
+            raise RuntimeError("--reuse-native requires an existing assets/server.zip to reuse cert.pem and native JS shims")
+        with zipfile.ZipFile(existing_zip, "r") as prev:
+            for member in prev.namelist():
+                if (
+                    member == "cert.pem"
+                    or member.startswith("android-notices/")
+                    or member.startswith("node_modules/@napi-rs/canvas-android-arm64/")
+                    or member.startswith("node_modules/@resvg/resvg-js-android-arm64/")
+                ):
+                    dest = standalone / member
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(prev.read(member))
+    else:
+        ndk = find_ndk()
+        readelf_bin = find_readelf(ndk)
+        if not shutil.which("patchelf"):
+            raise RuntimeError("Install patchelf and ensure it is on PATH")
+        if NATIVE.exists():
+            shutil.rmtree(NATIVE)
+        NATIVE.mkdir(parents=True)
+        unpacked = CACHE / "termux"
+        if unpacked.exists():
+            shutil.rmtree(unpacked)
+        unpacked.mkdir()
+        packages = json.loads((ROOT / "runtime/termux-lock.json").read_text())
+        for name, package in packages.items():
+            file = CACHE / (name + ".deb")
+            download(BASE + package["Filename"], file, "sha256", bytes.fromhex(package["SHA256"]))
+            member = next(x for x in run("bsdtar", "-tf", str(file)).splitlines() if x.startswith("data.tar."))
+            data = subprocess.check_output(["bsdtar", "-xOf", str(file), member])
+            subprocess.run(["bsdtar", "-xf", "-", "-C", str(unpacked)], input=data, check=True)
+        prefix = unpacked / "data/data/com.termux/files/usr"
+        libraries = prefix / "lib"
+        # Android extracts lib*.so from the APK into an executable, read-only directory.
+        mapping = {}
+
+        def copy_library(name, source=None, destination=None):
+            if name in mapping:
+                return
+            source = source or libraries / name
+            if not source.exists():  # Android's public libc/libm/libdl/liblog.
+                if name not in {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so"}:
+                    raise RuntimeError(f"Missing native dependency: {name}")
+                return
+            destination = destination or re.sub(r"\.so(?:\..*)?$", ".so", name)
+            mapping[name] = destination
+            shutil.copyfile(source, NATIVE / destination)
+            for dependency in needed(source, readelf_bin):
+                copy_library(dependency)
+
+        copy_library("node", prefix / "bin/node", "libnode.so")
+        lock = json.loads((REPO / "package-lock.json").read_text())["packages"]
+        platform_packages = [
+            ("@napi-rs/canvas-android-arm64", "skia.android-arm64.node", "liblh_canvas.so"),
+            ("@resvg/resvg-js-android-arm64", "resvgjs.android-arm64.node", "liblh_resvg.so"),
+        ]
+        resvg_binary = build_resvg(ndk)
+        for name, binary, destination in platform_packages:
+            package = lock["node_modules/" + name]
+            algorithm, expected = package["integrity"].split("-", 1)
+            file = CACHE / (name.split("/")[-1] + ".tgz")
+            download(package["resolved"], file, algorithm, base64.b64decode(expected))
+            folder = CACHE / name.split("/")[-1]
+            folder.mkdir(exist_ok=True)
+            subprocess.run(["bsdtar", "-xf", str(file), "-C", str(folder)], check=True)
+            native = resvg_binary if name == "@resvg/resvg-js-android-arm64" else folder / "package" / binary
+            copy_library(name, native, destination)
+            target = standalone / "node_modules" / name
+            target.mkdir(parents=True, exist_ok=True)
+            metadata = json.loads((folder / "package/package.json").read_text())
+            metadata["main"] = "binding.cjs"
+            (target / "package.json").write_text(json.dumps(metadata))
+            (target / "binding.cjs").write_text(f"process.dlopen(module, require('node:path').join(process.env.LH_NATIVE_DIR, '{destination}'));\n")
+            for license_file in (folder / "package").glob("*LICENSE*"):
+                shutil.copyfile(license_file, target / license_file.name)
+        for file in NATIVE.iterdir():
+            for dependency in needed(file, readelf_bin):
+                if dependency in mapping and mapping[dependency] != dependency:
+                    run("patchelf", "--page-size", "16384", "--replace-needed", dependency, mapping[dependency], str(file))
+            run("patchelf", "--page-size", "16384", "--set-rpath", "$ORIGIN", str(file))
+            if file.name != "libnode.so":
+                run("patchelf", "--page-size", "16384", "--set-soname", file.name, str(file))
+            file.chmod(0o755)
+
+        shutil.copyfile(prefix / "etc/tls/cert.pem", standalone / "cert.pem")
+        notices = standalone / "android-notices"
+        if notices.exists():
+            shutil.rmtree(notices)
+        shutil.copytree(prefix / "share/doc", notices / "termux/doc", symlinks=True)
+        shutil.copytree(prefix / "share/LICENSES", notices / "termux/LICENSES")
+        shutil.copyfile(ROOT / "runtime/termux-lock.json", notices / "termux-lock.json")
+        (notices / "SOURCES.txt").write_text(
+            "LearnHarness: https://github.com/amosblomqvist/learnharness (AGPL-3.0)\n"
+            "Android port source accompanies the APK.\n"
+            "Termux build recipes and patches: https://github.com/termux/termux-packages\n"
+            "Exact binaries and SHA-256 checksums: termux-lock.json\n"
+            "Node.js: https://nodejs.org/dist/v26.14.0/\n"
+            f"resvg source: https://github.com/yisibl/resvg-js/tree/{RESVG_REV} (MPL-2.0); Cargo.lock accompanies the source.\n"
+            "Canvas source/version: package-lock.json in the source archive.\n"
+        )
 
     shutil.copyfile(ROOT / "runtime/entry.cjs", standalone / "entry.cjs")
+    builtin_src = ROOT / "builtin-plugins"
+    builtin_dst = standalone / "builtin-plugins"
+    if builtin_dst.exists():
+        shutil.rmtree(builtin_dst)
+    if builtin_src.is_dir():
+        shutil.copytree(builtin_src, builtin_dst)
     links = {}
     for file in standalone.rglob("*"):
         if file.is_symlink():
@@ -212,23 +259,7 @@ def main():
                 raise RuntimeError(f"Invalid standalone symlink: {file}")
             links[str(file.relative_to(standalone))] = str(file.readlink())
     (standalone / "android-symlinks.json").write_text(json.dumps(links))
-    shutil.copyfile(prefix / "etc/tls/cert.pem", standalone / "cert.pem")
     shutil.copyfile(REPO / "LICENSE", standalone / "LICENSE")
-    notices = standalone / "android-notices"
-    if notices.exists():
-        shutil.rmtree(notices)
-    shutil.copytree(prefix / "share/doc", notices / "termux/doc", symlinks=True)
-    shutil.copytree(prefix / "share/LICENSES", notices / "termux/LICENSES")
-    shutil.copyfile(ROOT / "runtime/termux-lock.json", notices / "termux-lock.json")
-    (notices / "SOURCES.txt").write_text(
-        "LearnHarness: https://github.com/amosblomqvist/learnharness (AGPL-3.0)\n"
-        "Android port source accompanies the APK.\n"
-        "Termux build recipes and patches: https://github.com/termux/termux-packages\n"
-        "Exact binaries and SHA-256 checksums: termux-lock.json\n"
-        "Node.js: https://nodejs.org/dist/v26.13.0/\n"
-        f"resvg source: https://github.com/yisibl/resvg-js/tree/{RESVG_REV} (MPL-2.0); Cargo.lock accompanies the source.\n"
-        "Canvas source/version: package-lock.json in the source archive.\n"
-    )
     # Restore license notices the Next file tracer may omit.
     for package_json in standalone.glob("node_modules/**/package.json"):
         relative = package_json.parent.relative_to(standalone)

@@ -49,6 +49,10 @@ function useDesktopPaths(): boolean {
 	return useSyncExternalStore(noSubscribe, () => Boolean(window.lh?.getPathForFile), () => false);
 }
 
+function useAndroidAttachments(): boolean {
+	return useSyncExternalStore(noSubscribe, () => typeof navigator !== "undefined" && navigator.userAgent.includes("LearnHarnessAndroid"), () => false);
+}
+
 /** The choice menu owns Escape with the same layer law as MenuShell, while
  * retaining its paperclip/composer-specific geometry. Mount separately so a
  * closed button remains safe in standalone/static renders. Notices are passive. */
@@ -85,10 +89,13 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 	const controller = useOptionalInteractionLayers();
 	const pickerRef = useRef<HTMLInputElement>(null);
 	const desktop = useDesktopPaths();
+	const android = useAndroidAttachments();
+	const canAttach = desktop || android;
 	const buttonRef = useRef<HTMLButtonElement>(null);
 	const popupRef = useRef<HTMLDivElement>(null);
 	const choosingFolder = useRef(false);
 	const [open, setOpen] = useState(false);
+	const [uploading, setUploading] = useState(false);
 	const [notice, setNotice] = useState("");
 	const [placement, setPlacement] = useState<ReturnType<typeof attachmentPopupPlacement> | null>(null);
 	const positioned = placement !== null;
@@ -149,23 +156,52 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 				multiple
 				hidden
 				data-testid="attach-files-input"
-				onChange={(e) => {
-					const resolve = window.lh?.getPathForFile;
-					const { paths } = resolve ? pathsForFiles(Array.from(e.currentTarget.files ?? []), resolve) : { paths: [] };
-					if (paths.length > 0) editorRef.current?.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: paths }));
+				onChange={async (e) => {
+					const selected = Array.from(e.currentTarget.files ?? []);
 					e.currentTarget.value = ""; // allow re-picking the same file
+					if (selected.length === 0) return;
+					if (desktop) {
+						const resolve = window.lh?.getPathForFile;
+						const { paths } = resolve ? pathsForFiles(selected, resolve) : { paths: [] };
+						if (paths.length > 0) editorRef.current?.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: paths }));
+						return;
+					}
+					if (!android) return;
+					setUploading(true);
+					setNotice("");
+					try {
+						const form = new FormData();
+						for (const file of selected) form.append("files", file, file.name);
+						const res = await fetch("/api/android/attachments", { method: "POST", body: form });
+						const data = await res.json().catch(() => ({})) as { paths?: string[]; error?: string };
+						if (!res.ok || !Array.isArray(data.paths)) {
+							setNotice(data.error || "Could not attach files. Try again.");
+							return;
+						}
+						if (data.paths.length > 0) {
+							editorRef.current?.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: data.paths }));
+						}
+					} catch {
+						setNotice("Could not attach files. Try again.");
+					} finally {
+						setUploading(false);
+					}
 				}}
 			/>
-			<Hint label={desktop ? "Attach files or a folder" : BROWSER_NOTICE}>
+			<Hint label={desktop ? "Attach files or a folder" : android ? "Attach files" : BROWSER_NOTICE}>
 				<button
 					ref={buttonRef}
 					type="button"
 					aria-label="Attach files"
-					aria-disabled={!desktop}
-					aria-haspopup="menu"
-					aria-expanded={open}
+					aria-disabled={!canAttach || uploading}
+					aria-haspopup={desktop ? "menu" : undefined}
+					aria-expanded={desktop ? open : undefined}
 					data-testid="attach-files"
-					onClick={() => { if (desktop) { setNotice(""); setOpen(!open); } }}
+					onClick={() => {
+						if (uploading) return;
+						if (desktop) { setNotice(""); setOpen(!open); }
+						else if (android) { setNotice(""); pickerRef.current?.click(); }
+					}}
 					className="flex size-10 shrink-0 items-center justify-center rounded-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground aria-disabled:cursor-default aria-disabled:opacity-40 aria-disabled:hover:bg-transparent aria-disabled:hover:text-muted-foreground"
 				>
 					<PaperclipIcon className="size-4" />
