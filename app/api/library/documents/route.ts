@@ -55,18 +55,43 @@ export async function POST(request: Request) {
 		if (contentType.includes("application/json")) {
 			const body = (await request.json()) as {
 				paths?: Array<string | { path: string; relativePath?: string }>;
+				directory?: string;
 				courseId?: string | null;
 				folder?: string;
 				origin?: "upload" | "folder" | "workspace" | "zip-import";
 				autoParseZip?: boolean;
 			};
-			if (!Array.isArray(body.paths) || body.paths.length === 0) {
+
+			const entries: Array<{ path: string; relativePath?: string }> = [];
+			if (body.directory && isAllowedStagingPath(body.directory) && fs.existsSync(body.directory)) {
+				const rootDir = path.resolve(body.directory);
+				const rootName = path.basename(rootDir);
+				const walk = (dir: string) => {
+					for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+						if (item.isSymbolicLink() || item.name.startsWith(".")) continue;
+						const full = path.join(dir, item.name);
+						if (item.isDirectory()) walk(full);
+						else if (item.isFile()) {
+							const rel = path.relative(rootDir, full).split(path.sep).join("/");
+							entries.push({ path: full, relativePath: `${rootName}/${rel}` });
+						}
+					}
+				};
+				if (fs.statSync(rootDir).isDirectory()) walk(rootDir);
+			}
+			if (Array.isArray(body.paths)) {
+				for (const p of body.paths) {
+					if (typeof p === "string") entries.push({ path: p });
+					else if (p && typeof p.path === "string") entries.push(p);
+				}
+			}
+			if (entries.length === 0) {
 				return NextResponse.json({ error: "No file paths provided" }, { status: 400, headers: NO_STORE });
 			}
 			const imported = [];
-			for (const entry of body.paths) {
-				const rawPath = typeof entry === "string" ? entry : entry.path;
-				const relPath = typeof entry === "string" ? undefined : entry.relativePath;
+			for (const entry of entries) {
+				const rawPath = entry.path;
+				const relPath = entry.relativePath;
 				if (!rawPath || !isAllowedStagingPath(rawPath) || !fs.existsSync(rawPath)) {
 					continue;
 				}

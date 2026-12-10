@@ -81,28 +81,28 @@ function formatBytes(bytes: number): string {
 /** Upload a large file via Android chunked streaming API (8 MiB chunks) to avoid RAM spikes. */
 async function uploadLargeFileChunked(file: File): Promise<string> {
 	const CHUNK = 8 * 1024 * 1024;
-	const uploadId = `lib_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+	const uploadId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 	const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK));
 	let savedPath = "";
 	for (let i = 0; i < totalChunks; i++) {
 		const slice = file.slice(i * CHUNK, Math.min(file.size, (i + 1) * CHUNK));
-		const qs = new URLSearchParams({
-			uploadId,
-			name: file.name,
-			index: String(i),
-			total: String(totalChunks),
-		});
-		const res = await fetch(`/api/android/attachments?${qs.toString()}`, {
-			method: "PUT",
+		const res = await fetch("/api/android/attachments", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/octet-stream",
+				"X-LH-Upload-Id": uploadId,
+				"X-LH-File-Name": encodeURIComponent(file.name),
+				"X-LH-Chunk-Index": String(i),
+				"X-LH-Chunk-Total": String(totalChunks),
+			},
 			body: slice,
 		});
+		const data = (await res.json().catch(() => ({}))) as { done?: boolean; path?: string; error?: string };
 		if (!res.ok) {
-			const data = (await res.json().catch(() => ({}))) as { error?: string };
 			throw new Error(data.error || `分片上传失败 (${res.status})`);
 		}
-		if (i === totalChunks - 1) {
-			const data = (await res.json()) as { paths?: string[] };
-			savedPath = data.paths?.[0] ?? "";
+		if (data.done && typeof data.path === "string") {
+			savedPath = data.path;
 		}
 	}
 	if (!savedPath) throw new Error("分片上传未返回文件路径");
@@ -296,37 +296,20 @@ export function LibraryView() {
 
 	const handleImportFolder = async () => {
 		const win = window as unknown as {
-			lhAndroidPickFolder?: () => Promise<string | null> | void;
-			__lhPendingFolderResolve?: (dir: string | null) => void;
+			lhAndroidPickFolder?: () => Promise<string | null>;
 		};
 		if (typeof win.lhAndroidPickFolder === "function") {
-			// Reuse Android SAF folder importer!
+			// Reuse Android SAF folder importer (returns Promise<string | null> to profile/workspace/<dir>)!
 			setImporting(true);
 			setNotice(null);
 			try {
-				const pickedDir = await new Promise<string | null>((resolve) => {
-					const onDone = (ev: Event) => {
-						window.removeEventListener("lh-android-folder-picked", onDone);
-						const detail = (ev as CustomEvent<{ path?: string | null }>).detail;
-						resolve(detail?.path ?? null);
-					};
-					window.addEventListener("lh-android-folder-picked", onDone, { once: true });
-					win.lhAndroidPickFolder?.();
-				});
+				const pickedDir = await win.lhAndroidPickFolder();
 				if (!pickedDir) { setImporting(false); return; }
-				const listRes = await fetch(`/api/android/folder-files?dir=${encodeURIComponent(pickedDir)}`, { cache: "no-store" });
-				if (!listRes.ok) throw new Error("读取已导入文件夹失败");
-				const listData = (await listRes.json()) as { files?: Array<{ path: string; relativePath?: string }> };
-				const filePaths = listData.files ?? [];
-				if (filePaths.length === 0) {
-					setNotice({ kind: "err", text: "所选文件夹中没有可导入的文件" });
-					return;
-				}
 				const importRes = await fetch("/api/library/documents", {
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({
-						paths: filePaths,
+						directory: pickedDir,
 						courseId: effectiveCourseId,
 						origin: "folder",
 						autoParseZip: true,
@@ -334,8 +317,13 @@ export function LibraryView() {
 				});
 				const imported = (await importRes.json()) as { documents?: LibraryDocument[]; error?: string };
 				if (!importRes.ok) throw new Error(imported.error || "导入文件夹失败");
+				const count = imported.documents?.length ?? 0;
 				await fetchLibrary();
-				setNotice({ kind: "ok", text: `已从文件夹导入 ${imported.documents?.length ?? 0} 份资料` });
+				setNotice(
+					count > 0
+						? { kind: "ok", text: `已从文件夹导入 ${count} 份资料` }
+						: { kind: "err", text: "所选文件夹中没有可导入的文件" },
+				);
 			} catch (e) {
 				setNotice({ kind: "err", text: e instanceof Error ? e.message : "文件夹导入失败" });
 			} finally {
