@@ -8,6 +8,7 @@ import {
 	CheckSquareIcon,
 	ChevronLeftIcon,
 	ChevronRightIcon,
+	CloudIcon,
 	Columns2Icon,
 	DownloadIcon,
 	FileArchiveIcon,
@@ -38,6 +39,7 @@ import {
 import { LibraryMarkdown } from "./library-markdown";
 import { PdfPageCompare } from "./pdf-page-compare";
 import { StorageDialog } from "./storage-dialog";
+import { SyncDialog } from "./sync-dialog";
 import {
 	DEFAULT_LIBRARY_PARSER_SETTINGS,
 	findChapterIndexForPage,
@@ -193,6 +195,7 @@ export function LibraryView() {
 	const [comparePage, setComparePage] = useState(1);
 	const [detailWide, setDetailWide] = useState(false);
 	const [storageOpen, setStorageOpen] = useState(false);
+	const [syncOpen, setSyncOpen] = useState(false);
 
 	const [searchQuery, setSearchQuery] = useState("");
 	const [searchHits, setSearchHits] = useState<LibrarySearchHit[] | null>(null);
@@ -376,6 +379,7 @@ export function LibraryView() {
 		const handler = () => {
 			if (lightbox) { setLightbox(null); return true; }
 			if (storageOpen) { setStorageOpen(false); return true; }
+			if (syncOpen) { setSyncOpen(false); return true; }
 			if (moreMenuOpen) { setMoreMenuOpen(false); return true; }
 			if (consentBatch) { setConsentBatch(null); return true; }
 			if (showMobileJobs) { setShowMobileJobs(false); return true; }
@@ -387,7 +391,7 @@ export function LibraryView() {
 		return () => {
 			if (win.__lhHandleAndroidBack === handler) delete win.__lhHandleAndroidBack;
 		};
-	}, [lightbox, storageOpen, moreMenuOpen, consentBatch, showMobileJobs, activeDocId, searchHits]);
+	}, [lightbox, storageOpen, syncOpen, moreMenuOpen, consentBatch, showMobileJobs, activeDocId, searchHits]);
 
 	const openLightbox = (img: LightboxImage) => {
 		setLightboxZoom(1);
@@ -751,6 +755,16 @@ export function LibraryView() {
 					>
 						<HardDriveIcon className="mr-1 size-3.5" />
 						存储管理
+					</Button>
+					<Button
+						type="button"
+						size="sm"
+						variant="ghost"
+						onClick={() => setSyncOpen(true)}
+						className="h-8 text-xs"
+					>
+						<CloudIcon className="mr-1 size-3.5" />
+						同步 / 迁移
 					</Button>
 				</div>
 
@@ -1295,6 +1309,13 @@ export function LibraryView() {
 												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
 											>
 												<ListTreeIcon className="size-3.5 shrink-0" /> 导出学习路径包
+											</a>
+											<a
+												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/bundle`}
+												onClick={() => setMoreMenuOpen(false)}
+												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+											>
+												<FileArchiveIcon className="size-3.5 shrink-0" /> 导出迁移包 (.lhdoc.zip)
 											</a>
 											{docDetail.originalAvailable && (
 												<button
@@ -1979,6 +2000,17 @@ export function LibraryView() {
 			<StorageDialog
 				open={storageOpen}
 				onClose={() => setStorageOpen(false)}
+				onChanged={() => {
+					void fetchLibrary();
+					if (activeDocId) void fetchDocDetail(activeDocId);
+				}}
+				onError={(msg) => setNotice({ kind: "err", text: msg })}
+				onSuccess={(msg) => setNotice({ kind: "ok", text: msg })}
+			/>
+			<SyncDialog
+				open={syncOpen}
+				uploadChunked={uploadLargeFileChunked}
+				onClose={() => setSyncOpen(false)}
 				onChanged={() => {
 					void fetchLibrary();
 					if (activeDocId) void fetchDocDetail(activeDocId);

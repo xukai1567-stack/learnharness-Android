@@ -7,7 +7,9 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -21,18 +23,22 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONObject;
 
 /** Frosted-glass translucent native operations card for LearnHarness Android. */
@@ -373,6 +379,16 @@ final class OpsPanel {
 
     private static final String RELEASES_PAGE = "https://github.com/xukai1567-stack/learnharness-Android/releases";
     private static final String LATEST_RELEASE_REDIRECT = RELEASES_PAGE + "/latest";
+    private static final String PREFS_NAME = "lh_ops_prefs";
+    private static final String KEY_MIRROR_PREFIX = "github_mirror_prefix";
+
+    static String buildDownloadUrl(String apkUrl, String mirrorPrefix) {
+        if (mirrorPrefix == null) return apkUrl;
+        String trimmed = mirrorPrefix.trim();
+        if (trimmed.isEmpty()) return apkUrl;
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return apkUrl;
+        return (trimmed.endsWith("/") ? trimmed : trimmed + "/") + apkUrl;
+    }
 
     private static String[] fetchLatestRelease(String currentVersion) throws IOException, org.json.JSONException {
         IOException firstError = null;
@@ -390,7 +406,23 @@ final class OpsPanel {
                     JSONObject json = new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
                     String tag = json.optString("tag_name", "");
                     String htmlUrl = json.optString("html_url", RELEASES_PAGE);
-                    if (!tag.isEmpty()) return new String[] { tag, htmlUrl };
+                    String apkUrl = "";
+                    org.json.JSONArray assets = json.optJSONArray("assets");
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            JSONObject a = assets.optJSONObject(i);
+                            if (a == null) continue;
+                            String name = a.optString("name", "");
+                            if (name.endsWith(".apk")) {
+                                apkUrl = a.optString("browser_download_url", "");
+                                break;
+                            }
+                        }
+                    }
+                    if (apkUrl.isEmpty() && !tag.isEmpty()) {
+                        apkUrl = RELEASES_PAGE + "/download/" + tag + "/LearnHarness-" + tag + "-arm64-release.apk";
+                    }
+                    if (!tag.isEmpty()) return new String[] { tag, htmlUrl, apkUrl };
                 }
             }
             firstError = new IOException("API HTTP " + code);
@@ -412,7 +444,8 @@ final class OpsPanel {
             String loc = redir.getHeaderField("Location");
             if ((code == 301 || code == 302 || code == 307 || code == 308) && loc != null && loc.contains("/tag/")) {
                 String tag = loc.substring(loc.lastIndexOf("/tag/") + 5).trim();
-                if (!tag.isEmpty()) return new String[] { tag, loc };
+                String apkUrl = RELEASES_PAGE + "/download/" + tag + "/LearnHarness-" + tag + "-arm64-release.apk";
+                if (!tag.isEmpty()) return new String[] { tag, loc, apkUrl };
             }
             throw firstError != null ? firstError : new IOException("HTTP " + code);
         } finally {
@@ -427,6 +460,7 @@ final class OpsPanel {
                 String[] latest = fetchLatestRelease(currentVersion);
                 String tag = latest[0];
                 String htmlUrl = latest[1];
+                String apkUrl = latest[2];
                 String normalizedTag = tag.startsWith("v") ? tag.substring(1) : tag;
                 boolean hasUpdate = !normalizedTag.isEmpty() && !normalizedTag.equals(currentVersion);
                 activity.runOnUiThread(() -> {
@@ -434,11 +468,28 @@ final class OpsPanel {
                     AlertDialog.Builder builder = new AlertDialog.Builder(activity)
                         .setTitle(hasUpdate ? "发现新版本 " + tag : "已是最新版本")
                         .setMessage(hasUpdate
-                            ? "当前版本：v" + currentVersion + "\n最新版本：" + tag + "\n\n可前往 GitHub Releases 下载 APK 覆盖安装。"
+                            ? "当前版本：v" + currentVersion + "\n最新版本：" + tag + "\n\n可直接应用内下载安装；国内网络可填写 GitHub 加速镜像前缀（可选）："
                             : "当前版本 v" + currentVersion + " 已是 GitHub 最新版本。")
                         .setNegativeButton("关闭", null);
                     if (hasUpdate) {
-                        builder.setPositiveButton("前往下载", (d, w) -> {
+                        SharedPreferences prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                        EditText mirrorInput = new EditText(activity);
+                        mirrorInput.setHint("可选加速前缀，如 https://ghproxy.net/");
+                        mirrorInput.setText(prefs.getString(KEY_MIRROR_PREFIX, ""));
+                        mirrorInput.setSingleLine(true);
+                        int pad = dp(activity, 16);
+                        LinearLayout box = new LinearLayout(activity);
+                        box.setOrientation(LinearLayout.VERTICAL);
+                        box.setPadding(pad, dp(activity, 4), pad, 0);
+                        box.addView(mirrorInput);
+                        builder.setView(box);
+
+                        builder.setPositiveButton("应用内下载安装", (d, w) -> {
+                            String mirror = mirrorInput.getText().toString().trim();
+                            prefs.edit().putString(KEY_MIRROR_PREFIX, mirror).apply();
+                            downloadAndInstallApk(activity, tag, apkUrl, mirror, htmlUrl);
+                        });
+                        builder.setNeutralButton("浏览器打开", (d, w) -> {
                             try { activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(htmlUrl))); }
                             catch (Exception ignored) {}
                         });
@@ -461,6 +512,168 @@ final class OpsPanel {
                 });
             }
         }, "learnharness-update-check").start();
+    }
+
+    private static void downloadAndInstallApk(
+        Activity activity,
+        String tag,
+        String apkUrl,
+        String mirrorPrefix,
+        String htmlUrl
+    ) {
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        int pad = dp(activity, 20);
+        LinearLayout layout = new LinearLayout(activity);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(pad, dp(activity, 12), pad, dp(activity, 8));
+
+        TextView statusText = new TextView(activity);
+        statusText.setText("正在连接下载服务器…");
+        statusText.setTextSize(13f);
+        layout.addView(statusText);
+
+        ProgressBar progressBar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setIndeterminate(true);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        pbLp.topMargin = dp(activity, 12);
+        layout.addView(progressBar, pbLp);
+
+        AlertDialog progressDialog = new AlertDialog.Builder(activity)
+            .setTitle("正在下载 " + tag)
+            .setView(layout)
+            .setCancelable(false)
+            .setNegativeButton("取消", (d, w) -> cancelled.set(true))
+            .create();
+        progressDialog.show();
+
+        new Thread(() -> {
+            String safeTag = tag.replaceAll("[^A-Za-z0-9._-]", "_");
+            File cacheDir = new File(activity.getCacheDir(), "apk-updates");
+            if (!cacheDir.exists()) cacheDir.mkdirs();
+            File partFile = new File(cacheDir, "LearnHarness-" + safeTag + ".apk.part");
+            File apkFile = new File(cacheDir, "LearnHarness-" + safeTag + ".apk");
+
+            HttpURLConnection conn = null;
+            try {
+                String currentUrl = buildDownloadUrl(apkUrl, mirrorPrefix);
+                for (int redirects = 0; redirects < 6; redirects++) {
+                    conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (loc == null || loc.isEmpty()) throw new IOException("Empty redirect");
+                        currentUrl = new URL(new URL(currentUrl), loc).toString();
+                        continue;
+                    }
+                    if (code != 200) throw new IOException("HTTP " + code);
+                    break;
+                }
+                if (conn == null) throw new IOException("Too many redirects");
+
+                long total = conn.getContentLengthLong();
+                try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(partFile)) {
+                    byte[] buf = new byte[16384];
+                    long downloaded = 0;
+                    long lastUiUpdate = 0;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (cancelled.get()) {
+                            partFile.delete();
+                            return;
+                        }
+                        out.write(buf, 0, n);
+                        downloaded += n;
+                        long now = System.currentTimeMillis();
+                        if (now - lastUiUpdate > 200) {
+                            lastUiUpdate = now;
+                            long dlSnap = downloaded;
+                            activity.runOnUiThread(() -> {
+                                if (total > 0) {
+                                    progressBar.setIndeterminate(false);
+                                    progressBar.setProgress((int) ((dlSnap * 100L) / total));
+                                    statusText.setText("已下载 " + formatBytes(dlSnap) + " / " + formatBytes(total));
+                                } else {
+                                    statusText.setText("已下载 " + formatBytes(dlSnap));
+                                }
+                            });
+                        }
+                    }
+                }
+
+                if (cancelled.get()) {
+                    partFile.delete();
+                    return;
+                }
+                if (apkFile.exists()) apkFile.delete();
+                if (!partFile.renameTo(apkFile)) throw new IOException("保存安装包失败");
+
+                PackageManager pm = activity.getPackageManager();
+                PackageInfo archiveInfo = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+                if (archiveInfo == null || !activity.getPackageName().equals(archiveInfo.packageName)) {
+                    apkFile.delete();
+                    throw new IOException("安装包校验失败（包名不匹配或文件损坏）");
+                }
+
+                activity.runOnUiThread(() -> {
+                    if (progressDialog.isShowing()) progressDialog.dismiss();
+                    launchApkInstaller(activity, apkFile);
+                });
+            } catch (Exception err) {
+                partFile.delete();
+                if (cancelled.get()) return;
+                String msg = err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName();
+                activity.runOnUiThread(() -> {
+                    if (progressDialog.isShowing()) progressDialog.dismiss();
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                    new AlertDialog.Builder(activity)
+                        .setTitle("下载更新失败")
+                        .setMessage("原因：" + msg + "\n\n可尝试填写加速镜像，或改用浏览器打开 Releases 下载。")
+                        .setPositiveButton("浏览器打开", (d, w) -> {
+                            try { activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(htmlUrl))); }
+                            catch (Exception ignored) {}
+                        })
+                        .setNegativeButton("关闭", null)
+                        .show();
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "learnharness-apk-download").start();
+    }
+
+    private static void launchApkInstaller(Activity activity, File apkFile) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        if (!activity.getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(activity)
+                .setTitle("需要安装权限")
+                .setMessage("请在系统设置中允许 LearnHarness 安装未知应用，授权后返回点击「立即安装」。")
+                .setPositiveButton("前往授权", (d, w) -> {
+                    try {
+                        Intent permIntent = new Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:" + activity.getPackageName())
+                        );
+                        activity.startActivity(permIntent);
+                    } catch (Exception ignored) {}
+                })
+                .setNeutralButton("已授权，立即安装", (d, w) -> launchApkInstaller(activity, apkFile))
+                .setNegativeButton("取消", null)
+                .show();
+            return;
+        }
+        Intent install = new Intent(Intent.ACTION_VIEW);
+        install.setDataAndType(ApkFileProvider.uriFor(apkFile), "application/vnd.android.package-archive");
+        install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        activity.startActivity(install);
     }
 
     private static void openBatterySettings(Activity activity) {

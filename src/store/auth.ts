@@ -43,6 +43,13 @@ export interface MineruAuth {
 	customBaseUrl?: string;
 }
 
+/** WebDAV sync credentials stored in protected auth.json (0600). */
+const WEBDAV_AUTH = "LH_WEBDAV_AUTH";
+export interface WebDavAuth {
+	username?: string;
+	password?: string;
+}
+
 /** Storage failures happen before the atomic replacement commits. The
  * HTTP adapter may report that no changes were saved without disclosing
  * file contents, locations or filesystem errors. */
@@ -146,7 +153,7 @@ function readCustomMap(): Record<string, unknown> {
 	return map;
 }
 function assertOrdinaryVar(name: string): void {
-	if (name === CUSTOM_AUTH_BINDING || name === CUSTOM_PROVIDER.envVar || name === CUSTOM_STT_AUTH || name === MINERU_AUTH) throw new Error("Use the custom endpoint editor");
+	if (name === CUSTOM_AUTH_BINDING || name === CUSTOM_PROVIDER.envVar || name === CUSTOM_STT_AUTH || name === MINERU_AUTH || name === WEBDAV_AUTH) throw new Error("Use the custom endpoint editor");
 }
 /** One immutable file snapshot. Keyless callers never invoke fileKey(). */
 export function readCustomAuth() {
@@ -214,6 +221,34 @@ export function writeMineruAuth(credential: MineruAuth | undefined): void {
 	} else {
 		if (!Object.hasOwn(map, MINERU_AUTH)) return;
 		delete map[MINERU_AUTH];
+	}
+	writeMap(map);
+}
+
+/** Read WebDAV credentials from protected auth.json (0600). */
+export function readWebDavAuth(): WebDavAuth {
+	try {
+		const raw = readStoredMap()[WEBDAV_AUTH];
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+		const rec = raw as Record<string, unknown>;
+		const out: WebDavAuth = {};
+		if (typeof rec.username === "string" && rec.username.length <= 512) out.username = rec.username;
+		if (typeof rec.password === "string" && rec.password.length <= 2048) out.password = rec.password;
+		return out;
+	} catch { return {}; }
+}
+
+/** Atomically update WebDAV credentials in auth.json (0600). */
+export function writeWebDavAuth(credential: WebDavAuth | undefined): void {
+	const map = readStoredMap();
+	const cleaned: WebDavAuth = {};
+	if (credential?.username) cleaned.username = credential.username;
+	if (credential?.password) cleaned.password = credential.password;
+	if (cleaned.username || cleaned.password) {
+		map[WEBDAV_AUTH] = cleaned;
+	} else {
+		if (!Object.hasOwn(map, WEBDAV_AUTH)) return;
+		delete map[WEBDAV_AUTH];
 	}
 	writeMap(map);
 }

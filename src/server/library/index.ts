@@ -8,3 +8,5 @@ export * from "./agent-port.ts";
 export * from "./learning-paths.ts";
 export * from "./page-render.ts";
 export * from "./storage.ts";
+export * from "./bundle.ts";
+export * from "./webdav.ts";
