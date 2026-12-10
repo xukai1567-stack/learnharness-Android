@@ -371,24 +371,62 @@ final class OpsPanel {
             .show();
     }
 
+    private static final String RELEASES_PAGE = "https://github.com/xukai1567-stack/learnharness-Android/releases";
+    private static final String LATEST_RELEASE_REDIRECT = RELEASES_PAGE + "/latest";
+
+    private static String[] fetchLatestRelease(String currentVersion) throws IOException, org.json.JSONException {
+        IOException firstError = null;
+        // 1. Primary: GitHub Releases JSON API
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(LATEST_RELEASE_API).openConnection();
+            conn.setRequestProperty("Accept", "application/vnd.github+json");
+            conn.setRequestProperty("User-Agent", "LearnHarness-Android/" + currentVersion);
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            int code = conn.getResponseCode();
+            if (code == 200) {
+                try (InputStream in = conn.getInputStream()) {
+                    JSONObject json = new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                    String tag = json.optString("tag_name", "");
+                    String htmlUrl = json.optString("html_url", RELEASES_PAGE);
+                    if (!tag.isEmpty()) return new String[] { tag, htmlUrl };
+                }
+            }
+            firstError = new IOException("API HTTP " + code);
+        } catch (IOException e) {
+            firstError = e;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+
+        // 2. Fallback: github.com /releases/latest 302 Location (no API rate limit!)
+        HttpURLConnection redir = null;
+        try {
+            redir = (HttpURLConnection) new URL(LATEST_RELEASE_REDIRECT).openConnection();
+            redir.setInstanceFollowRedirects(false);
+            redir.setRequestProperty("User-Agent", "LearnHarness-Android/" + currentVersion);
+            redir.setConnectTimeout(10000);
+            redir.setReadTimeout(10000);
+            int code = redir.getResponseCode();
+            String loc = redir.getHeaderField("Location");
+            if ((code == 301 || code == 302 || code == 307 || code == 308) && loc != null && loc.contains("/tag/")) {
+                String tag = loc.substring(loc.lastIndexOf("/tag/") + 5).trim();
+                if (!tag.isEmpty()) return new String[] { tag, loc };
+            }
+            throw firstError != null ? firstError : new IOException("HTTP " + code);
+        } finally {
+            if (redir != null) redir.disconnect();
+        }
+    }
+
     private static void checkForUpdates(Activity activity, String currentVersion) {
         Toast.makeText(activity, "正在检查 GitHub 新版本…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
-            HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) new URL(LATEST_RELEASE_API).openConnection();
-                conn.setRequestProperty("Accept", "application/vnd.github+json");
-                conn.setRequestProperty("User-Agent", "LearnHarness-Android/" + currentVersion);
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(10000);
-                if (conn.getResponseCode() != 200) throw new IOException("HTTP " + conn.getResponseCode());
-                String body;
-                try (InputStream in = conn.getInputStream()) {
-                    body = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-                }
-                JSONObject json = new JSONObject(body);
-                String tag = json.optString("tag_name", "");
-                String htmlUrl = json.optString("html_url", "https://github.com/xukai1567-stack/learnharness-Android/releases");
+                String[] latest = fetchLatestRelease(currentVersion);
+                String tag = latest[0];
+                String htmlUrl = latest[1];
                 String normalizedTag = tag.startsWith("v") ? tag.substring(1) : tag;
                 boolean hasUpdate = !normalizedTag.isEmpty() && !normalizedTag.equals(currentVersion);
                 activity.runOnUiThread(() -> {
@@ -408,9 +446,19 @@ final class OpsPanel {
                     builder.show();
                 });
             } catch (Exception error) {
-                activity.runOnUiThread(() -> Toast.makeText(activity, "检查更新失败，请检查网络连接", Toast.LENGTH_LONG).show());
-            } finally {
-                if (conn != null) conn.disconnect();
+                String detail = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
+                activity.runOnUiThread(() -> {
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                    new AlertDialog.Builder(activity)
+                        .setTitle("无法连接 GitHub 检查更新")
+                        .setMessage("原因：" + detail + "\n\n如处于国内直连网络，请开启代理后重试，或直接用浏览器打开 Releases 页面。")
+                        .setPositiveButton("浏览器打开 Releases", (d, w) -> {
+                            try { activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES_PAGE))); }
+                            catch (Exception ignored) {}
+                        })
+                        .setNegativeButton("关闭", null)
+                        .show();
+                });
             }
         }, "learnharness-update-check").start();
     }
