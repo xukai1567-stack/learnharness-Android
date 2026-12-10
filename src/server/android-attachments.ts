@@ -26,6 +26,67 @@ export function androidImportsDir(home: string = os.homedir()): string {
 	return path.join(home, "imports");
 }
 
+export function androidWorkspaceDir(home: string = os.homedir()): string {
+	return path.join(home, "workspace");
+}
+
+const EXTRACTABLE_EXTS = new Set([".md", ".markdown", ".txt", ".pdf"]);
+
+function mimeForExt(ext: string): string {
+	if (ext === ".pdf") return "application/pdf";
+	if (ext === ".md" || ext === ".markdown") return "text/markdown";
+	return "text/plain";
+}
+
+export interface AndroidFolderFile {
+	name: string;
+	relativePath: string;
+	mime: string;
+	base64: string;
+}
+
+export function readAndroidWorkspaceFolderFiles(
+	dirPath: string,
+	home: string = os.homedir(),
+): AndroidFolderFile[] {
+	const workspaceRoot = path.resolve(androidWorkspaceDir(home));
+	const resolved = path.resolve(dirPath);
+	if (resolved !== workspaceRoot && !resolved.startsWith(workspaceRoot + path.sep)) {
+		throw new AndroidAttachmentError("Folder must be inside Android workspace", 403);
+	}
+	if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+		throw new AndroidAttachmentError("Imported folder not found", 404);
+	}
+	const rootName = path.basename(resolved);
+	const results: AndroidFolderFile[] = [];
+	const maxFiles = 100;
+	const maxFileBytes = 25 * 1024 * 1024;
+	const walk = (current: string) => {
+		if (results.length >= maxFiles) return;
+		for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+			if (results.length >= maxFiles) return;
+			const full = path.join(current, entry.name);
+			if (entry.isDirectory()) {
+				walk(full);
+			} else if (entry.isFile()) {
+				const ext = path.extname(entry.name).toLowerCase();
+				if (!EXTRACTABLE_EXTS.has(ext)) continue;
+				const stat = fs.statSync(full);
+				if (stat.size > maxFileBytes) continue;
+				const rel = path.relative(resolved, full).split(path.sep).join("/");
+				results.push({
+					name: entry.name,
+					relativePath: `${rootName}/${rel}`,
+					mime: mimeForExt(ext),
+					base64: fs.readFileSync(full).toString("base64"),
+				});
+			}
+		}
+	};
+	walk(resolved);
+	return results;
+}
+
 function resolveUniqueImportPath(dir: string, rawName: string): string {
 	const safeName = sanitizeAttachmentFilename(rawName);
 	const initial = path.join(dir, safeName);

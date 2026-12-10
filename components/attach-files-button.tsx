@@ -245,8 +245,10 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 				}}>
 				{open ? <>
 					<button type="button" role="menuitem" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-accent"
+						onPointerDown={(e) => e.preventDefault()}
 						onClick={() => { setOpen(false); pickerRef.current?.click(); }}>Files</button>
 					<button type="button" role="menuitem" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-accent"
+						onPointerDown={(e) => e.preventDefault()}
 						onClick={() => { void chooseFolder(); }}>Folder</button>
 				</> : notice}
 			</div></AttachmentPopup>}

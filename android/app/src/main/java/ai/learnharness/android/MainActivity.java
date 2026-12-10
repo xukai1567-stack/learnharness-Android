@@ -91,25 +91,27 @@ public class MainActivity extends Activity {
 
     private void attachOpsHandle() {
         float density = getResources().getDisplayMetrics().density;
-        int size = Math.round(38 * density);
-        int margin = Math.round(10 * density);
+        int size = Math.round(46 * density);
+        int margin = Math.round(14 * density);
+        int bottomMargin = Math.round(96 * density);
         opsHandle = new TextView(this);
         opsHandle.setText("⚙");
-        opsHandle.setTextColor(Color.argb(220, 240, 240, 240));
-        opsHandle.setTextSize(16f);
+        opsHandle.setTextColor(Color.WHITE);
+        opsHandle.setTextSize(20f);
         opsHandle.setGravity(Gravity.CENTER);
         opsHandle.setContentDescription("LearnHarness 运维面板");
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(Color.argb(140, 38, 38, 42));
-        bg.setStroke(Math.max(1, Math.round(density)), Color.argb(90, 255, 255, 255));
+        bg.setColor(Color.rgb(75, 103, 180));
+        bg.setStroke(Math.max(2, Math.round(2 * density)), Color.argb(220, 255, 255, 255));
         opsHandle.setBackground(bg);
-        opsHandle.setAlpha(0.55f);
-        opsHandle.setElevation(8 * density);
+        opsHandle.setAlpha(0.90f);
+        opsHandle.setElevation(16 * density);
+        opsHandle.setTranslationZ(16 * density);
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size);
-        lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-        lp.setMargins(margin, margin, margin, margin);
+        lp.gravity = Gravity.END | Gravity.BOTTOM;
+        lp.setMargins(margin, margin, margin, bottomMargin);
         opsHandle.setVisibility(OpsPanel.isFloatingHandleVisible(this) ? View.VISIBLE : View.GONE);
         opsHandle.setOnTouchListener(new View.OnTouchListener() {
             private float downRawX, downRawY, startX, startY;
@@ -139,7 +141,7 @@ public class MainActivity extends Activity {
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
-                        v.setAlpha(0.55f);
+                        v.setAlpha(0.90f);
                         if (!dragged && event.getActionMasked() == MotionEvent.ACTION_UP) {
                             openOpsPanel();
                         } else if (dragged) {
@@ -261,6 +263,7 @@ public class MainActivity extends Activity {
             @Override public void onPageFinished(WebView view, String url) {
                 if (!local(Uri.parse(url))) return;
                 status.setVisibility(View.GONE);
+                if (opsHandle != null) opsHandle.bringToFront();
                 // The message port is delivered only to the app's main frame, never demo iframes.
                 if (exportPort != null) exportPort.close();
                 WebMessagePort[] ports = view.createWebMessageChannel();
@@ -275,7 +278,8 @@ public class MainActivity extends Activity {
                             }
                             JSONObject payload = new JSONObject(raw);
                             if ("pickFolder".equals(payload.optString("type"))) {
-                                launchFolderPicker(payload.optString("reqId"));
+                                final String reqId = payload.optString("reqId");
+                                runOnUiThread(() -> launchFolderPicker(reqId));
                                 return;
                             }
                             String name = payload.getString("name");
@@ -405,7 +409,8 @@ public class MainActivity extends Activity {
         if (isFinishing() || isDestroyed()) { replyFolderResult(reqId, null, "Activity unavailable"); return; }
         if (pendingFolderReqId != null) { replyFolderResult(reqId, null, "Another folder import is in progress"); return; }
         pendingFolderReqId = reqId;
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
         try { startActivityForResult(intent, REQ_OPEN_TREE); }
         catch (ActivityNotFoundException error) {
             pendingFolderReqId = null;

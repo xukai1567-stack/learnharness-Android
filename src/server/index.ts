@@ -72,4 +72,4 @@ export * from "./custom-provider.ts";
 export { customProviderGet, customProviderMutation } from "./custom-provider-http.ts";
 export * from "./backup-restore.ts";
 export { readBackupDownload, stageBackupDownload } from "./backup-downloads.ts";
-export { AndroidAttachmentError, saveAndroidAttachmentChunk, saveAndroidAttachments } from "./android-attachments.ts";
+export { AndroidAttachmentError, readAndroidWorkspaceFolderFiles, saveAndroidAttachmentChunk, saveAndroidAttachments } from "./android-attachments.ts";
