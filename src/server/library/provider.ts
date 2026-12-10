@@ -1,0 +1,489 @@
+/**
+ * Pluggable Document Parser Provider architecture:
+ * - `native`: LearnHarness built-in PDF / Markdown / text reader (local, no upload).
+ * - `mineru-cloud`: Official MinerU v4 Cloud API (mineru.net) with streaming upload/download & resume.
+ * - `mineru-custom`: Custom MinerU endpoint supporting BOTH `v4-compat` and self-hosted `mineru-api` (`/file_parse`).
+ * - `mineru-zip`: Import an existing MinerU result ZIP directly (local, no upload).
+ * - Extensible `DocumentParserRegistry` for future document parsing services.
+ */
+
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import {
+	MINERU_CLOUD_BASE_URL,
+	normalizeParserBaseUrl,
+	type DocumentParseOptions,
+	type LibraryDocument,
+	type LibraryParseJob,
+	type ParseJobState,
+	type ParserProviderId,
+	type ParserProviderInfo,
+} from "../../core/library/index.ts";
+import { readMineruAuth } from "../../store/auth.ts";
+import { openPdfBytes } from "../../agent/subagents/pdf-ops.ts";
+import { streamResponseToFile } from "./disk.ts";
+import { safeExtractZip } from "./safe-zip.ts";
+
+export interface ParseExecutionContext {
+	job: LibraryParseJob;
+	doc: LibraryDocument;
+	originalFileAbs: string;
+	parsedOutputDirAbs: string;
+	tempDirAbs: string;
+	signal: AbortSignal;
+	fetcher: typeof fetch;
+	/** Optional override for auth lookup (used in unit tests). */
+	getAuth?: () => { token?: string; customToken?: string; customBaseUrl?: string };
+	/** Persist intermediate job state + remote IDs so restarts can resume seamlessly. */
+	updateJob(patch: {
+		state?: ParseJobState;
+		progress?: number;
+		message?: string;
+		remoteBatchId?: string | null;
+		remoteTaskId?: string | null;
+		remoteZipUrl?: string | null;
+	}): void;
+	/** Poll interval override for tests (ms). */
+	pollIntervalMs?: number;
+}
+
+export interface DocumentParserProvider {
+	readonly info: ParserProviderInfo;
+	execute(ctx: ParseExecutionContext): Promise<void>;
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+	return new Promise((resolve, reject) => {
+		if (signal.aborted) { reject(signal.reason ?? new Error("Aborted")); return; }
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal.reason ?? new Error("Aborted"));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+// ─── 1. LearnHarness Native Document Provider ─────────────────────────────────
+
+export const nativeDocumentProvider: DocumentParserProvider = {
+	info: {
+		id: "native",
+		name: "LearnHarness Native",
+		description: "Local PDF/Markdown/Text extraction using LearnHarness built-in reader (zero cloud upload).",
+		requiresCloudUpload: false,
+		supportsRemoteResume: false,
+	},
+	async execute(ctx) {
+		ctx.updateJob({ state: "parsing", progress: 15, message: "正在使用本地原生解析器读取文档…" });
+		await fsp.mkdir(ctx.parsedOutputDirAbs, { recursive: true });
+		const ext = path.extname(ctx.doc.originalFilename).toLowerCase();
+
+		if (ext === ".md" || ext === ".markdown" || ext === ".txt") {
+			const text = await fsp.readFile(ctx.originalFileAbs, "utf8");
+			await fsp.writeFile(path.join(ctx.parsedOutputDirAbs, "full.md"), text, "utf8");
+			ctx.updateJob({ state: "indexing", progress: 80, message: "正在建立本地索引…" });
+			return;
+		}
+
+		if (ext === ".pdf") {
+			const bytes = await fsp.readFile(ctx.originalFileAbs);
+			const { doc, task } = await openPdfBytes(new Uint8Array(bytes), ctx.signal);
+			try {
+				const totalPages = doc.numPages;
+				const mdParts: string[] = [];
+				const contentList: Array<{ type: string; text: string; page_idx: number }> = [];
+				for (let p = 1; p <= totalPages; p++) {
+					ctx.signal.throwIfAborted();
+					const page = await doc.getPage(p);
+					const tc = await page.getTextContent();
+					const pageText = tc.items
+						.map((it) => ("str" in it && typeof it.str === "string" ? it.str : ""))
+						.join(" ")
+						.replace(/\s+/g, " ")
+						.trim();
+					if (pageText) {
+						mdParts.push(`<!-- page ${p} -->\n\n${pageText}`);
+						contentList.push({ type: "text", text: pageText, page_idx: p - 1 });
+					}
+					if (p % 10 === 0 || p === totalPages) {
+						const pct = 15 + Math.round((p / Math.max(1, totalPages)) * 65);
+						ctx.updateJob({ state: "parsing", progress: pct, message: `本地解析第 ${p}/${totalPages} 页…` });
+					}
+				}
+				await fsp.writeFile(path.join(ctx.parsedOutputDirAbs, "full.md"), mdParts.join("\n\n"), "utf8");
+				await fsp.writeFile(
+					path.join(ctx.parsedOutputDirAbs, "native_content_list.json"),
+					JSON.stringify(contentList),
+					"utf8",
+				);
+			} finally {
+				await task.destroy();
+			}
+			ctx.updateJob({ state: "indexing", progress: 85, message: "正在建立章节与全文索引…" });
+			return;
+		}
+
+		throw new Error(`LearnHarness Native parser does not support "${ext || "unknown"}" files. Use MinerU or import a MinerU ZIP.`);
+	},
+};
+
+// ─── Shared MinerU v4 Cloud / v4-Compat Flow ──────────────────────────────────
+
+async function executeMinerUV4Flow(
+	ctx: ParseExecutionContext,
+	baseUrl: string,
+	token: string | undefined,
+): Promise<void> {
+	const headers: Record<string, string> = { "Content-Type": "application/json" };
+	if (token) headers["Authorization"] = `Bearer ${token}`;
+
+	let batchId = ctx.job.remoteBatchId;
+	let zipUrl = ctx.job.remoteZipUrl;
+
+	// Step A: Upload file if no remoteBatchId is persisted yet.
+	if (!batchId && !zipUrl) {
+		ctx.updateJob({ state: "uploading", progress: 5, message: "正在申请 MinerU 上传通道…" });
+		const opts: DocumentParseOptions = ctx.job.options;
+		const reqBody = {
+			enable_formula: opts.enableFormula ?? true,
+			enable_table: opts.enableTable ?? true,
+			language: opts.language || "ch",
+			model_version: opts.modelVersion || "vlm",
+			files: [
+				{
+					name: ctx.doc.originalFilename,
+					is_ocr: Boolean(opts.isOcr),
+					data_id: ctx.doc.id,
+				},
+			],
+		};
+
+		const initRes = await ctx.fetcher(`${baseUrl}/api/v4/file-urls/batch`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(reqBody),
+			signal: ctx.signal,
+		});
+		if (!initRes.ok) {
+			const detail = await initRes.text().catch(() => "");
+			throw new Error(`MinerU batch init failed (${initRes.status}): ${detail.slice(0, 300)}`);
+		}
+		const initJson = (await initRes.json()) as {
+			code?: number;
+			msg?: string;
+			data?: { batch_id?: string; file_urls?: string[] };
+		};
+		if (initJson.code !== undefined && initJson.code !== 0) {
+			throw new Error(`MinerU API error (${initJson.code}): ${initJson.msg ?? "request rejected"}`);
+		}
+		batchId = initJson.data?.batch_id ?? null;
+		const uploadUrl = initJson.data?.file_urls?.[0];
+		if (!batchId || !uploadUrl) {
+			throw new Error("MinerU API did not return batch_id or presigned upload URL");
+		}
+
+		// Persist batchId immediately before streaming upload.
+		ctx.updateJob({
+			state: "uploading",
+			progress: 12,
+			message: "正在流式上传文档到 MinerU…",
+			remoteBatchId: batchId,
+		});
+
+		const stat = await fsp.stat(ctx.originalFileAbs);
+		const fileStream = fs.createReadStream(ctx.originalFileAbs, { highWaterMark: 256 * 1024 });
+		// MinerU v4 presigned URLs require PUT without Content-Type header.
+		const uploadInit: RequestInit & { duplex: "half" } = {
+			method: "PUT",
+			headers: { "Content-Length": String(stat.size) },
+			body: fileStream as unknown as BodyInit,
+			duplex: "half",
+			signal: ctx.signal,
+		};
+		const putRes = await ctx.fetcher(uploadUrl, uploadInit);
+		if (!putRes.ok) {
+			const detail = await putRes.text().catch(() => "");
+			throw new Error(`MinerU file upload failed (${putRes.status}): ${detail.slice(0, 200)}`);
+		}
+		ctx.updateJob({ state: "queued_parse", progress: 25, message: "文件已上传，等待 MinerU 队列解析…" });
+	}
+
+	// Step B: Poll batch status until done (resumes seamlessly after app restart!).
+	if (!zipUrl) {
+		if (!batchId) throw new Error("Missing MinerU batch_id for polling");
+		const baseInterval = ctx.pollIntervalMs ?? 3000;
+		let consecutiveTransientErrors = 0;
+
+		for (;;) {
+			ctx.signal.throwIfAborted();
+			let statusRes: Response;
+			try {
+				statusRes = await ctx.fetcher(
+					`${baseUrl}/api/v4/extract-results/batch/${encodeURIComponent(batchId)}`,
+					{ method: "GET", headers, signal: ctx.signal },
+				);
+			} catch (err) {
+				if (ctx.signal.aborted) throw err;
+				consecutiveTransientErrors++;
+				if (consecutiveTransientErrors >= 5) throw err;
+				await sleep(Math.min(15_000, baseInterval * consecutiveTransientErrors), ctx.signal);
+				continue;
+			}
+			if (!statusRes.ok) {
+				const detail = await statusRes.text().catch(() => "");
+				throw new Error(`MinerU status poll failed (${statusRes.status}): ${detail.slice(0, 200)}`);
+			}
+			consecutiveTransientErrors = 0;
+			const statusJson = (await statusRes.json()) as {
+				code?: number;
+				msg?: string;
+				data?: {
+					extract_result?: Array<{
+						file_name?: string;
+						state?: string;
+						err_msg?: string;
+						full_zip_url?: string;
+						extract_progress?: { extracted_pages?: number; total_pages?: number };
+					}>;
+				};
+			};
+			if (statusJson.code !== undefined && statusJson.code !== 0) {
+				throw new Error(`MinerU poll error (${statusJson.code}): ${statusJson.msg ?? "unknown"}`);
+			}
+			const item = statusJson.data?.extract_result?.[0];
+			if (!item) {
+				await sleep(baseInterval, ctx.signal);
+				continue;
+			}
+			const state = String(item.state ?? "").toLowerCase();
+			if (state === "done" || state === "completed") {
+				if (!item.full_zip_url) throw new Error("MinerU reported done without full_zip_url");
+				zipUrl = item.full_zip_url;
+				ctx.updateJob({
+					state: "downloading",
+					progress: 75,
+					message: "解析完成，正在流式下载结果包…",
+					remoteZipUrl: zipUrl,
+				});
+				break;
+			}
+			if (state === "failed" || state === "error") {
+				throw new Error(`MinerU parse failed: ${item.err_msg || "remote parser error"}`);
+			}
+			if (state === "running" || state === "converting" || state === "processing") {
+				const ep = item.extract_progress;
+				let pct = 40;
+				let msg = "MinerU 正在解析文档…";
+				if (ep?.total_pages && ep.total_pages > 0) {
+					const done = Math.min(ep.total_pages, ep.extracted_pages ?? 0);
+					pct = 30 + Math.round((done / ep.total_pages) * 42);
+					msg = `MinerU 正在解析第 ${done}/${ep.total_pages} 页…`;
+				}
+				ctx.updateJob({ state: "parsing", progress: pct, message: msg });
+			} else {
+				ctx.updateJob({ state: "queued_parse", progress: 28, message: `等待 MinerU 解析 (${state || "pending"})…` });
+			}
+			await sleep(baseInterval, ctx.signal);
+		}
+	}
+
+	// Step C: Stream-download result ZIP & safely extract to parsedOutputDirAbs.
+	const tmpZip = path.join(ctx.tempDirAbs, `${ctx.job.id}.zip`);
+	try {
+		const dlRes = await ctx.fetcher(zipUrl, { method: "GET", signal: ctx.signal });
+		await streamResponseToFile(dlRes, tmpZip, {
+			signal: ctx.signal,
+			onProgress(downloaded, total) {
+				if (total && total > 0) {
+					const pct = 75 + Math.round((downloaded / total) * 12);
+					ctx.updateJob({ state: "downloading", progress: pct, message: "正在流式下载解析结果 ZIP…" });
+				}
+			},
+		});
+		ctx.updateJob({ state: "indexing", progress: 88, message: "正在安全解压并校验结果包…" });
+		await safeExtractZip(tmpZip, ctx.parsedOutputDirAbs, { signal: ctx.signal });
+	} finally {
+		await fsp.rm(tmpZip, { force: true }).catch(() => {});
+	}
+}
+
+// ─── 2. Official MinerU Cloud v4 Provider ─────────────────────────────────────
+
+export const mineruCloudV4Provider: DocumentParserProvider = {
+	info: {
+		id: "mineru-cloud",
+		name: "MinerU 官方云端 API (v4)",
+		description: "使用 mineru.net 官方精准解析 API（支持公式、表格、OCR、插图提取与断点恢复）。",
+		requiresCloudUpload: true,
+		supportsRemoteResume: true,
+	},
+	async execute(ctx) {
+		const auth = ctx.getAuth ? ctx.getAuth() : readMineruAuth();
+		if (!auth.token) {
+			throw new Error("未配置 MinerU API Token，请先在设置中填写后再解析。");
+		}
+		await executeMinerUV4Flow(ctx, MINERU_CLOUD_BASE_URL, auth.token);
+	},
+};
+
+// ─── 3. Custom MinerU Server Provider (v4-compat & self-hosted /file_parse) ──
+
+async function executeSelfHostedFileParse(
+	ctx: ParseExecutionContext,
+	baseUrl: string,
+	token: string | undefined,
+): Promise<void> {
+	ctx.updateJob({ state: "uploading", progress: 15, message: "正在上传到自定义 MinerU 服务端 (/file_parse)…" });
+	const opts = ctx.job.options;
+	const form = new FormData();
+	// Read file via Blob stream / file handle for multipart upload
+	const fileBuf = await fsp.readFile(ctx.originalFileAbs);
+	form.append("files", new Blob([fileBuf], { type: ctx.doc.mimeType }), ctx.doc.originalFilename);
+	form.append("return_md", "true");
+	form.append("return_content_list", "true");
+	form.append("return_images", "true");
+	form.append("formula_enable", String(opts.enableFormula ?? true));
+	form.append("table_enable", String(opts.enableTable ?? true));
+	form.append("parse_method", opts.isOcr ? "ocr" : "auto");
+	if (opts.language) form.append("lang_list", opts.language);
+
+	const headers: Record<string, string> = {};
+	if (token) headers["Authorization"] = `Bearer ${token}`;
+
+	ctx.updateJob({ state: "parsing", progress: 40, message: "自定义 MinerU 服务端正在解析…" });
+	const res = await ctx.fetcher(`${baseUrl}/file_parse`, {
+		method: "POST",
+		headers,
+		body: form,
+		signal: ctx.signal,
+	});
+	if (!res.ok) {
+		const detail = await res.text().catch(() => "");
+		throw new Error(`Custom MinerU /file_parse failed (${res.status}): ${detail.slice(0, 300)}`);
+	}
+
+	const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+	if (contentType.includes("application/zip") || contentType.includes("application/octet-stream")) {
+		const tmpZip = path.join(ctx.tempDirAbs, `${ctx.job.id}.zip`);
+		try {
+			ctx.updateJob({ state: "downloading", progress: 78, message: "正在下载解析结果 ZIP…" });
+			await streamResponseToFile(res, tmpZip, { signal: ctx.signal });
+			ctx.updateJob({ state: "indexing", progress: 88, message: "正在安全解压结果包…" });
+			await safeExtractZip(tmpZip, ctx.parsedOutputDirAbs, { signal: ctx.signal });
+		} finally {
+			await fsp.rm(tmpZip, { force: true }).catch(() => {});
+		}
+		return;
+	}
+
+	// JSON response format from self-hosted `mineru-api`
+	const payload = (await res.json()) as {
+		results?: Record<string, {
+			md_content?: string;
+			content_list?: unknown;
+			images?: Record<string, string>;
+		}>;
+		md_content?: string;
+		content_list?: unknown;
+		images?: Record<string, string>;
+	};
+	const firstResult = payload.results ? Object.values(payload.results)[0] : payload;
+	if (!firstResult || typeof firstResult.md_content !== "string") {
+		throw new Error("Custom MinerU /file_parse returned unexpected JSON structure (missing md_content)");
+	}
+	await fsp.mkdir(ctx.parsedOutputDirAbs, { recursive: true });
+	await fsp.writeFile(path.join(ctx.parsedOutputDirAbs, "full.md"), firstResult.md_content, "utf8");
+	if (firstResult.content_list !== undefined) {
+		const clStr = typeof firstResult.content_list === "string"
+			? firstResult.content_list
+			: JSON.stringify(firstResult.content_list);
+		await fsp.writeFile(path.join(ctx.parsedOutputDirAbs, "content_list.json"), clStr, "utf8");
+	}
+	if (firstResult.images && typeof firstResult.images === "object") {
+		const imgDir = path.join(ctx.parsedOutputDirAbs, "images");
+		await fsp.mkdir(imgDir, { recursive: true });
+		for (const [imgName, b64Raw] of Object.entries(firstResult.images)) {
+			if (typeof b64Raw !== "string") continue;
+			const safeBase = path.basename(imgName);
+			if (!safeBase || safeBase === "." || safeBase === "..") continue;
+			const commaIdx = b64Raw.indexOf(",");
+			const cleanB64 = commaIdx >= 0 ? b64Raw.slice(commaIdx + 1) : b64Raw;
+			await fsp.writeFile(path.join(imgDir, safeBase), Buffer.from(cleanB64, "base64"));
+		}
+	}
+	ctx.updateJob({ state: "indexing", progress: 88, message: "正在建立索引…" });
+}
+
+export const mineruCustomServerProvider: DocumentParserProvider = {
+	info: {
+		id: "mineru-custom",
+		name: "自定义 MinerU 服务端",
+		description: "连接自建 MinerU API（/file_parse）或兼容 v4 协议的中转服务地址。",
+		requiresCloudUpload: true,
+		supportsRemoteResume: true,
+	},
+	async execute(ctx) {
+		const baseUrl = normalizeParserBaseUrl(ctx.job.options.customBaseUrl ?? "");
+		if (!baseUrl) {
+			throw new Error("未配置自定义 MinerU 服务地址，请先在设置中填写。");
+		}
+		const auth = ctx.getAuth ? ctx.getAuth() : readMineruAuth();
+		// Only send customToken if it is bound to this exact baseUrl (or if baseUrl matches).
+		const token = auth.customBaseUrl && normalizeParserBaseUrl(auth.customBaseUrl) === baseUrl
+			? auth.customToken
+			: undefined;
+
+		if ((ctx.job.options.customProtocol ?? "v4-compat") === "mineru-api") {
+			await executeSelfHostedFileParse(ctx, baseUrl, token);
+		} else {
+			await executeMinerUV4Flow(ctx, baseUrl, token);
+		}
+	},
+};
+
+// ─── 4. Local MinerU ZIP Import Provider ──────────────────────────────────────
+
+export const mineruZipImportProvider: DocumentParserProvider = {
+	info: {
+		id: "mineru-zip",
+		name: "导入已有 MinerU ZIP",
+		description: "直接安全解压并索引本地已有的 MinerU 解析结果 ZIP 包（不上传云端）。",
+		requiresCloudUpload: false,
+		supportsRemoteResume: false,
+	},
+	async execute(ctx) {
+		ctx.updateJob({ state: "indexing", progress: 40, message: "正在安全解压本地 MinerU ZIP…" });
+		await safeExtractZip(ctx.originalFileAbs, ctx.parsedOutputDirAbs, { signal: ctx.signal });
+		ctx.updateJob({ state: "indexing", progress: 85, message: "正在建立章节、页码与插图索引…" });
+	},
+};
+
+// ─── Extensible Provider Registry ─────────────────────────────────────────────
+
+export class DocumentParserRegistry {
+	private readonly providers = new Map<ParserProviderId, DocumentParserProvider>();
+
+	constructor() {
+		this.register(nativeDocumentProvider);
+		this.register(mineruCloudV4Provider);
+		this.register(mineruCustomServerProvider);
+		this.register(mineruZipImportProvider);
+	}
+
+	register(provider: DocumentParserProvider): void {
+		this.providers.set(provider.info.id, provider);
+	}
+
+	get(id: ParserProviderId): DocumentParserProvider | undefined {
+		return this.providers.get(id);
+	}
+
+	list(): ParserProviderInfo[] {
+		return [...this.providers.values()].map(p => p.info);
+	}
+}

@@ -30,6 +30,19 @@ import { writeFileAtomicSync } from "./atomic-write.ts";
 const CUSTOM_STT_AUTH = "LH_CUSTOM_STT_AUTH";
 export interface CustomSttAuth { baseUrl: string; key: string }
 
+/** MinerU document parser credentials (official cloud token + optional custom
+ * server token). Stored as a structured object in auth.json (0600), so it is
+ * never projected into process.env, settings.json, git repos, or backups. */
+const MINERU_AUTH = "LH_MINERU_AUTH";
+export interface MineruAuth {
+	/** Official MinerU Cloud API token (mineru.net). */
+	token?: string;
+	/** Optional Bearer token for a custom MinerU server. */
+	customToken?: string;
+	/** Bound custom server base URL for customToken. */
+	customBaseUrl?: string;
+}
+
 /** Storage failures happen before the atomic replacement commits. The
  * HTTP adapter may report that no changes were saved without disclosing
  * file contents, locations or filesystem errors. */
@@ -133,7 +146,7 @@ function readCustomMap(): Record<string, unknown> {
 	return map;
 }
 function assertOrdinaryVar(name: string): void {
-	if (name === CUSTOM_AUTH_BINDING || name === CUSTOM_PROVIDER.envVar || name === CUSTOM_STT_AUTH) throw new Error("Use the custom endpoint editor");
+	if (name === CUSTOM_AUTH_BINDING || name === CUSTOM_PROVIDER.envVar || name === CUSTOM_STT_AUTH || name === MINERU_AUTH) throw new Error("Use the custom endpoint editor");
 }
 /** One immutable file snapshot. Keyless callers never invoke fileKey(). */
 export function readCustomAuth() {
@@ -169,6 +182,38 @@ export function writeCustomSttAuth(credential: CustomSttAuth | undefined): void 
 	else {
 		if (!Object.hasOwn(map, CUSTOM_STT_AUTH)) return;
 		delete map[CUSTOM_STT_AUTH];
+	}
+	writeMap(map);
+}
+
+const TOKEN_SHAPE = /^[!-~]{1,8192}$/;
+
+/** Read MinerU credentials from protected auth.json. Never leaks into process.env. */
+export function readMineruAuth(): MineruAuth {
+	try {
+		const raw = readStoredMap()[MINERU_AUTH];
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+		const rec = raw as Record<string, unknown>;
+		const out: MineruAuth = {};
+		if (typeof rec.token === "string" && TOKEN_SHAPE.test(rec.token)) out.token = rec.token;
+		if (typeof rec.customToken === "string" && TOKEN_SHAPE.test(rec.customToken)) out.customToken = rec.customToken;
+		if (typeof rec.customBaseUrl === "string" && rec.customBaseUrl.length <= 2048) out.customBaseUrl = rec.customBaseUrl;
+		return out;
+	} catch { return {}; }
+}
+
+/** Atomically update MinerU credentials in auth.json (0600). */
+export function writeMineruAuth(credential: MineruAuth | undefined): void {
+	const map = readStoredMap();
+	const cleaned: MineruAuth = {};
+	if (credential?.token && TOKEN_SHAPE.test(credential.token)) cleaned.token = credential.token;
+	if (credential?.customToken && TOKEN_SHAPE.test(credential.customToken)) cleaned.customToken = credential.customToken;
+	if (credential?.customBaseUrl) cleaned.customBaseUrl = credential.customBaseUrl;
+	if (cleaned.token || cleaned.customToken) {
+		map[MINERU_AUTH] = cleaned;
+	} else {
+		if (!Object.hasOwn(map, MINERU_AUTH)) return;
+		delete map[MINERU_AUTH];
 	}
 	writeMap(map);
 }

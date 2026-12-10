@@ -160,3 +160,14 @@ export const DICTATION_MODELS_DIR = path.join(/* turbopackIgnore: true */ DATA_R
 export const AUTH_FILE = process.env.LH_AUTH_FILE
 	? path.resolve(/* turbopackIgnore: true */ process.env.LH_AUTH_FILE)
 	: path.join(/* turbopackIgnore: true */ ROOT, "auth.json");
+
+/**
+ * Course Library root (MinerU integration): physically separated from DATA_ROOT
+ * so large textbooks (PDFs), parsed images, and SQLite indexes never enter
+ * learning-data Git repositories or size-bounded encrypted backups.
+ */
+export const LIBRARY_DIR = process.env.LH_LIBRARY_DIR
+	? path.resolve(/* turbopackIgnore: true */ process.env.LH_LIBRARY_DIR)
+	: process.env.LH_DATA_DIR
+		? path.join(path.dirname(/* turbopackIgnore: true */ DATA_ROOT), "library")
+		: path.join(/* turbopackIgnore: true */ ROOT, "library");

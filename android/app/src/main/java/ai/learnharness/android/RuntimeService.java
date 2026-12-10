@@ -144,6 +144,7 @@ public class RuntimeService extends Service {
             env.put("HOME", profile.getPath());
             env.put("TMPDIR", getCacheDir().getPath());
             env.put("LH_DATA_DIR", new File(profile, "data").getPath());
+            env.put("LH_LIBRARY_DIR", new File(profile, "library").getPath());
             env.put("LH_AUTH_FILE", new File(profile, "auth.json").getPath());
             env.put("NODE_EXTRA_CA_CERTS", new File(server, "cert.pem").getPath());
             env.put("NEXT_TELEMETRY_DISABLED", "1");

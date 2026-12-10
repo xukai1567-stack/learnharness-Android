@@ -1,0 +1,55 @@
+import { NextResponse } from "next/server";
+import { rewriteLibraryMarkdownImages } from "@/src/core";
+import { getLibraryManager } from "@/src/server";
+
+export const dynamic = "force-dynamic";
+
+const NO_STORE = { "Cache-Control": "no-store" };
+
+export async function GET(request: Request, context: { params: Promise<{ docId: string }> }) {
+	const { docId } = await context.params;
+	const url = new URL(request.url);
+	const includeMarkdown = url.searchParams.get("includeMarkdown") === "1";
+
+	const mgr = getLibraryManager();
+	const document = mgr.store.getDocument(docId);
+	if (!document) return NextResponse.json({ error: "Document not found" }, { status: 404, headers: NO_STORE });
+
+	const chapters = mgr.store.listChapters(docId);
+	const figures = mgr.store.listFigures(docId);
+	const jobs = mgr.store.listJobs({ docId, limit: 20 });
+
+	let markdown: string | null = null;
+	if (includeMarkdown) {
+		const raw = await mgr.readDocumentMarkdown(docId);
+		if (raw !== null) {
+			markdown = rewriteLibraryMarkdownImages(raw, docId);
+		}
+	}
+
+	return NextResponse.json({ document, chapters, figures, jobs, markdown }, { headers: NO_STORE });
+}
+
+export async function PATCH(request: Request, context: { params: Promise<{ docId: string }> }) {
+	try {
+		const { docId } = await context.params;
+		const body = (await request.json()) as { title?: string; courseId?: string | null; folder?: string };
+		const mgr = getLibraryManager();
+		const document = mgr.store.updateDocument(docId, body);
+		if (!document) return NextResponse.json({ error: "Document not found" }, { status: 404, headers: NO_STORE });
+		return NextResponse.json({ document }, { headers: NO_STORE });
+	} catch (error) {
+		return NextResponse.json(
+			{ error: error instanceof Error ? error.message : "Failed to update document" },
+			{ status: 400, headers: NO_STORE },
+		);
+	}
+}
+
+export async function DELETE(_request: Request, context: { params: Promise<{ docId: string }> }) {
+	const { docId } = await context.params;
+	const mgr = getLibraryManager();
+	const deleted = await mgr.deleteDocument(docId);
+	if (!deleted) return NextResponse.json({ error: "Document not found" }, { status: 404, headers: NO_STORE });
+	return NextResponse.json({ ok: true }, { headers: NO_STORE });
+}
