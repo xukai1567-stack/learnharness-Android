@@ -4,8 +4,11 @@ import android.Manifest;
 import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.*;
 import android.util.Base64;
@@ -67,6 +70,7 @@ public class MainActivity extends Activity {
         status.setPadding(48, 48, 48, 48);
         root.addView(status, new FrameLayout.LayoutParams(-1, -1));
         attachOpsHandle();
+        registerOpsShortcut();
         requestNotificationPermissionIfNeeded();
         startForegroundService(new Intent(this, RuntimeService.class));
         handler.post(this::awaitRuntime);
@@ -89,23 +93,40 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void registerOpsShortcut() {
+        try {
+            ShortcutManager sm = getSystemService(ShortcutManager.class);
+            if (sm == null) return;
+            Intent intent = new Intent(this, MainActivity.class)
+                .setAction(Intent.ACTION_VIEW)
+                .putExtra(EXTRA_OPEN_OPS, true);
+            ShortcutInfo shortcut = new ShortcutInfo.Builder(this, "open_ops_panel")
+                .setShortLabel("运维面板")
+                .setLongLabel("打开 LearnHarness 运维面板")
+                .setIcon(Icon.createWithResource(this, R.drawable.ic_stat_learnharness))
+                .setIntent(intent)
+                .build();
+            sm.setDynamicShortcuts(java.util.Collections.singletonList(shortcut));
+        } catch (Exception ignored) {}
+    }
+
     private void attachOpsHandle() {
         float density = getResources().getDisplayMetrics().density;
-        int size = Math.round(46 * density);
+        int size = Math.round(44 * density);
         int margin = Math.round(14 * density);
         int bottomMargin = Math.round(96 * density);
         opsHandle = new TextView(this);
         opsHandle.setText("⚙");
-        opsHandle.setTextColor(Color.WHITE);
-        opsHandle.setTextSize(20f);
+        opsHandle.setTextColor(Color.argb(240, 245, 248, 255));
+        opsHandle.setTextSize(19f);
         opsHandle.setGravity(Gravity.CENTER);
         opsHandle.setContentDescription("LearnHarness 运维面板");
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(Color.rgb(75, 103, 180));
-        bg.setStroke(Math.max(2, Math.round(2 * density)), Color.argb(220, 255, 255, 255));
+        bg.setColor(Color.argb(195, 36, 40, 54));
+        bg.setStroke(Math.max(1, Math.round(1.5f * density)), Color.argb(120, 255, 255, 255));
         opsHandle.setBackground(bg);
-        opsHandle.setAlpha(0.90f);
+        opsHandle.setAlpha(0.88f);
         opsHandle.setElevation(16 * density);
         opsHandle.setTranslationZ(16 * density);
 
@@ -277,6 +298,10 @@ public class MainActivity extends Activity {
                                 return;
                             }
                             JSONObject payload = new JSONObject(raw);
+                            if ("openOps".equals(payload.optString("type"))) {
+                                runOnUiThread(MainActivity.this::openOpsPanel);
+                                return;
+                            }
                             if ("pickFolder".equals(payload.optString("type"))) {
                                 final String reqId = payload.optString("reqId");
                                 runOnUiThread(() -> launchFolderPicker(reqId));
@@ -306,6 +331,7 @@ public class MainActivity extends Activity {
                         + "port.onmessage=ev=>{ try{ const msg=JSON.parse(ev.data); if(msg.type==='folderResult'&&pending.has(msg.reqId)){ const cb=pending.get(msg.reqId); pending.delete(msg.reqId); if(msg.error) cb.reject(new Error(msg.error)); else cb.resolve(msg.path||null); } }catch{} }; "
                         + "window.lhAndroidSaveText=(name,text,mime)=>port.postMessage(JSON.stringify({name,text,mime})); "
                         + "window.lhAndroidSaveBase64=(name,base64,mime)=>port.postMessage(JSON.stringify({name,base64,mime})); "
+                        + "window.lhAndroidOpenOps=()=>port.postMessage(JSON.stringify({type:'openOps'})); "
                         + "window.lhAndroidPickFolder=()=>new Promise((resolve,reject)=>{ const reqId=String(Date.now())+'-'+Math.random().toString(36).slice(2); pending.set(reqId,{resolve,reject}); port.postMessage(JSON.stringify({type:'pickFolder',reqId})); }); "
                         + "});",
                     ignored -> view.postWebMessage(new WebMessage(nonce, new WebMessagePort[]{ports[1]}), Uri.parse(RuntimeService.origin)));

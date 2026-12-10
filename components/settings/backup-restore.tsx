@@ -78,8 +78,23 @@ export function BackupRestoreSection() {
 		setError("");
 	}
 
+	const openAndroidOps = typeof window !== "undefined"
+		? (window as Window & { lhAndroidOpenOps?: () => void }).lhAndroidOpenOps
+		: undefined;
+
 	return (
 		<div className="min-w-0 space-y-3 border-t border-border px-5 py-4" data-testid="backup-restore">
+			{openAndroidOps && (
+				<div className="flex items-center justify-between gap-3 rounded-sm border border-border bg-accent/30 px-3 py-2.5">
+					<div className="min-w-0">
+						<p className="font-ui text-sm font-medium">Android 运维面板</p>
+						<p className="text-xs text-muted-foreground">重启服务、查看日志、清理大附件、恢复悬浮球或检查更新</p>
+					</div>
+					<button type="button" className="shrink-0 rounded-sm border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent" onClick={() => openAndroidOps()}>
+						打开面板
+					</button>
+				</div>
+			)}
 			<div className="min-w-0">
 				<h3 className="font-ui text-sm font-medium">Backup and restore</h3>
 				<p className="mt-1 break-words text-xs text-muted-foreground">

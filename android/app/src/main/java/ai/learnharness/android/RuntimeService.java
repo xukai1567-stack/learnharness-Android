@@ -36,14 +36,17 @@ public class RuntimeService extends Service {
         failure = null;
         ready = false;
         NotificationManager manager = getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel("runtime", "Learning sessions", NotificationManager.IMPORTANCE_LOW));
+        NotificationChannel channel = new NotificationChannel("runtime_v2", "学习服务与运维面板", NotificationManager.IMPORTANCE_DEFAULT);
+        channel.setSound(null, null);
+        channel.enableVibration(false);
+        manager.createNotificationChannel(channel);
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         Intent opsIntent = new Intent(this, MainActivity.class).putExtra(MainActivity.EXTRA_OPEN_OPS, true);
         PendingIntent openOps = PendingIntent.getActivity(this, 1, opsIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        startForeground(1, new Notification.Builder(this, "runtime").setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
-            .setContentTitle("LearnHarness").setContentText("本地学习服务运行中")
+        startForeground(1, new Notification.Builder(this, "runtime_v2").setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
+            .setContentTitle("LearnHarness 运行中").setContentText("点此打开运维面板（重启 / 日志 / 恢复悬浮球）")
             .addAction(new Notification.Action.Builder(null, "运维面板", openOps).build())
-            .setContentIntent(open).setOngoing(true).build());
+            .setContentIntent(openOps).setOngoing(true).build());
         new Thread(this::startRuntime, "learnharness-runtime").start();
     }
 

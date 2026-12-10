@@ -2,14 +2,26 @@ package ai.learnharness.android;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
@@ -21,7 +33,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 
-/** Lightweight native Android operations panel: restart server, view logs, clear imports, check GitHub updates. */
+/** Frosted-glass translucent native operations card for LearnHarness Android. */
 final class OpsPanel {
     static final String PREFS = "lh_android_prefs";
     static final String PREF_SHOW_FAB = "show_ops_fab";
@@ -38,57 +50,241 @@ final class OpsPanel {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(PREF_SHOW_FAB, true);
     }
 
+    private static int dp(Context ctx, int value) {
+        return Math.round(value * ctx.getResources().getDisplayMetrics().density);
+    }
+
+    private static GradientDrawable glassDrawable(Context ctx, int fillColor, int strokeColor, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setCornerRadius(dp(ctx, radiusDp));
+        d.setColor(fillColor);
+        d.setStroke(Math.max(1, dp(ctx, 1)), strokeColor);
+        return d;
+    }
+
+    private static LinearLayout actionTile(Context ctx, String icon, String title, String subtitle, Runnable onClick) {
+        LinearLayout tile = new LinearLayout(ctx);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setPadding(dp(ctx, 14), dp(ctx, 13), dp(ctx, 14), dp(ctx, 13));
+        tile.setBackground(glassDrawable(ctx, Color.argb(34, 255, 255, 255), Color.argb(42, 255, 255, 255), 16));
+        tile.setClickable(true);
+        tile.setFocusable(true);
+        tile.setOnClickListener(v -> onClick.run());
+
+        TextView iconView = new TextView(ctx);
+        iconView.setText(icon);
+        iconView.setTextSize(18f);
+        iconView.setTextColor(Color.rgb(236, 240, 250));
+        tile.addView(iconView);
+
+        TextView titleView = new TextView(ctx);
+        titleView.setText(title);
+        titleView.setTextSize(14f);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setTextColor(Color.rgb(245, 247, 252));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+        tlp.topMargin = dp(ctx, 6);
+        tile.addView(titleView, tlp);
+
+        TextView subView = new TextView(ctx);
+        subView.setText(subtitle);
+        subView.setTextSize(11.5f);
+        subView.setTextColor(Color.argb(175, 220, 226, 240));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
+        slp.topMargin = dp(ctx, 2);
+        tile.addView(subView, slp);
+        return tile;
+    }
+
     static void show(Activity activity, Actions actions) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        String status = RuntimeService.ready
-            ? "运行中 (" + RuntimeService.origin + ")"
-            : (RuntimeService.failure != null ? "异常: " + RuntimeService.failure : "启动中…");
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
         File profile = new File(activity.getFilesDir(), "profile");
         long importsBytes = dirSize(new File(profile, "imports"));
         long workspaceBytes = dirSize(new File(profile, "workspace"));
         boolean fabVisible = isFloatingHandleVisible(activity);
         String version = currentVersion(activity);
 
-        String[] items = new String[]{
-            "重启本地服务（当前：" + status + "）",
-            "查看 / 复制运行日志 (runtime.log)",
-            "清理会话附件缓存 imports（" + formatBytes(importsBytes) + "）",
-            "清理导入文件夹 workspace（" + formatBytes(workspaceBytes) + "）",
-            "检查 GitHub 新版本（当前 v" + version + "）",
-            fabVisible ? "隐藏屏幕悬浮圆点（仍可从通知栏打开）" : "显示屏幕悬浮圆点",
-        };
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(activity, 20), dp(activity, 20), dp(activity, 20), dp(activity, 18));
+        card.setBackground(glassDrawable(activity, Color.argb(206, 24, 26, 34), Color.argb(56, 255, 255, 255), 24));
 
-        new AlertDialog.Builder(activity)
-            .setTitle("LearnHarness 运维面板")
-            .setItems(items, (dialog, which) -> {
-                switch (which) {
-                    case 0:
-                        actions.onRestartRuntime();
-                        break;
-                    case 1:
-                        showRuntimeLog(activity);
-                        break;
-                    case 2:
-                        confirmClearDir(activity, new File(profile, "imports"), "会话附件缓存 (imports)");
-                        break;
-                    case 3:
-                        confirmClearDir(activity, new File(profile, "workspace"), "导入文件夹 (workspace)");
-                        break;
-                    case 4:
-                        checkForUpdates(activity, version);
-                        break;
-                    case 5:
-                        boolean next = !fabVisible;
-                        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(PREF_SHOW_FAB, next).apply();
-                        actions.onToggleFloatingHandle(next);
-                        Toast.makeText(activity, next ? "已显示悬浮圆点" : "已隐藏悬浮圆点，可随时从下拉通知栏打开面板", Toast.LENGTH_LONG).show();
-                        break;
-                    default:
-                        break;
-                }
-            })
-            .setNegativeButton("关闭", null)
-            .show();
+        // Header row: Title + Status pill
+        LinearLayout header = new LinearLayout(activity);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout titleBox = new LinearLayout(activity);
+        titleBox.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(activity);
+        title.setText("LearnHarness 运维");
+        title.setTextSize(18f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(Color.WHITE);
+        titleBox.addView(title);
+
+        TextView ver = new TextView(activity);
+        ver.setText("v" + version + " · 127.0.0.1:43871");
+        ver.setTextSize(11.5f);
+        ver.setTextColor(Color.argb(165, 210, 218, 235));
+        titleBox.addView(ver);
+        header.addView(titleBox, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView badge = new TextView(activity);
+        boolean ok = RuntimeService.ready;
+        badge.setText(ok ? "● 运行中" : (RuntimeService.failure != null ? "● 异常" : "● 启动中"));
+        badge.setTextSize(11.5f);
+        badge.setTextColor(ok ? Color.rgb(110, 231, 183) : Color.rgb(252, 165, 165));
+        badge.setPadding(dp(activity, 10), dp(activity, 4), dp(activity, 10), dp(activity, 4));
+        badge.setBackground(glassDrawable(
+            activity,
+            ok ? Color.argb(45, 16, 185, 129) : Color.argb(45, 239, 68, 68),
+            ok ? Color.argb(90, 52, 211, 153) : Color.argb(90, 248, 113, 113),
+            99
+        ));
+        header.addView(badge);
+        card.addView(header);
+
+        // 2x2 Frosted action grid
+        LinearLayout row1 = new LinearLayout(activity);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r1lp = new LinearLayout.LayoutParams(-1, -2);
+        r1lp.topMargin = dp(activity, 16);
+
+        LinearLayout restartTile = actionTile(activity, "↻", "重启本地服务", "恢复卡顿或断连", () -> {
+            dialog.dismiss();
+            actions.onRestartRuntime();
+        });
+        LinearLayout.LayoutParams leftTileLp = new LinearLayout.LayoutParams(0, -1, 1f);
+        leftTileLp.rightMargin = dp(activity, 5);
+        row1.addView(restartTile, leftTileLp);
+
+        LinearLayout logTile = actionTile(activity, "≡", "运行日志", "查看 / 复制日志", () -> {
+            dialog.dismiss();
+            showRuntimeLog(activity);
+        });
+        LinearLayout.LayoutParams rightTileLp = new LinearLayout.LayoutParams(0, -1, 1f);
+        rightTileLp.leftMargin = dp(activity, 5);
+        row1.addView(logTile, rightTileLp);
+        card.addView(row1, r1lp);
+
+        LinearLayout row2 = new LinearLayout(activity);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(-1, -2);
+        r2lp.topMargin = dp(activity, 10);
+
+        LinearLayout importsTile = actionTile(activity, "⌫", "清理附件缓存", "imports · " + formatBytes(importsBytes), () -> {
+            dialog.dismiss();
+            confirmClearDir(activity, new File(profile, "imports"), "会话附件缓存 (imports)");
+        });
+        row2.addView(importsTile, leftTileLp);
+
+        LinearLayout workspaceTile = actionTile(activity, "▤", "清理导入目录", "workspace · " + formatBytes(workspaceBytes), () -> {
+            dialog.dismiss();
+            confirmClearDir(activity, new File(profile, "workspace"), "导入文件夹 (workspace)");
+        });
+        row2.addView(workspaceTile, rightTileLp);
+        card.addView(row2, r2lp);
+
+        // Full-width Update check row
+        LinearLayout updateRow = actionTile(activity, "↑", "检查 GitHub 新版本", "xukai1567-stack/learnharness-Android", () -> {
+            dialog.dismiss();
+            checkForUpdates(activity, version);
+        });
+        updateRow.setOrientation(LinearLayout.HORIZONTAL);
+        updateRow.setGravity(Gravity.CENTER_VERTICAL);
+        updateRow.removeAllViews();
+        TextView upIcon = new TextView(activity);
+        upIcon.setText("↑");
+        upIcon.setTextSize(16f);
+        upIcon.setTextColor(Color.rgb(147, 197, 253));
+        upIcon.setPadding(0, 0, dp(activity, 10), 0);
+        updateRow.addView(upIcon);
+        LinearLayout upText = new LinearLayout(activity);
+        upText.setOrientation(LinearLayout.VERTICAL);
+        TextView upTitle = new TextView(activity);
+        upTitle.setText("检查 GitHub 新版本");
+        upTitle.setTextSize(13.5f);
+        upTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        upTitle.setTextColor(Color.rgb(245, 247, 252));
+        upText.addView(upTitle);
+        TextView upSub = new TextView(activity);
+        upSub.setText("当前 v" + version + " · 正式签名版可直接覆盖升级");
+        upSub.setTextSize(11f);
+        upSub.setTextColor(Color.argb(170, 210, 218, 235));
+        upText.addView(upSub);
+        updateRow.addView(upText, new LinearLayout.LayoutParams(0, -2, 1f));
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-1, -2);
+        ulp.topMargin = dp(activity, 10);
+        card.addView(updateRow, ulp);
+
+        // Floating ball switch row
+        LinearLayout fabRow = new LinearLayout(activity);
+        fabRow.setOrientation(LinearLayout.HORIZONTAL);
+        fabRow.setGravity(Gravity.CENTER_VERTICAL);
+        fabRow.setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+        fabRow.setBackground(glassDrawable(activity, Color.argb(30, 255, 255, 255), Color.argb(35, 255, 255, 255), 16));
+        LinearLayout fabText = new LinearLayout(activity);
+        fabText.setOrientation(LinearLayout.VERTICAL);
+        TextView fabTitle = new TextView(activity);
+        fabTitle.setText("显示悬浮球");
+        fabTitle.setTextSize(13.5f);
+        fabTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        fabTitle.setTextColor(Color.rgb(245, 247, 252));
+        fabText.addView(fabTitle);
+        TextView fabHint = new TextView(activity);
+        fabHint.setText("关闭后可从「设置 → 通用」、通知栏或长按桌面图标打开");
+        fabHint.setTextSize(10.5f);
+        fabHint.setTextColor(Color.argb(165, 210, 218, 235));
+        fabText.addView(fabHint);
+        fabRow.addView(fabText, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        Switch fabSwitch = new Switch(activity);
+        fabSwitch.setChecked(fabVisible);
+        fabSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(PREF_SHOW_FAB, isChecked).apply();
+            actions.onToggleFloatingHandle(isChecked);
+            Toast.makeText(activity, isChecked ? "已显示悬浮球" : "已隐藏，可在「设置 → 通用」或长按桌面图标重新打开", Toast.LENGTH_LONG).show();
+        });
+        fabRow.addView(fabSwitch);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(-1, -2);
+        flp.topMargin = dp(activity, 10);
+        card.addView(fabRow, flp);
+
+        // Close button
+        TextView closeBtn = new TextView(activity);
+        closeBtn.setText("关闭");
+        closeBtn.setTextSize(13.5f);
+        closeBtn.setTextColor(Color.argb(215, 230, 236, 248));
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setPadding(0, dp(activity, 11), 0, dp(activity, 11));
+        closeBtn.setBackground(glassDrawable(activity, Color.argb(26, 255, 255, 255), Color.argb(38, 255, 255, 255), 14));
+        closeBtn.setOnClickListener(v -> dialog.dismiss());
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+        clp.topMargin = dp(activity, 12);
+        card.addView(closeBtn, clp);
+
+        dialog.setContentView(card);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            WindowManager.LayoutParams wlp = window.getAttributes();
+            int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+            wlp.width = Math.min(dp(activity, 400), screenW - dp(activity, 32));
+            wlp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            wlp.dimAmount = 0.42f;
+            if (Build.VERSION.SDK_INT >= 31) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
+                wlp.setBlurBehindRadius(42);
+            }
+            window.setAttributes(wlp);
+        }
+        dialog.show();
     }
 
     private static void showRuntimeLog(Activity activity) {
