@@ -24,6 +24,7 @@ import {
 	type LibraryDocumentSourceMeta,
 	type LibraryParseJob,
 } from "../../core/library/index.ts";
+import type { MineruTokenEntry } from "../../store/auth.ts";
 import { LibraryStore } from "../../store/library.ts";
 import { hashFileSha256, resolveLibraryPath, streamCopyWithSha256 } from "./disk.ts";
 import { indexParsedDirectory } from "./indexer.ts";
@@ -46,7 +47,12 @@ export class PrivacyConsentRequiredError extends Error {
 export interface LibraryManagerOptions {
 	rootDir?: string;
 	fetcher?: typeof fetch;
-	getAuth?: () => { token?: string; customToken?: string; customBaseUrl?: string };
+	getAuth?: () => {
+		token?: string;
+		tokens?: MineruTokenEntry[];
+		customToken?: string;
+		customBaseUrl?: string;
+	};
 	pollIntervalMs?: number;
 	maxConcurrency?: number;
 	minFreeReserveBytes?: number;
@@ -453,6 +459,7 @@ export class LibraryManager {
 				originalFileAbs,
 				parsedOutputDirAbs,
 				tempDirAbs,
+				libraryRootDir: this.rootDir,
 				signal: controller.signal,
 				fetcher: this.fetcher,
 				getAuth: this.getAuth,

@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS parse_jobs (
 	remote_batch_id TEXT,
 	remote_task_id TEXT,
 	remote_zip_url TEXT,
+	remote_token_id TEXT,
 	user_consented INTEGER NOT NULL DEFAULT 0,
 	attempts INTEGER NOT NULL DEFAULT 0,
 	error TEXT,
@@ -235,6 +236,7 @@ function rowToJob(row: Record<string, unknown>): LibraryParseJob {
 		remoteBatchId: row.remote_batch_id ? String(row.remote_batch_id) : null,
 		remoteTaskId: row.remote_task_id ? String(row.remote_task_id) : null,
 		remoteZipUrl: row.remote_zip_url ? String(row.remote_zip_url) : null,
+		remoteTokenId: row.remote_token_id ? String(row.remote_token_id) : null,
 		userConsented: Boolean(row.user_consented),
 		attempts: Number(row.attempts ?? 0),
 		error: row.error ? String(row.error) : null,
@@ -269,6 +271,10 @@ export class LibraryStore {
 		// instead of lingering in an uncheckpointed -wal file when Android SIGKILLs the app on upgrade.
 		this.db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
 		this.db.exec(SCHEMA_SQL);
+		const jobCols = this.db.prepare("PRAGMA table_info(parse_jobs)").all() as Array<{ name?: string }>;
+		if (!jobCols.some(c => c.name === "remote_token_id")) {
+			this.db.exec("ALTER TABLE parse_jobs ADD COLUMN remote_token_id TEXT");
+		}
 	}
 
 	close(): void {
@@ -429,6 +435,43 @@ export class LibraryStore {
 			updatedAt, id,
 		);
 		return this.getDocument(id);
+	}
+
+	batchClassifyDocuments(
+		docIds: string[],
+		patch: { courseId?: string | null; folder?: string },
+	): LibraryDocument[] {
+		const uniqueIds = [...new Set(docIds.map(id => id.trim()).filter(Boolean))];
+		if (uniqueIds.length === 0) return [];
+		if (patch.courseId !== undefined && patch.courseId !== null && !this.getCourse(patch.courseId)) {
+			throw new Error(`Course not found: ${patch.courseId}`);
+		}
+		const hasCourse = patch.courseId !== undefined;
+		const hasFolder = patch.folder !== undefined;
+		if (!hasCourse && !hasFolder) {
+			return uniqueIds.map(id => this.getDocument(id)).filter((d): d is LibraryDocument => d !== null);
+		}
+		const cleanFolder = hasFolder ? sanitizeFolderPath(patch.folder) : undefined;
+		const updatedAt = nowIso();
+		const updated: LibraryDocument[] = [];
+		this.db.exec("BEGIN");
+		try {
+			for (const id of uniqueIds) {
+				const current = this.getDocument(id);
+				if (!current) continue;
+				const nextCourseId = hasCourse ? patch.courseId! : current.courseId;
+				const nextFolder = cleanFolder !== undefined ? cleanFolder : current.folder;
+				this.db.prepare("UPDATE documents SET course_id = ?, folder = ?, updated_at = ? WHERE id = ?")
+					.run(nextCourseId, nextFolder, updatedAt, id);
+				const nextDoc = this.getDocument(id);
+				if (nextDoc) updated.push(nextDoc);
+			}
+			this.db.exec("COMMIT");
+		} catch (err) {
+			this.db.exec("ROLLBACK");
+			throw err;
+		}
+		return updated;
 	}
 
 	deleteDocument(id: string): boolean {
@@ -763,6 +806,7 @@ export class LibraryStore {
 		remoteBatchId?: string | null;
 		remoteTaskId?: string | null;
 		remoteZipUrl?: string | null;
+		remoteTokenId?: string | null;
 		attempts?: number;
 		error?: string | null;
 	}): LibraryParseJob | null {
@@ -775,18 +819,19 @@ export class LibraryStore {
 		const remoteBatchId = patch.remoteBatchId !== undefined ? patch.remoteBatchId : current.remoteBatchId;
 		const remoteTaskId = patch.remoteTaskId !== undefined ? patch.remoteTaskId : current.remoteTaskId;
 		const remoteZipUrl = patch.remoteZipUrl !== undefined ? patch.remoteZipUrl : current.remoteZipUrl;
+		const remoteTokenId = patch.remoteTokenId !== undefined ? patch.remoteTokenId : (current.remoteTokenId ?? null);
 		const attempts = patch.attempts !== undefined ? patch.attempts : current.attempts;
 		const error = patch.error !== undefined ? patch.error : current.error;
 
 		this.db.prepare(`
 			UPDATE parse_jobs SET
 				state = ?, progress = ?, message = ?,
-				remote_batch_id = ?, remote_task_id = ?, remote_zip_url = ?,
+				remote_batch_id = ?, remote_task_id = ?, remote_zip_url = ?, remote_token_id = ?,
 				attempts = ?, error = ?, updated_at = ?
 			WHERE id = ?
 		`).run(
 			state, progress, message,
-			remoteBatchId, remoteTaskId, remoteZipUrl,
+			remoteBatchId, remoteTaskId, remoteZipUrl, remoteTokenId,
 			attempts, error, updatedAt, id,
 		);
 		return this.getJob(id);

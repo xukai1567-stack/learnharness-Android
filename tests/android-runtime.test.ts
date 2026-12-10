@@ -7,7 +7,7 @@ import test from 'node:test';
 import { downloadFile } from '../components/artifacts/download.ts';
 import { sanitizeAttachmentFilename, saveAndroidAttachmentChunk, saveAndroidAttachments } from '../src/server/android-attachments.ts';
 
-const { authorized, ensureBuiltinPlugins } = createRequire(import.meta.url)('../android/runtime/entry.cjs');
+const { authorized, ensureBuiltinPlugins, installAndroidLinkFallback } = createRequire(import.meta.url)('../android/runtime/entry.cjs');
 test('Android local server requires its per-launch capability and exact host/origin', () => {
     const token = 'a'.repeat(64);
     const headers = { host: '127.0.0.1:49152', cookie: `other=value; lh_android=${token}`, origin: 'http://127.0.0.1:49152' };
@@ -108,6 +108,54 @@ test('Android built-in plugins auto-install and enable once while respecting use
         ensureBuiltinPlugins(dataDir, serverDir);
         const state2 = JSON.parse(fs.readFileSync(path.join(dataDir, 'plugins-state.json'), 'utf8'));
         assert.equal(state2.enabled['zh-cn-ui'], false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('Android link fallback handles SELinux EACCES across sync/callback/promises while preserving EEXIST', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-link-fallback-'));
+    try {
+        const makeDenied = () => Object.assign(new Error('EACCES: permission denied, link'), { code: 'EACCES' });
+        const mockFs = {
+            constants: fs.constants,
+            lstatSync: fs.lstatSync,
+            copyFileSync: fs.copyFileSync,
+            chmodSync: fs.chmodSync,
+            linkSync: (_src: string, _dst: string) => { throw makeDenied(); },
+            link: (_src: string, _dst: string, cb: (err?: unknown) => void) => cb(makeDenied()),
+            promises: {
+                lstat: fs.promises.lstat,
+                copyFile: fs.promises.copyFile,
+                chmod: fs.promises.chmod,
+                link: async (_src: string, _dst: string) => { throw makeDenied(); },
+            },
+        };
+        installAndroidLinkFallback(mockFs);
+        // Idempotent second install does not double-wrap.
+        installAndroidLinkFallback(mockFs);
+
+        const srcSync = path.join(tmp, 'src-sync.tmp');
+        const dstSync = path.join(tmp, 'dst-sync.json');
+        fs.writeFileSync(srcSync, '{"ok":1}', 'utf8');
+        mockFs.linkSync(srcSync, dstSync);
+        assert.equal(fs.readFileSync(dstSync, 'utf8'), '{"ok":1}');
+        assert.throws(() => mockFs.linkSync(srcSync, dstSync), { code: 'EEXIST' });
+
+        const srcPromise = path.join(tmp, 'src-promise.tmp');
+        const dstPromise = path.join(tmp, 'dst-promise.json');
+        fs.writeFileSync(srcPromise, '{"ok":2}', 'utf8');
+        await mockFs.promises.link(srcPromise, dstPromise);
+        assert.equal(fs.readFileSync(dstPromise, 'utf8'), '{"ok":2}');
+        await assert.rejects(() => mockFs.promises.link(srcPromise, dstPromise), { code: 'EEXIST' });
+
+        const srcCb = path.join(tmp, 'src-cb.tmp');
+        const dstCb = path.join(tmp, 'dst-cb.json');
+        fs.writeFileSync(srcCb, '{"ok":3}', 'utf8');
+        await new Promise<void>((resolve, reject) => {
+            mockFs.link(srcCb, dstCb, (err?: unknown) => (err ? reject(err) : resolve()));
+        });
+        assert.equal(fs.readFileSync(dstCb, 'utf8'), '{"ok":3}');
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }

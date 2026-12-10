@@ -13,6 +13,7 @@ import {
 	DownloadIcon,
 	FileArchiveIcon,
 	FileTextIcon,
+	FolderIcon,
 	FolderInputIcon,
 	FolderPlusIcon,
 	HardDriveIcon,
@@ -183,7 +184,13 @@ export function LibraryView() {
 	const [parserSettings, setParserSettings] = useState<LibraryParserSettings>({ ...DEFAULT_LIBRARY_PARSER_SETTINGS });
 
 	const [selectedCourseId, setSelectedCourseId] = useState<string | null>(null); // null = all, "__unfiled__" = unfiled
+	const [selectedFolder, setSelectedFolder] = useState<string | null>(null); // null = all, "__root__" = no folder
 	const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+	const [classifyOpen, setClassifyOpen] = useState(false);
+	const [classifyCourseId, setClassifyCourseId] = useState<string>("__unfiled__");
+	const [classifyNewCourse, setClassifyNewCourse] = useState("");
+	const [classifyFolder, setClassifyFolder] = useState("");
+	const [classifying, setClassifying] = useState(false);
 	const [activeDocId, setActiveDocId] = useState<string | null>(null);
 	const [docDetail, setDocDetail] = useState<DocDetailState | null>(null);
 	const [detailTab, setDetailTab] = useState<"markdown" | "outline" | "figures" | "paths" | "jobs">("markdown");
@@ -672,10 +679,114 @@ export function LibraryView() {
 		});
 	};
 
-	const selectedDocs = useMemo(
-		() => documents.filter((d) => selectedIds.has(d.id)),
-		[documents, selectedIds],
+	const availableFolders = useMemo(() => {
+		const set = new Set<string>();
+		for (const d of documents) {
+			if (d.folder) set.add(d.folder);
+		}
+		return [...set].sort((a, b) => a.localeCompare(b, "zh-CN"));
+	}, [documents]);
+
+	const hasRootDocs = useMemo(
+		() => documents.some((d) => !d.folder),
+		[documents],
 	);
+
+	const visibleDocuments = useMemo(() => {
+		if (selectedFolder === null) return documents;
+		if (selectedFolder === "__root__") return documents.filter((d) => !d.folder);
+		return documents.filter((d) => d.folder === selectedFolder);
+	}, [documents, selectedFolder]);
+
+	const selectedDocs = useMemo(
+		() => visibleDocuments.filter((d) => selectedIds.has(d.id)),
+		[visibleDocuments, selectedIds],
+	);
+
+	const allVisibleSelected = visibleDocuments.length > 0 && selectedDocs.length === visibleDocuments.length;
+
+	const selectCourseTab = (courseId: string | null) => {
+		setSelectedCourseId(courseId);
+		setSelectedFolder(null);
+		setSelectedIds(new Set());
+	};
+
+	const toggleSelectAllVisible = () => {
+		if (allVisibleSelected) {
+			setSelectedIds(new Set());
+			return;
+		}
+		setSelectedIds(new Set(visibleDocuments.map((d) => d.id)));
+	};
+
+	const openClassifyModal = () => {
+		if (selectedDocs.length === 0) return;
+		const uniqueCourses = new Set(selectedDocs.map((d) => d.courseId ?? "__unfiled__"));
+		const uniqueFolders = new Set(selectedDocs.map((d) => d.folder));
+		setClassifyCourseId(
+			uniqueCourses.size === 1
+				? ([...uniqueCourses][0] ?? "__unfiled__")
+				: (effectiveCourseId ?? "__unfiled__"),
+		);
+		setClassifyNewCourse("");
+		setClassifyFolder(
+			uniqueFolders.size === 1
+				? ([...uniqueFolders][0] ?? "")
+				: (selectedFolder && selectedFolder !== "__root__" ? selectedFolder : ""),
+		);
+		setClassifyOpen(true);
+	};
+
+	const handleBatchClassify = async () => {
+		if (selectedDocs.length === 0) return;
+		const isNewCourse = classifyCourseId === "__new__";
+		const newCourseName = isNewCourse ? classifyNewCourse.trim() : "";
+		if (isNewCourse && !newCourseName) {
+			setNotice({ kind: "err", text: "请输入要新建的课程名称" });
+			return;
+		}
+		setClassifying(true);
+		try {
+			const res = await fetch("/api/library/documents", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					docIds: selectedDocs.map((d) => d.id),
+					...(isNewCourse
+						? { newCourseName }
+						: { courseId: classifyCourseId === "__unfiled__" ? null : classifyCourseId }),
+					folder: classifyFolder.trim(),
+				}),
+			});
+			const data = (await res.json()) as {
+				updatedCount?: number;
+				course?: LibraryCourse;
+				error?: string;
+			};
+			if (!res.ok) throw new Error(data.error || "批量归类失败");
+			const targetCourseLabel = isNewCourse
+				? newCourseName
+				: classifyCourseId === "__unfiled__"
+					? "未分类"
+					: (courses.find((c) => c.id === classifyCourseId)?.name ?? "目标课程");
+			const cleanFolder = classifyFolder.trim().replace(/^\/+|\/+$/g, "");
+			const destText = cleanFolder ? `${targetCourseLabel} / ${cleanFolder}` : targetCourseLabel;
+			setClassifyOpen(false);
+			setSelectedIds(new Set());
+			setNotice({
+				kind: "ok",
+				text: `已将 ${data.updatedCount ?? selectedDocs.length} 份资料归类至「${destText}」`,
+			});
+			await fetchLibrary();
+			if (activeDocId && selectedDocs.some((d) => d.id === activeDocId)) {
+				void fetchDocDetail(activeDocId);
+			}
+		} catch (e) {
+			setNotice({ kind: "err", text: e instanceof Error ? e.message : "批量归类失败" });
+		} finally {
+			setClassifying(false);
+		}
+	};
 
 	return (
 		<div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
@@ -846,7 +957,7 @@ export function LibraryView() {
 					<div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs">
 						<button
 							type="button"
-							onClick={() => setSelectedCourseId(null)}
+							onClick={() => selectCourseTab(null)}
 							className={cn(
 								"shrink-0 rounded-full px-2.5 py-1 text-[11px] transition-colors",
 								selectedCourseId === null ? "bg-foreground text-background font-medium" : "bg-muted text-muted-foreground",
@@ -856,7 +967,7 @@ export function LibraryView() {
 						</button>
 						<button
 							type="button"
-							onClick={() => setSelectedCourseId("__unfiled__")}
+							onClick={() => selectCourseTab("__unfiled__")}
 							className={cn(
 								"shrink-0 rounded-full px-2.5 py-1 text-[11px] transition-colors",
 								selectedCourseId === "__unfiled__" ? "bg-foreground text-background font-medium" : "bg-muted text-muted-foreground",
@@ -868,7 +979,7 @@ export function LibraryView() {
 							<button
 								key={c.id}
 								type="button"
-								onClick={() => setSelectedCourseId(c.id)}
+								onClick={() => selectCourseTab(c.id)}
 								className={cn(
 									"shrink-0 rounded-full px-2.5 py-1 text-[11px] transition-colors",
 									selectedCourseId === c.id ? "bg-foreground text-background font-medium" : "bg-muted text-muted-foreground",
@@ -885,6 +996,47 @@ export function LibraryView() {
 							+ 新建课程
 						</button>
 					</div>
+
+					{availableFolders.length > 0 && (
+						<div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs">
+							<FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
+							<button
+								type="button"
+								onClick={() => setSelectedFolder(null)}
+								className={cn(
+									"shrink-0 rounded-md px-2 py-0.5 text-[11px] transition-colors",
+									selectedFolder === null ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50",
+								)}
+							>
+								全部文件夹
+							</button>
+							{hasRootDocs && (
+								<button
+									type="button"
+									onClick={() => setSelectedFolder("__root__")}
+									className={cn(
+										"shrink-0 rounded-md px-2 py-0.5 text-[11px] transition-colors",
+										selectedFolder === "__root__" ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50",
+									)}
+								>
+									根目录
+								</button>
+							)}
+							{availableFolders.map((folder) => (
+								<button
+									key={folder}
+									type="button"
+									onClick={() => setSelectedFolder(folder)}
+									className={cn(
+										"shrink-0 rounded-md px-2 py-0.5 font-mono text-[11px] transition-colors",
+										selectedFolder === folder ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50",
+									)}
+								>
+									/{folder}
+								</button>
+							))}
+						</div>
+					)}
 
 					{showMobileCourseInput && (
 						<form
@@ -975,7 +1127,7 @@ export function LibraryView() {
 					<div className="space-y-0.5 text-xs">
 						<button
 							type="button"
-							onClick={() => setSelectedCourseId(null)}
+							onClick={() => selectCourseTab(null)}
 							className={cn(
 								"flex w-full items-center justify-between rounded px-2 py-1.5 text-left transition-colors",
 								selectedCourseId === null ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50",
@@ -985,7 +1137,7 @@ export function LibraryView() {
 						</button>
 						<button
 							type="button"
-							onClick={() => setSelectedCourseId("__unfiled__")}
+							onClick={() => selectCourseTab("__unfiled__")}
 							className={cn(
 								"flex w-full items-center justify-between rounded px-2 py-1.5 text-left transition-colors",
 								selectedCourseId === "__unfiled__" ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50",
@@ -1003,7 +1155,7 @@ export function LibraryView() {
 							>
 								<button
 									type="button"
-									onClick={() => setSelectedCourseId(c.id)}
+									onClick={() => selectCourseTab(c.id)}
 									className="min-w-0 flex-1 truncate text-left"
 								>
 									{c.name}
@@ -1019,6 +1171,52 @@ export function LibraryView() {
 							</div>
 						))}
 					</div>
+
+					{availableFolders.length > 0 && (
+						<div className="mt-4 border-t border-border pt-3">
+							<div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+								<FolderIcon className="size-3" />
+								<span>子文件夹筛选</span>
+							</div>
+							<div className="space-y-0.5 text-xs">
+								<button
+									type="button"
+									onClick={() => setSelectedFolder(null)}
+									className={cn(
+										"flex w-full items-center rounded px-2 py-1 text-left transition-colors",
+										selectedFolder === null ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50",
+									)}
+								>
+									全部文件
+								</button>
+								{hasRootDocs && (
+									<button
+										type="button"
+										onClick={() => setSelectedFolder("__root__")}
+										className={cn(
+											"flex w-full items-center rounded px-2 py-1 text-left transition-colors",
+											selectedFolder === "__root__" ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50",
+										)}
+									>
+										根目录（无子文件夹）
+									</button>
+								)}
+								{availableFolders.map((folder) => (
+									<button
+										key={folder}
+										type="button"
+										onClick={() => setSelectedFolder(folder)}
+										className={cn(
+											"flex w-full items-center truncate rounded px-2 py-1 text-left font-mono text-[11px] transition-colors",
+											selectedFolder === folder ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50",
+										)}
+									>
+										/{folder}
+									</button>
+								))}
+							</div>
+						</div>
+					)}
 
 					<form
 						onSubmit={(e) => { e.preventDefault(); void handleCreateCourse(); }}
@@ -1087,28 +1285,67 @@ export function LibraryView() {
 
 				{/* Center: Search Results OR Document List (hidden on mobile when previewing a doc full-screen) */}
 				<section className={cn("flex min-h-0 flex-1 flex-col overflow-hidden md:border-r md:border-border", docDetail ? "hidden md:flex" : "flex")}>
-					{selectedDocs.length > 0 && (
-						<div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-accent/40 px-3 py-2 text-xs">
-							<span>已选择 {selectedDocs.length} 份资料</span>
-							<div className="flex items-center gap-1.5">
+					{visibleDocuments.length > 0 && searchHits === null && (
+						<div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-accent/30 px-3 py-2 text-xs">
+							<div className="flex items-center gap-2">
 								<Button
 									type="button"
 									size="sm"
-									onClick={() => requestParseDocs(selectedDocs, false)}
-									className="h-7 text-xs"
+									variant="ghost"
+									onClick={toggleSelectAllVisible}
+									className="h-7 px-2 text-xs text-foreground"
 								>
-									<PlayIcon className="mr-1 size-3" /> 批量解析
+									{allVisibleSelected ? (
+										<CheckSquareIcon className="mr-1.5 size-3.5 text-foreground" />
+									) : (
+										<SquareIcon className="mr-1.5 size-3.5 text-muted-foreground" />
+									)}
+									{allVisibleSelected
+										? `取消全选 (${selectedDocs.length}/${visibleDocuments.length})`
+										: selectedDocs.length > 0
+											? `全选本页 (${selectedDocs.length}/${visibleDocuments.length})`
+											: `一键全选 (${visibleDocuments.length})`}
 								</Button>
-								<Button
-									type="button"
-									size="sm"
-									variant="destructive"
-									onClick={() => void handleDeleteDocs(selectedDocs.map((d) => d.id))}
-									className="h-7 text-xs"
-								>
-									<Trash2Icon className="mr-1 size-3" /> 批量删除
-								</Button>
+								{selectedDocs.length > 0 && !allVisibleSelected && (
+									<button
+										type="button"
+										onClick={() => setSelectedIds(new Set())}
+										className="text-[11px] text-muted-foreground hover:text-foreground"
+									>
+										清空
+									</button>
+								)}
 							</div>
+							{selectedDocs.length > 0 && (
+								<div className="flex flex-wrap items-center gap-1.5">
+									<Button
+										type="button"
+										size="sm"
+										variant="secondary"
+										onClick={openClassifyModal}
+										className="h-7 text-xs"
+									>
+										<FolderInputIcon className="mr-1 size-3" /> 归类到文件夹
+									</Button>
+									<Button
+										type="button"
+										size="sm"
+										onClick={() => requestParseDocs(selectedDocs, false)}
+										className="h-7 text-xs"
+									>
+										<PlayIcon className="mr-1 size-3" /> 批量解析
+									</Button>
+									<Button
+										type="button"
+										size="sm"
+										variant="destructive"
+										onClick={() => void handleDeleteDocs(selectedDocs.map((d) => d.id))}
+										className="h-7 text-xs"
+									>
+										<Trash2Icon className="mr-1 size-3" /> 批量删除
+									</Button>
+								</div>
+							)}
 						</div>
 					)}
 
@@ -1160,9 +1397,17 @@ export function LibraryView() {
 									点击右上角「导入文件」「导入文件夹」或「导入 MinerU ZIP」添加 PDF 教材、课件与题库。解析完成后，教学 Agent 即可按章节、页码与原图精准调用。
 								</p>
 							</div>
+						) : visibleDocuments.length === 0 ? (
+							<div className="flex h-full flex-col items-center justify-center gap-2 py-16 text-center text-muted-foreground">
+								<FolderIcon className="size-8 opacity-40" />
+								<p className="text-sm font-medium text-foreground">当前子文件夹暂无资料</p>
+								<Button type="button" size="sm" variant="secondary" onClick={() => setSelectedFolder(null)} className="h-7 text-xs">
+									查看全部文件
+								</Button>
+							</div>
 						) : (
 							<div className="space-y-2">
-								{documents.map((doc) => {
+								{visibleDocuments.map((doc) => {
 									const checked = selectedIds.has(doc.id);
 									const badge = DOC_STATUS_BADGE[doc.parseStatus];
 									const isSelected = activeDocId === doc.id;
@@ -1945,6 +2190,138 @@ export function LibraryView() {
 								<SparklesIcon className="mr-1.5 size-3.5" /> 向 AI 提问此图
 							</Button>
 						)}
+					</div>
+				</div>
+			)}
+
+			{/* Batch Classify to Course / Subfolder Modal */}
+			{classifyOpen && (
+				<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+					<div className="w-full max-w-md rounded-xl border border-border bg-background p-5 shadow-2xl">
+						<div className="flex items-center justify-between gap-2">
+							<div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+								<FolderInputIcon className="size-4 text-foreground" />
+								<span>批量归类资料（已选 {selectedDocs.length} 份）</span>
+							</div>
+							<button
+								type="button"
+								onClick={() => setClassifyOpen(false)}
+								aria-label="关闭弹窗"
+								className="rounded p-1 text-muted-foreground hover:text-foreground"
+							>
+								<XIcon className="size-4" />
+							</button>
+						</div>
+
+						<div className="mt-4 space-y-4 text-xs">
+							<div className="space-y-1.5">
+								<label className="block text-[11px] font-medium text-muted-foreground">目标课程目录</label>
+								<div className="flex flex-wrap gap-1.5">
+									<button
+										type="button"
+										onClick={() => setClassifyCourseId("__unfiled__")}
+										className={cn(
+											"rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+											classifyCourseId === "__unfiled__"
+												? "border-foreground bg-foreground text-background font-medium"
+												: "border-border bg-muted/50 text-muted-foreground hover:text-foreground",
+										)}
+									>
+										未分类
+									</button>
+									{courses.map((c) => (
+										<button
+											key={c.id}
+											type="button"
+											onClick={() => setClassifyCourseId(c.id)}
+											className={cn(
+												"rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+												classifyCourseId === c.id
+													? "border-foreground bg-foreground text-background font-medium"
+													: "border-border bg-muted/50 text-muted-foreground hover:text-foreground",
+											)}
+										>
+											{c.name}
+										</button>
+									))}
+									<button
+										type="button"
+										onClick={() => setClassifyCourseId("__new__")}
+										className={cn(
+											"rounded-full border border-dashed px-2.5 py-1 text-[11px] transition-colors",
+											classifyCourseId === "__new__"
+												? "border-foreground bg-accent font-medium text-foreground"
+												: "border-border text-muted-foreground hover:text-foreground",
+										)}
+									>
+										+ 新建课程
+									</button>
+								</div>
+
+								{classifyCourseId === "__new__" && (
+									<Input
+										value={classifyNewCourse}
+										onChange={(e) => setClassifyNewCourse(e.target.value)}
+										placeholder="输入新课程名称（例如：高等数学）…"
+										className="mt-2 h-8 text-xs"
+										autoFocus
+									/>
+								)}
+							</div>
+
+							<div className="space-y-1.5">
+								<div className="flex items-center justify-between">
+									<label className="block text-[11px] font-medium text-muted-foreground">
+										子文件夹路径（可选，留空放在根目录）
+									</label>
+									{classifyFolder && (
+										<button
+											type="button"
+											onClick={() => setClassifyFolder("")}
+											className="text-[11px] text-muted-foreground hover:text-foreground"
+										>
+											清空
+										</button>
+									)}
+								</div>
+								<Input
+									value={classifyFolder}
+									onChange={(e) => setClassifyFolder(e.target.value)}
+									placeholder="例如：课件/第1章 或 习题集"
+									className="h-8 font-mono text-xs"
+								/>
+								{availableFolders.length > 0 && (
+									<div className="flex flex-wrap items-center gap-1 pt-0.5">
+										<span className="text-[10px] text-muted-foreground">已有文件夹：</span>
+										{availableFolders.slice(0, 8).map((folder) => (
+											<button
+												key={folder}
+												type="button"
+												onClick={() => setClassifyFolder(folder)}
+												className={cn(
+													"rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
+													classifyFolder.trim() === folder
+														? "border-foreground bg-accent text-foreground"
+														: "border-border text-muted-foreground hover:text-foreground",
+												)}
+											>
+												/{folder}
+											</button>
+										))}
+									</div>
+								)}
+							</div>
+						</div>
+
+						<div className="mt-5 flex items-center justify-end gap-2">
+							<Button type="button" size="sm" variant="ghost" disabled={classifying} onClick={() => setClassifyOpen(false)}>
+								取消
+							</Button>
+							<Button type="button" size="sm" disabled={classifying} onClick={() => void handleBatchClassify()}>
+								{classifying ? <Loader2Icon className="mr-1.5 size-3.5 animate-spin" /> : null}
+								确认移动 ({selectedDocs.length} 份)
+							</Button>
+						</div>
 					</div>
 				</div>
 			)}

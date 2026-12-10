@@ -1,12 +1,24 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2Icon, ExternalLinkIcon, KeyRoundIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
+import {
+	ArrowDownIcon,
+	ArrowUpIcon,
+	CheckCircle2Icon,
+	ExternalLinkIcon,
+	KeyRoundIcon,
+	PencilIcon,
+	PlusIcon,
+	RotateCcwIcon,
+	ShieldAlertIcon,
+	Trash2Icon,
+} from "lucide-react";
 import type {
 	BuiltinParserProviderId,
 	LibraryParserSettings,
 	MinerUCustomProtocol,
 	MinerUModelVersion,
+	MinerUTokenEntrySummary,
 	ParserProviderInfo,
 } from "@/src/core";
 import { Button } from "@/components/ui/button";
@@ -15,6 +27,7 @@ import { Input } from "@/components/ui/input";
 interface LibraryAuthStatus {
 	hasToken: boolean;
 	tokenMask: string;
+	tokens?: MinerUTokenEntrySummary[];
 	hasCustomToken: boolean;
 	customTokenMask: string;
 	customBaseUrl: string;
@@ -25,6 +38,9 @@ export function LibrarySettingsSection() {
 	const [providers, setProviders] = useState<ParserProviderInfo[]>([]);
 	const [auth, setAuth] = useState<LibraryAuthStatus | null>(null);
 	const [tokenInput, setTokenInput] = useState("");
+	const [tokenLabelInput, setTokenLabelInput] = useState("");
+	const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+	const [editingLabelValue, setEditingLabelValue] = useState("");
 	const [customTokenInput, setCustomTokenInput] = useState("");
 	const [saving, setSaving] = useState(false);
 	const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -54,6 +70,12 @@ export function LibrarySettingsSection() {
 		settings?: Partial<LibraryParserSettings>;
 		token?: string | null;
 		customToken?: string | null;
+		addTokens?: Array<{ label?: string; token: string }>;
+		removeTokenId?: string;
+		reorderTokenIds?: string[];
+		updateTokenLabel?: { id: string; label: string };
+		resetTokenId?: string;
+		resetAllTokens?: boolean;
 	}, okMsg = "已保存") => {
 		setSaving(true);
 		setNotice(null);
@@ -73,14 +95,49 @@ export function LibrarySettingsSection() {
 			if (data.settings) setSettings(data.settings);
 			if (data.providers) setProviders(data.providers);
 			if (data.auth) setAuth(data.auth);
-			if (payload.token !== undefined) setTokenInput("");
+			if (payload.token !== undefined || payload.addTokens !== undefined) {
+				setTokenInput("");
+				setTokenLabelInput("");
+			}
 			if (payload.customToken !== undefined) setCustomTokenInput("");
+			if (payload.updateTokenLabel !== undefined) setEditingLabelId(null);
 			setNotice({ kind: "ok", text: okMsg });
 		} catch (e) {
 			setNotice({ kind: "err", text: e instanceof Error ? e.message : "保存失败" });
 		} finally {
 			setSaving(false);
 		}
+	};
+
+	const tokens = auth?.tokens ?? [];
+	const activeCount = tokens.filter((t) => t.status === "active").length;
+	const hasDegradedTokens = tokens.some((t) => t.status !== "active");
+
+	const handleAddTokens = () => {
+		const lines = tokenInput
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter(Boolean);
+		if (lines.length === 0) return;
+		const baseLabel = tokenLabelInput.trim();
+		const addTokens = lines.map((token, idx) => ({
+			label: baseLabel ? (lines.length > 1 ? `${baseLabel} #${idx + 1}` : baseLabel) : undefined,
+			token,
+		}));
+		void savePatch(
+			{ addTokens },
+			addTokens.length > 1 ? `已添加 ${addTokens.length} 个 MinerU Token` : "MinerU API Token 已安全添加",
+		);
+	};
+
+	const moveToken = (idx: number, delta: -1 | 1) => {
+		const target = idx + delta;
+		if (target < 0 || target >= tokens.length) return;
+		const ids = tokens.map((t) => t.id);
+		const [picked] = ids.splice(idx, 1);
+		if (!picked) return;
+		ids.splice(target, 0, picked);
+		void savePatch({ reorderTokenIds: ids }, "已更新 Token 优先级顺序");
 	};
 
 	if (!settings) {
@@ -133,58 +190,212 @@ export function LibrarySettingsSection() {
 				</div>
 			</div>
 
-			{/* Official MinerU API Token */}
-			<div className="space-y-2 rounded-md border border-border p-3">
-				<div className="flex items-center justify-between gap-2">
+			{/* Official MinerU API Token Pool (Priority Failover) */}
+			<div className="space-y-3 rounded-md border border-border p-3">
+				<div className="flex flex-wrap items-center justify-between gap-2">
 					<div className="flex items-center gap-1.5 font-medium text-foreground">
 						<KeyRoundIcon className="size-3.5" />
-						<span>MinerU 官方 API Token（mineru.net）</span>
+						<span>MinerU 官方 API Token（mineru.net 多 Token 顺延）</span>
 					</div>
-					<a
-						href="https://mineru.net/doc/docs/"
-						target="_blank"
-						rel="noreferrer"
-						className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
-					>
-						API 文档 <ExternalLinkIcon className="size-3" />
-					</a>
+					<div className="flex items-center gap-2">
+						{tokens.length > 0 && (
+							<span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+								{activeCount}/{tokens.length} 个可用
+							</span>
+						)}
+						<a
+							href="https://mineru.net/doc/docs/"
+							target="_blank"
+							rel="noreferrer"
+							className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+						>
+							API 文档 <ExternalLinkIcon className="size-3" />
+						</a>
+					</div>
 				</div>
-				<p className="text-[11px] text-muted-foreground">
-					Token 保存在受保护的 <code className="font-mono">auth.json</code>（权限 0600），绝不写入 Git 仓库、普通导出文件或诊断日志。
+				<p className="text-[11px] leading-relaxed text-muted-foreground">
+					按优先级顺序默认使用 #1；遇到每日额度上限（-60018 / -60019 / 429）或 Token 过期/无效（A0211 / A0202 / 401/403）时自动顺延至下一个。「今日上限」状态于北京时间次日 00:00 自动恢复。所有密钥均保存在受保护的 <code className="font-mono">auth.json</code>（权限 0600）。
 				</p>
-				{auth?.hasToken ? (
-					<div className="flex items-center justify-between gap-2 rounded bg-muted/60 px-2.5 py-1.5">
-						<span className="font-mono text-[11px] text-foreground">已配置：{auth.tokenMask}</span>
+
+				{tokens.length > 0 && (
+					<div className="space-y-1.5">
+						<div className="flex items-center justify-between text-[11px] text-muted-foreground">
+							<span>Token 优先级队列（由上至下依次尝试）</span>
+							{hasDegradedTokens && (
+								<Button
+									type="button"
+									variant="ghost"
+									size="sm"
+									disabled={saving}
+									onClick={() => void savePatch({ resetAllTokens: true }, "已重置全部 Token 状态为可用")}
+									className="h-6 px-2 text-[11px] text-foreground"
+								>
+									<RotateCcwIcon className="mr-1 size-3" /> 全部重置状态
+								</Button>
+							)}
+						</div>
+
+						{tokens.map((entry, idx) => {
+							const isEditing = editingLabelId === entry.id;
+							const statusBadge = entry.status === "active"
+								? { label: "可用", cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" }
+								: entry.status === "exhausted"
+									? {
+										label: `今日已上限${entry.exhaustedDay ? ` (${entry.exhaustedDay})` : ""}`,
+										cls: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+									}
+									: { label: "已过期/无效", cls: "bg-destructive/15 text-destructive" };
+
+							return (
+								<div
+									key={entry.id}
+									className="rounded-md border border-border bg-muted/40 px-2.5 py-2"
+								>
+									<div className="flex flex-wrap items-center justify-between gap-2">
+										<div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+											<span className={idx === 0 ? "rounded bg-foreground px-1.5 py-0.5 font-mono text-[10px] font-medium text-background" : "rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"}>
+												#{idx + 1}{idx === 0 ? " 主用" : ""}
+											</span>
+											{isEditing ? (
+												<form
+													onSubmit={(e) => {
+														e.preventDefault();
+														void savePatch(
+															{ updateTokenLabel: { id: entry.id, label: editingLabelValue } },
+															"已更新备注名",
+														);
+													}}
+													className="flex items-center gap-1"
+												>
+													<Input
+														value={editingLabelValue}
+														onChange={(e) => setEditingLabelValue(e.target.value)}
+														placeholder="备注名…"
+														className="h-6 w-28 text-[11px]"
+														autoFocus
+													/>
+													<Button type="submit" size="sm" variant="secondary" disabled={saving} className="h-6 px-2 text-[10px]">
+														确定
+													</Button>
+													<Button
+														type="button"
+														size="sm"
+														variant="ghost"
+														onClick={() => setEditingLabelId(null)}
+														className="h-6 px-1.5 text-[10px]"
+													>
+														取消
+													</Button>
+												</form>
+											) : (
+												<>
+													<span className="truncate text-[11px] font-medium text-foreground">{entry.label}</span>
+													<button
+														type="button"
+														onClick={() => {
+															setEditingLabelId(entry.id);
+															setEditingLabelValue(entry.label);
+														}}
+														aria-label={`编辑 ${entry.label} 备注`}
+														className="text-muted-foreground hover:text-foreground"
+													>
+														<PencilIcon className="size-3" />
+													</button>
+												</>
+											)}
+											<span className="font-mono text-[11px] text-muted-foreground">{entry.mask}</span>
+											<span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${statusBadge.cls}`}>
+												{statusBadge.label}
+											</span>
+										</div>
+
+										<div className="flex shrink-0 items-center gap-1">
+											<Button
+												type="button"
+												variant="ghost"
+												size="sm"
+												disabled={saving || idx === 0}
+												onClick={() => moveToken(idx, -1)}
+												aria-label="上移优先级"
+												className="h-6 w-6 p-0"
+											>
+												<ArrowUpIcon className="size-3" />
+											</Button>
+											<Button
+												type="button"
+												variant="ghost"
+												size="sm"
+												disabled={saving || idx === tokens.length - 1}
+												onClick={() => moveToken(idx, 1)}
+												aria-label="下移优先级"
+												className="h-6 w-6 p-0"
+											>
+												<ArrowDownIcon className="size-3" />
+											</Button>
+											{entry.status !== "active" && (
+												<Button
+													type="button"
+													variant="ghost"
+													size="sm"
+													disabled={saving}
+													onClick={() => void savePatch({ resetTokenId: entry.id }, `已恢复「${entry.label}」为可用状态`)}
+													className="h-6 px-1.5 text-[10px] text-foreground"
+												>
+													<RotateCcwIcon className="mr-0.5 size-3" /> 重置
+												</Button>
+											)}
+											<Button
+												type="button"
+												variant="ghost"
+												size="sm"
+												disabled={saving}
+												onClick={() => void savePatch({ removeTokenId: entry.id }, `已移除「${entry.label}」`)}
+												aria-label={`删除 ${entry.label}`}
+												className="h-6 px-1.5 text-[11px] text-destructive hover:text-destructive"
+											>
+												<Trash2Icon className="size-3" />
+											</Button>
+										</div>
+									</div>
+									{entry.status !== "active" && entry.lastError && (
+										<p className="mt-1 truncate text-[10px] text-muted-foreground" title={entry.lastError}>
+											最近原因：{entry.lastError}
+										</p>
+									)}
+								</div>
+							);
+						})}
+					</div>
+				)}
+
+				<div className="space-y-2 rounded-md border border-dashed border-border p-2.5">
+					<div className="flex flex-col gap-2 sm:flex-row">
+						<Input
+							type="text"
+							placeholder="可选备注名（如：主号 / 备用2）"
+							value={tokenLabelInput}
+							onChange={(e) => setTokenLabelInput(e.target.value)}
+							className="h-8 text-xs sm:w-44"
+						/>
+						<textarea
+							rows={tokenInput.includes("\n") ? 3 : 1}
+							autoComplete="off"
+							spellCheck={false}
+							placeholder="粘贴单个 Token，或每行一个批量导入多个备用 Token…"
+							value={tokenInput}
+							onChange={(e) => setTokenInput(e.target.value)}
+							className="min-h-8 flex-1 resize-y rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs placeholder:font-sans placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+						/>
 						<Button
 							type="button"
-							variant="ghost"
 							size="sm"
-							disabled={saving}
-							onClick={() => void savePatch({ token: "" }, "已清除 MinerU API Token")}
-							className="h-6 px-2 text-[11px] text-destructive hover:text-destructive"
+							disabled={saving || !tokenInput.trim()}
+							onClick={handleAddTokens}
+							className="h-8 shrink-0 text-xs"
 						>
-							<Trash2Icon className="mr-1 size-3" /> 清除
+							<PlusIcon className="mr-1 size-3.5" /> 添加 Token
 						</Button>
 					</div>
-				) : null}
-				<div className="flex items-center gap-2">
-					<Input
-						type="password"
-						autoComplete="off"
-						placeholder={auth?.hasToken ? "输入新 Token 以覆盖…" : "粘贴 mineru.net API Token…"}
-						value={tokenInput}
-						onChange={(e) => setTokenInput(e.target.value)}
-						className="h-8 text-xs font-mono"
-					/>
-					<Button
-						type="button"
-						size="sm"
-						disabled={saving || !tokenInput.trim()}
-						onClick={() => void savePatch({ token: tokenInput.trim() }, "MinerU API Token 已安全保存")}
-						className="h-8 shrink-0 text-xs"
-					>
-						保存 Token
-					</Button>
 				</div>
 			</div>
 

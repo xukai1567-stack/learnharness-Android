@@ -144,6 +144,18 @@ export interface LibraryFigure {
 	bbox: number[] | null;
 }
 
+export type MinerUTokenStatusState = "active" | "exhausted" | "invalid";
+
+export interface MinerUTokenEntrySummary {
+	id: string;
+	label: string;
+	mask: string;
+	status: MinerUTokenStatusState;
+	exhaustedDay: string | null;
+	lastError: string | null;
+	updatedAt: string | null;
+}
+
 export interface LibraryParseJob {
 	id: string;
 	docId: string;
@@ -156,6 +168,7 @@ export interface LibraryParseJob {
 	remoteBatchId: string | null;
 	remoteTaskId: string | null;
 	remoteZipUrl: string | null;
+	remoteTokenId?: string | null;
 	userConsented: boolean;
 	attempts: number;
 	error: string | null;

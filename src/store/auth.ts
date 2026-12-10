@@ -19,6 +19,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 import { AUTH_FILE } from "../../config.ts";
 import type { AuthStore } from "../core/ports.ts";
 import { CUSTOM_PROVIDER } from "../core/auth-keys.ts";
@@ -30,13 +31,24 @@ import { writeFileAtomicSync } from "./atomic-write.ts";
 const CUSTOM_STT_AUTH = "LH_CUSTOM_STT_AUTH";
 export interface CustomSttAuth { baseUrl: string; key: string }
 
-/** MinerU document parser credentials (official cloud token + optional custom
+/** MinerU document parser credentials (official cloud tokens + optional custom
  * server token). Stored as a structured object in auth.json (0600), so it is
  * never projected into process.env, settings.json, git repos, or backups. */
 const MINERU_AUTH = "LH_MINERU_AUTH";
+export interface MineruTokenEntry {
+	/** Non-secret stable identifier for priority ordering, status tracking & job resume. */
+	id: string;
+	/** Optional user-facing label/remark (e.g. "主账号", "备用2"). */
+	label?: string;
+	/** Secret official MinerU Cloud API token (mineru.net). */
+	token: string;
+}
+
 export interface MineruAuth {
-	/** Official MinerU Cloud API token (mineru.net). */
+	/** Legacy primary MinerU Cloud API token (always kept in sync with tokens[0]?.token). */
 	token?: string;
+	/** Priority-ordered official MinerU Cloud API tokens (index 0 = highest priority). */
+	tokens?: MineruTokenEntry[];
 	/** Optional Bearer token for a custom MinerU server. */
 	customToken?: string;
 	/** Bound custom server base URL for customToken. */
@@ -194,6 +206,56 @@ export function writeCustomSttAuth(credential: CustomSttAuth | undefined): void 
 }
 
 const TOKEN_SHAPE = /^[!-~]{1,8192}$/;
+const TOKEN_ID_SHAPE = /^[A-Za-z0-9_-]{3,64}$/;
+
+function legacyMineruTokenId(token: string): string {
+	return `tok_${createHash("sha256").update(`legacy:${token}`).digest("hex").slice(0, 12)}`;
+}
+
+export function createMineruTokenId(): string {
+	return `tok_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+}
+
+function normalizeMineruTokenEntries(
+	rawTokens: unknown,
+	fallbackSingleToken?: unknown,
+): MineruTokenEntry[] {
+	const out: MineruTokenEntry[] = [];
+	const seenTokens = new Set<string>();
+	const seenIds = new Set<string>();
+
+	const pushEntry = (candidate: { id?: unknown; label?: unknown; token?: unknown }, defaultLabel?: string) => {
+		if (typeof candidate.token !== "string" || !TOKEN_SHAPE.test(candidate.token)) return;
+		if (seenTokens.has(candidate.token)) return;
+		seenTokens.add(candidate.token);
+
+		let id = typeof candidate.id === "string" && TOKEN_ID_SHAPE.test(candidate.id.trim())
+			? candidate.id.trim()
+			: legacyMineruTokenId(candidate.token);
+		while (seenIds.has(id)) {
+			id = createMineruTokenId();
+		}
+		seenIds.add(id);
+
+		const rawLabel = typeof candidate.label === "string" ? candidate.label.trim().slice(0, 64) : "";
+		const label = rawLabel || defaultLabel;
+		out.push({ id, ...(label ? { label } : {}), token: candidate.token });
+	};
+
+	if (Array.isArray(rawTokens)) {
+		for (const item of rawTokens) {
+			if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+			const entry = item as Record<string, unknown>;
+			pushEntry({ id: entry.id, label: entry.label, token: entry.token });
+		}
+	}
+
+	if (out.length === 0 && typeof fallbackSingleToken === "string" && TOKEN_SHAPE.test(fallbackSingleToken)) {
+		pushEntry({ id: legacyMineruTokenId(fallbackSingleToken), token: fallbackSingleToken }, "默认 Token");
+	}
+
+	return out;
+}
 
 /** Read MinerU credentials from protected auth.json. Never leaks into process.env. */
 export function readMineruAuth(): MineruAuth {
@@ -202,7 +264,11 @@ export function readMineruAuth(): MineruAuth {
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
 		const rec = raw as Record<string, unknown>;
 		const out: MineruAuth = {};
-		if (typeof rec.token === "string" && TOKEN_SHAPE.test(rec.token)) out.token = rec.token;
+		const tokens = normalizeMineruTokenEntries(rec.tokens, rec.token);
+		if (tokens.length > 0) {
+			out.tokens = tokens;
+			out.token = tokens[0]!.token;
+		}
 		if (typeof rec.customToken === "string" && TOKEN_SHAPE.test(rec.customToken)) out.customToken = rec.customToken;
 		if (typeof rec.customBaseUrl === "string" && rec.customBaseUrl.length <= 2048) out.customBaseUrl = rec.customBaseUrl;
 		return out;
@@ -213,10 +279,16 @@ export function readMineruAuth(): MineruAuth {
 export function writeMineruAuth(credential: MineruAuth | undefined): void {
 	const map = readStoredMap();
 	const cleaned: MineruAuth = {};
-	if (credential?.token && TOKEN_SHAPE.test(credential.token)) cleaned.token = credential.token;
+	const tokens = credential
+		? normalizeMineruTokenEntries(credential.tokens, credential.tokens === undefined ? credential.token : undefined)
+		: [];
+	if (tokens.length > 0) {
+		cleaned.tokens = tokens;
+		cleaned.token = tokens[0]!.token;
+	}
 	if (credential?.customToken && TOKEN_SHAPE.test(credential.customToken)) cleaned.customToken = credential.customToken;
 	if (credential?.customBaseUrl) cleaned.customBaseUrl = credential.customBaseUrl;
-	if (cleaned.token || cleaned.customToken) {
+	if ((cleaned.tokens && cleaned.tokens.length > 0) || cleaned.customToken) {
 		map[MINERU_AUTH] = cleaned;
 	} else {
 		if (!Object.hasOwn(map, MINERU_AUTH)) return;

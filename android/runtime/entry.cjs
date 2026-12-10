@@ -103,9 +103,81 @@ function ensureBuiltinPlugins(dataDir, serverDir) {
     }
 }
 
-module.exports = { authorized, recoverDataRestore, ensureBuiltinPlugins };
+const LINK_FALLBACK_INSTALLED = Symbol.for('learnharness.android.linkFallback');
+
+function isLinkDeniedError(error) {
+    const code = error && typeof error === 'object' ? error.code : undefined;
+    return code === 'EACCES' || code === 'EPERM' || code === 'ENOSYS';
+}
+
+/**
+ * Android SELinux blocks hard links (`link(2)`) inside app-private directories with EACCES.
+ * Community plugins (e.g. question-patterns) use `fs.link` / `fs.linkSync` / `fs.promises.link`
+ * for exclusive atomic writes (`write tmp` -> `link(tmp, target)` -> `unlink(tmp)`).
+ * Fall back to exclusive copy (`COPYFILE_EXCL`) only when `link` is denied, preserving EEXIST semantics.
+ */
+function installAndroidLinkFallback(fsMod = fs) {
+    if (!fsMod || fsMod[LINK_FALLBACK_INSTALLED]) return fsMod;
+    const origLinkSync = fsMod.linkSync;
+    const origLink = fsMod.link;
+    const origPromisesLink = fsMod.promises && fsMod.promises.link;
+    const exclFlag = (fsMod.constants && fsMod.constants.COPYFILE_EXCL) || fs.constants.COPYFILE_EXCL;
+
+    if (typeof origLinkSync === 'function') {
+        fsMod.linkSync = function linkSyncWithAndroidFallback(existingPath, newPath) {
+            try {
+                return origLinkSync.call(this, existingPath, newPath);
+            } catch (error) {
+                if (!isLinkDeniedError(error)) throw error;
+                const stat = fsMod.lstatSync(existingPath);
+                if (stat.isDirectory()) throw error;
+                fsMod.copyFileSync(existingPath, newPath, exclFlag);
+                try { fsMod.chmodSync(newPath, stat.mode & 0o777); } catch {}
+            }
+        };
+    }
+
+    async function fallbackCopyExclAsync(existingPath, newPath, originalError) {
+        const stat = await fsMod.promises.lstat(existingPath);
+        if (stat.isDirectory()) throw originalError;
+        await fsMod.promises.copyFile(existingPath, newPath, exclFlag);
+        try { await fsMod.promises.chmod(newPath, stat.mode & 0o777); } catch {}
+    }
+
+    if (fsMod.promises && typeof origPromisesLink === 'function') {
+        fsMod.promises.link = async function linkPromisesWithAndroidFallback(existingPath, newPath) {
+            try {
+                return await origPromisesLink.call(this, existingPath, newPath);
+            } catch (error) {
+                if (!isLinkDeniedError(error)) throw error;
+                await fallbackCopyExclAsync(existingPath, newPath, error);
+            }
+        };
+    }
+
+    if (typeof origLink === 'function') {
+        fsMod.link = function linkWithAndroidFallback(existingPath, newPath, callback) {
+            return origLink.call(this, existingPath, newPath, (error) => {
+                if (!error || !isLinkDeniedError(error)) {
+                    if (typeof callback === 'function') callback(error);
+                    return;
+                }
+                fallbackCopyExclAsync(existingPath, newPath, error).then(
+                    () => { if (typeof callback === 'function') callback(null); },
+                    (fallbackErr) => { if (typeof callback === 'function') callback(fallbackErr); },
+                );
+            });
+        };
+    }
+
+    Object.defineProperty(fsMod, LINK_FALLBACK_INSTALLED, { value: true, enumerable: false });
+    return fsMod;
+}
+
+module.exports = { authorized, recoverDataRestore, ensureBuiltinPlugins, installAndroidLinkFallback };
 
 if (require.main === module) {
+    installAndroidLinkFallback(fs);
     const port = Number(process.env.PORT);
     const token = process.env.LH_ANDROID_TOKEN;
     if (!Number.isInteger(port) || port < 1024 || !token || token.length !== 64) throw new Error('Missing Android runtime capability');

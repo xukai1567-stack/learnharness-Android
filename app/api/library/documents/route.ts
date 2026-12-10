@@ -198,3 +198,59 @@ export async function POST(request: Request) {
 		);
 	}
 }
+
+export async function PATCH(request: Request) {
+	try {
+		const body = (await request.json()) as {
+			docIds?: unknown;
+			courseId?: string | null;
+			newCourseName?: string;
+			folder?: string;
+		};
+		if (!Array.isArray(body.docIds) || body.docIds.length === 0) {
+			return NextResponse.json({ error: "请先选择需要分类的资料" }, { status: 400, headers: NO_STORE });
+		}
+		const docIds = body.docIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+		if (docIds.length === 0) {
+			return NextResponse.json({ error: "资料 ID 无效" }, { status: 400, headers: NO_STORE });
+		}
+
+		const mgr = getLibraryManager();
+		let targetCourseId: string | null | undefined = undefined;
+		let createdCourse = undefined;
+
+		if (typeof body.newCourseName === "string" && body.newCourseName.trim()) {
+			const cleanName = body.newCourseName.trim();
+			const existing = mgr.store.listCourses().find(
+				c => c.name.toLowerCase() === cleanName.toLowerCase(),
+			);
+			const course = existing ?? mgr.store.createCourse({ name: cleanName });
+			if (!existing) createdCourse = course;
+			targetCourseId = course.id;
+		} else if (body.courseId !== undefined) {
+			targetCourseId = body.courseId === null || body.courseId === "__unfiled__" || body.courseId === ""
+				? null
+				: String(body.courseId);
+		}
+
+		const updated = mgr.store.batchClassifyDocuments(docIds, {
+			...(targetCourseId !== undefined ? { courseId: targetCourseId } : {}),
+			...(body.folder !== undefined ? { folder: String(body.folder) } : {}),
+		});
+
+		return NextResponse.json(
+			{
+				updatedCount: updated.length,
+				documents: updated,
+				...(createdCourse ? { course: createdCourse } : {}),
+				courses: mgr.store.listCourses(),
+			},
+			{ headers: NO_STORE },
+		);
+	} catch (error) {
+		return NextResponse.json(
+			{ error: error instanceof Error ? error.message : "批量分类失败" },
+			{ status: 400, headers: NO_STORE },
+		);
+	}
+}

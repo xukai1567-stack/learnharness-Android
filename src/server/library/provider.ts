@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { LIBRARY_DIR } from "../../../config.ts";
 import {
 	MINERU_CLOUD_BASE_URL,
 	normalizeParserBaseUrl,
@@ -20,10 +21,11 @@ import {
 	type ParserProviderId,
 	type ParserProviderInfo,
 } from "../../core/library/index.ts";
-import { readMineruAuth } from "../../store/auth.ts";
+import { readMineruAuth, type MineruTokenEntry } from "../../store/auth.ts";
 import { openPdfBytes } from "../../agent/subagents/pdf-ops.ts";
 import { streamResponseToFile } from "./disk.ts";
 import { safeExtractZip } from "./safe-zip.ts";
+import { markMineruTokenState, readMineruTokenStates } from "./settings.ts";
 
 export interface ParseExecutionContext {
 	job: LibraryParseJob;
@@ -31,10 +33,17 @@ export interface ParseExecutionContext {
 	originalFileAbs: string;
 	parsedOutputDirAbs: string;
 	tempDirAbs: string;
+	/** Root directory of the active LibraryManager (used to scope token status persistence). */
+	libraryRootDir?: string;
 	signal: AbortSignal;
 	fetcher: typeof fetch;
 	/** Optional override for auth lookup (used in unit tests). */
-	getAuth?: () => { token?: string; customToken?: string; customBaseUrl?: string };
+	getAuth?: () => {
+		token?: string;
+		tokens?: MineruTokenEntry[];
+		customToken?: string;
+		customBaseUrl?: string;
+	};
 	/** Persist intermediate job state + remote IDs so restarts can resume seamlessly. */
 	updateJob(patch: {
 		state?: ParseJobState;
@@ -43,9 +52,12 @@ export interface ParseExecutionContext {
 		remoteBatchId?: string | null;
 		remoteTaskId?: string | null;
 		remoteZipUrl?: string | null;
+		remoteTokenId?: string | null;
 	}): void;
 	/** Poll interval override for tests (ms). */
 	pollIntervalMs?: number;
+	/** Clock override for Beijing-date daily quota reset tests. */
+	now?: () => Date;
 }
 
 export interface DocumentParserProvider {
@@ -134,11 +146,84 @@ export const nativeDocumentProvider: DocumentParserProvider = {
 
 // ─── Shared MinerU v4 Cloud / v4-Compat Flow ──────────────────────────────────
 
+export type MinerUTokenIssueKind = "quota" | "invalid";
+
+export class MinerUTokenIssueError extends Error {
+	constructor(
+		readonly issueKind: MinerUTokenIssueKind,
+		readonly apiCode: string | number | undefined,
+		message: string,
+	) {
+		super(message);
+		this.name = "MinerUTokenIssueError";
+	}
+}
+
+const QUOTA_ERROR_CODES = new Set<string>(["-60018", "-60019"]);
+const INVALID_TOKEN_CODES = new Set<string>(["A0202", "A0211"]);
+const QUOTA_MESSAGE_RE = /每日解析|任务数量已达上限|明日再来|额度不足|额度已用尽|daily\s*(quota|limit)|quota\s*(exhausted|exceeded)|too many requests/i;
+const INVALID_TOKEN_RE = /token\s*(expired|error|invalid)|invalid\s*token|token\s*(过期|无效|错误)|鉴权失败|用户认证失败|unauthorized/i;
+
+export function classifyMineruV4Failure(input: {
+	httpStatus?: number;
+	apiCode?: string | number;
+	message?: string;
+}): MinerUTokenIssueKind | null {
+	const codeStr = input.apiCode !== undefined && input.apiCode !== null ? String(input.apiCode).trim() : "";
+	const msg = input.message ?? "";
+
+	if (QUOTA_ERROR_CODES.has(codeStr) || input.httpStatus === 429 || QUOTA_MESSAGE_RE.test(msg)) {
+		return "quota";
+	}
+	if (
+		INVALID_TOKEN_CODES.has(codeStr.toUpperCase())
+		|| input.httpStatus === 401
+		|| input.httpStatus === 403
+		|| INVALID_TOKEN_RE.test(msg)
+	) {
+		return "invalid";
+	}
+	return null;
+}
+
+function maybeExtractApiCodeAndMsg(detail: string): { code?: string | number; msg?: string } {
+	try {
+		const parsed = JSON.parse(detail) as { code?: unknown; msg?: unknown; message?: unknown };
+		const code = typeof parsed.code === "number" || typeof parsed.code === "string" ? parsed.code : undefined;
+		const msg = typeof parsed.msg === "string"
+			? parsed.msg
+			: typeof parsed.message === "string"
+				? parsed.message
+				: undefined;
+		return { code, msg };
+	} catch {
+		return {};
+	}
+}
+
+function throwClassifiedIfRequested(
+	throwTokenIssue: boolean,
+	input: { httpStatus?: number; apiCode?: string | number; message: string },
+): void {
+	if (throwTokenIssue) {
+		const kind = classifyMineruV4Failure({
+			httpStatus: input.httpStatus,
+			apiCode: input.apiCode,
+			message: input.message,
+		});
+		if (kind) {
+			throw new MinerUTokenIssueError(kind, input.apiCode, input.message);
+		}
+	}
+}
+
 async function executeMinerUV4Flow(
 	ctx: ParseExecutionContext,
 	baseUrl: string,
 	token: string | undefined,
+	flowOpts?: { throwTokenIssueError?: boolean },
 ): Promise<void> {
+	const detectTokenIssue = Boolean(flowOpts?.throwTokenIssueError);
 	const headers: Record<string, string> = { "Content-Type": "application/json" };
 	if (token) headers["Authorization"] = `Bearer ${token}`;
 
@@ -171,15 +256,27 @@ async function executeMinerUV4Flow(
 		});
 		if (!initRes.ok) {
 			const detail = await initRes.text().catch(() => "");
-			throw new Error(`MinerU batch init failed (${initRes.status}): ${detail.slice(0, 300)}`);
+			const extracted = maybeExtractApiCodeAndMsg(detail);
+			const errMsg = `MinerU batch init failed (${initRes.status}): ${(extracted.msg ?? detail).slice(0, 300)}`;
+			throwClassifiedIfRequested(detectTokenIssue, {
+				httpStatus: initRes.status,
+				apiCode: extracted.code,
+				message: errMsg,
+			});
+			throw new Error(errMsg);
 		}
 		const initJson = (await initRes.json()) as {
-			code?: number;
+			code?: number | string;
 			msg?: string;
 			data?: { batch_id?: string; file_urls?: string[] };
 		};
-		if (initJson.code !== undefined && initJson.code !== 0) {
-			throw new Error(`MinerU API error (${initJson.code}): ${initJson.msg ?? "request rejected"}`);
+		if (initJson.code !== undefined && initJson.code !== 0 && initJson.code !== "0") {
+			const errMsg = `MinerU API error (${initJson.code}): ${initJson.msg ?? "request rejected"}`;
+			throwClassifiedIfRequested(detectTokenIssue, {
+				apiCode: initJson.code,
+				message: errMsg,
+			});
+			throw new Error(errMsg);
 		}
 		batchId = initJson.data?.batch_id ?? null;
 		const uploadUrl = initJson.data?.file_urls?.[0];
@@ -236,11 +333,18 @@ async function executeMinerUV4Flow(
 			}
 			if (!statusRes.ok) {
 				const detail = await statusRes.text().catch(() => "");
-				throw new Error(`MinerU status poll failed (${statusRes.status}): ${detail.slice(0, 200)}`);
+				const extracted = maybeExtractApiCodeAndMsg(detail);
+				const errMsg = `MinerU status poll failed (${statusRes.status}): ${(extracted.msg ?? detail).slice(0, 200)}`;
+				throwClassifiedIfRequested(detectTokenIssue, {
+					httpStatus: statusRes.status,
+					apiCode: extracted.code,
+					message: errMsg,
+				});
+				throw new Error(errMsg);
 			}
 			consecutiveTransientErrors = 0;
 			const statusJson = (await statusRes.json()) as {
-				code?: number;
+				code?: number | string;
 				msg?: string;
 				data?: {
 					extract_result?: Array<{
@@ -252,8 +356,13 @@ async function executeMinerUV4Flow(
 					}>;
 				};
 			};
-			if (statusJson.code !== undefined && statusJson.code !== 0) {
-				throw new Error(`MinerU poll error (${statusJson.code}): ${statusJson.msg ?? "unknown"}`);
+			if (statusJson.code !== undefined && statusJson.code !== 0 && statusJson.code !== "0") {
+				const errMsg = `MinerU poll error (${statusJson.code}): ${statusJson.msg ?? "unknown"}`;
+				throwClassifiedIfRequested(detectTokenIssue, {
+					apiCode: statusJson.code,
+					message: errMsg,
+				});
+				throw new Error(errMsg);
 			}
 			const item = statusJson.data?.extract_result?.[0];
 			if (!item) {
@@ -273,7 +382,11 @@ async function executeMinerUV4Flow(
 				break;
 			}
 			if (state === "failed" || state === "error") {
-				throw new Error(`MinerU parse failed: ${item.err_msg || "remote parser error"}`);
+				const errMsg = `MinerU parse failed: ${item.err_msg || "remote parser error"}`;
+				throwClassifiedIfRequested(detectTokenIssue, {
+					message: item.err_msg || errMsg,
+				});
+				throw new Error(errMsg);
 			}
 			if (state === "running" || state === "converting" || state === "processing") {
 				const ep = item.extract_progress;
@@ -312,22 +425,149 @@ async function executeMinerUV4Flow(
 	}
 }
 
-// ─── 2. Official MinerU Cloud v4 Provider ─────────────────────────────────────
+// ─── 2. Official MinerU Cloud v4 Provider (Multi-Token Priority Failover) ─────
+
+function resolveConfiguredCloudTokens(auth: {
+	token?: string;
+	tokens?: MineruTokenEntry[];
+}): MineruTokenEntry[] {
+	if (auth.tokens && auth.tokens.length > 0) return auth.tokens;
+	if (auth.token) return [{ id: "default", label: "默认 Token", token: auth.token }];
+	return [];
+}
+
+function clearJobBatchForFailover(ctx: ParseExecutionContext): void {
+	ctx.job.remoteBatchId = null;
+	ctx.job.remoteTaskId = null;
+	ctx.job.remoteZipUrl = null;
+	ctx.job.remoteTokenId = null;
+	ctx.updateJob({
+		remoteBatchId: null,
+		remoteTaskId: null,
+		remoteZipUrl: null,
+		remoteTokenId: null,
+	});
+}
 
 export const mineruCloudV4Provider: DocumentParserProvider = {
 	info: {
 		id: "mineru-cloud",
 		name: "MinerU 官方云端 API (v4)",
-		description: "使用 mineru.net 官方精准解析 API（支持公式、表格、OCR、插图提取与断点恢复）。",
+		description: "使用 mineru.net 官方精准解析 API（支持公式、表格、OCR、多 Token 自动顺延与断点恢复）。",
 		requiresCloudUpload: true,
 		supportsRemoteResume: true,
 	},
 	async execute(ctx) {
+		// If remoteZipUrl is already ready, download directly without consuming token quota.
+		if (ctx.job.remoteZipUrl) {
+			await executeMinerUV4Flow(ctx, MINERU_CLOUD_BASE_URL, undefined);
+			return;
+		}
+
 		const auth = ctx.getAuth ? ctx.getAuth() : readMineruAuth();
-		if (!auth.token) {
+		const configured = resolveConfiguredCloudTokens(auth);
+		if (configured.length === 0) {
 			throw new Error("未配置 MinerU API Token，请先在设置中填写后再解析。");
 		}
-		await executeMinerUV4Flow(ctx, MINERU_CLOUD_BASE_URL, auth.token);
+
+		const stateRoot = ctx.libraryRootDir ?? LIBRARY_DIR;
+		const now = () => (ctx.now ? ctx.now() : new Date());
+		const triedIds = new Set<string>();
+
+		// Step 1: When resuming an existing remoteBatchId, stay pinned to the creating token first.
+		if (ctx.job.remoteBatchId) {
+			const pinned = (ctx.job.remoteTokenId
+				? configured.find(t => t.id === ctx.job.remoteTokenId)
+				: undefined) ?? configured[0]!;
+			triedIds.add(pinned.id);
+			if (!ctx.job.remoteTokenId) {
+				ctx.job.remoteTokenId = pinned.id;
+				ctx.updateJob({ remoteTokenId: pinned.id });
+			}
+			try {
+				await executeMinerUV4Flow(ctx, MINERU_CLOUD_BASE_URL, pinned.token, { throwTokenIssueError: true });
+				return;
+			} catch (err) {
+				if (!(err instanceof MinerUTokenIssueError)) throw err;
+				markMineruTokenState(
+					pinned.id,
+					{ status: err.issueKind === "quota" ? "exhausted" : "invalid", lastError: err.message },
+					stateRoot,
+					now(),
+				);
+				clearJobBatchForFailover(ctx);
+				ctx.updateJob({
+					state: "queued_upload",
+					progress: 4,
+					message: `${pinned.label || "原 Token"} ${err.issueKind === "quota" ? "已达日上限" : "已失效"}，正在切换到备用 Token 重传…`,
+				});
+			}
+		}
+
+		// Step 2: Priority failover over currently active tokens (index 0 -> 1 -> 2 ...).
+		const currentStates = readMineruTokenStates(stateRoot, now());
+		const candidates = configured.filter((entry) => {
+			if (triedIds.has(entry.id)) return false;
+			const st = currentStates[entry.id];
+			return !st || st.status === "active";
+		});
+
+		if (candidates.length === 0) {
+			throw new Error("所有 MinerU Token 今日额度已用尽（北京时间 00:00 自动恢复）或已失效，请在「解析设置」中添加备用 Token 或重置状态。");
+		}
+
+		let lastTokenErr: MinerUTokenIssueError | null = null;
+		for (let i = 0; i < candidates.length; i++) {
+			ctx.signal.throwIfAborted();
+			const cand = candidates[i]!;
+			// Re-check persisted state in case a concurrent worker already exhausted this token.
+			const latestStates = readMineruTokenStates(stateRoot, now());
+			const liveStatus = latestStates[cand.id]?.status;
+			if (liveStatus === "exhausted" || liveStatus === "invalid") {
+				continue;
+			}
+
+			const idxLabel = cand.label || `Token #${configured.indexOf(cand) + 1}`;
+			ctx.job.remoteTokenId = cand.id;
+			ctx.updateJob({
+				remoteTokenId: cand.id,
+				...(configured.length > 1
+					? { message: `正在使用「${idxLabel}」连接 MinerU…` }
+					: {}),
+			});
+
+			try {
+				await executeMinerUV4Flow(ctx, MINERU_CLOUD_BASE_URL, cand.token, { throwTokenIssueError: true });
+				return;
+			} catch (err) {
+				if (!(err instanceof MinerUTokenIssueError)) throw err;
+				lastTokenErr = err;
+				markMineruTokenState(
+					cand.id,
+					{ status: err.issueKind === "quota" ? "exhausted" : "invalid", lastError: err.message },
+					stateRoot,
+					now(),
+				);
+				clearJobBatchForFailover(ctx);
+
+				const hasRemaining = candidates.slice(i + 1).some((nextCand) => {
+					const st = readMineruTokenStates(stateRoot, now())[nextCand.id]?.status;
+					return !st || st === "active";
+				});
+				if (hasRemaining) {
+					ctx.updateJob({
+						state: "queued_upload",
+						progress: 4,
+						message: `「${idxLabel}」${err.issueKind === "quota" ? "今日额度已用尽" : "已过期或无效"}，自动切换至下一个备用 Token…`,
+					});
+					continue;
+				}
+			}
+		}
+
+		throw new Error(
+			`所有 MinerU Token 今日额度已用尽或已失效（${lastTokenErr?.message ?? "无可用 Token"}），北京时间次日 00:00 将自动恢复。`,
+		);
 	},
 };
 
