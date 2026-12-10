@@ -1,6 +1,7 @@
+import fs from "node:fs";
 import { NextResponse } from "next/server";
 import { rewriteLibraryMarkdownImages } from "@/src/core";
-import { getLibraryManager } from "@/src/server";
+import { getLibraryManager, resolveLibraryPath } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
@@ -27,7 +28,13 @@ export async function GET(request: Request, context: { params: Promise<{ docId: 
 		}
 	}
 
-	return NextResponse.json({ document, chapters, figures, jobs, markdown }, { headers: NO_STORE });
+	const originalAvailable = fs.existsSync(resolveLibraryPath(mgr.rootDir, document.originalRelPath));
+	const isPdf = document.mimeType === "application/pdf" || document.originalFilename.toLowerCase().endsWith(".pdf");
+
+	return NextResponse.json(
+		{ document, chapters, figures, jobs, markdown, originalAvailable, isPdf },
+		{ headers: NO_STORE },
+	);
 }
 
 export async function PATCH(request: Request, context: { params: Promise<{ docId: string }> }) {

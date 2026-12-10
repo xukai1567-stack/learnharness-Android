@@ -537,6 +537,34 @@ export class LibraryStore {
 		}
 	}
 
+	/** Clear all parsed chapters/pages/figures for a document while keeping its original record. */
+	clearDocumentIndex(docId: string): void {
+		const updatedAt = nowIso();
+		this.db.exec("BEGIN");
+		try {
+			this.db.prepare("DELETE FROM chapters WHERE doc_id = ?").run(docId);
+			this.db.prepare("DELETE FROM pages WHERE doc_id = ?").run(docId);
+			this.db.prepare("DELETE FROM pages_fts WHERE doc_id = ?").run(docId);
+			this.db.prepare("DELETE FROM figures WHERE doc_id = ?").run(docId);
+			this.db.prepare(`
+				UPDATE documents SET
+					parse_status = 'unparsed',
+					active_provider = NULL,
+					cache_key = NULL,
+					parsed_dir_rel_path = NULL,
+					markdown_rel_path = NULL,
+					content_list_rel_path = NULL,
+					page_count = 0,
+					updated_at = ?
+				WHERE id = ?
+			`).run(updatedAt, docId);
+			this.db.exec("COMMIT");
+		} catch (err) {
+			this.db.exec("ROLLBACK");
+			throw err;
+		}
+	}
+
 	// ─── Chapters / Pages / Figures / Search ──────────────────────────────────
 
 	listChapters(docId: string): LibraryChapter[] {

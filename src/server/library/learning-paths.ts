@@ -8,6 +8,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PATHS } from "../../../config.ts";
+import {
+	matchLearningPathAnchorToChapter,
+	normalizeLearningPathProgression,
+	type LearningPathProgressionState,
+	type LibraryChapter,
+} from "../../core/index.ts";
 import type { LibraryManager } from "./manager.ts";
 
 export interface LinkedLearningPathNode {
@@ -17,8 +23,10 @@ export interface LinkedLearningPathNode {
 	nodeTitle: string;
 	nodeType: string;
 	progression: string;
+	progressionState: LearningPathProgressionState;
 	chapter?: string;
 	pages?: string;
+	chapterId: string | null;
 }
 
 export interface LearningPathLinkSummary {
@@ -34,6 +42,7 @@ export interface LearningPathLinkSummary {
 export function findLinkedLearningPathNodes(
 	doc: { id: string; title: string; originalFilename: string },
 	dataDir = PATHS.data,
+	chapters: LibraryChapter[] = [],
 ): LearningPathLinkSummary {
 	const lpDataDir = path.join(dataDir, "plugins", "learning-path", "data");
 	if (!fs.existsSync(lpDataDir)) {
@@ -87,15 +96,20 @@ export function findLinkedLearningPathNodes(
 					: null;
 				const ref = typeof anchor?.reference === "string" ? anchor.reference.toLowerCase() : "";
 				if (!ref || !needles.some(n => ref.includes(n))) continue;
+				const progression = typeof node.progression === "string" ? node.progression : "unstarted";
+				const chapter = typeof anchor?.chapter === "string" ? anchor.chapter : undefined;
+				const pages = typeof anchor?.pages === "string" ? anchor.pages : undefined;
 				linkedNodes.push({
 					pathId,
 					pathTitle,
 					nodeId: typeof node.id === "string" ? node.id : "",
 					nodeTitle: typeof node.title === "string" ? node.title : "",
 					nodeType: typeof node.type === "string" ? node.type : "concept",
-					progression: typeof node.progression === "string" ? node.progression : "unstarted",
-					chapter: typeof anchor?.chapter === "string" ? anchor.chapter : undefined,
-					pages: typeof anchor?.pages === "string" ? anchor.pages : undefined,
+					progression,
+					progressionState: normalizeLearningPathProgression(progression),
+					chapter,
+					pages,
+					chapterId: matchLearningPathAnchorToChapter({ chapter, pages }, chapters),
 				});
 			}
 		} catch {

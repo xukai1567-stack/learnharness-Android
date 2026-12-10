@@ -216,3 +216,98 @@ export function inferLibraryMimeType(filename: string): string {
 		default: return "application/octet-stream";
 	}
 }
+
+export type LearningPathProgressionState = "unstarted" | "learning" | "mastered";
+
+/** Normalize Learning Paths progression strings into three canonical states. */
+export function normalizeLearningPathProgression(s: string | undefined): LearningPathProgressionState {
+	const v = (s ?? "").trim().toLowerCase();
+	if (v === "mastered" || v === "completed" || v === "complete" || v === "done" || v === "passed" || v === "mastery") {
+		return "mastered";
+	}
+	if (
+		v === "in_progress"
+		|| v === "in-progress"
+		|| v === "learning"
+		|| v === "started"
+		|| v === "active"
+		|| v === "review"
+		|| v === "reviewing"
+		|| v === "practicing"
+		|| v === "practice"
+	) {
+		return "learning";
+	}
+	return "unstarted";
+}
+
+/** Extract the first integer page number from a Learning Paths anchor pages string (e.g. "12-15", "p.12"). */
+export function parseLearningPathPages(pages?: string): number | null {
+	if (!pages) return null;
+	const m = /(\d+)/.exec(pages);
+	if (!m) return null;
+	const n = Number.parseInt(m[1]!, 10);
+	return Number.isFinite(n) && n >= 1 ? n : null;
+}
+
+function normalizeAnchorText(s: string): string {
+	return s.toLowerCase().replace(/[\s\p{P}]+/gu, "");
+}
+
+/** Match a Learning Paths `sourceAnchor` to a document chapter ID. */
+export function matchLearningPathAnchorToChapter(
+	anchor: { chapter?: string; pages?: string },
+	chapters: LibraryChapter[],
+): string | null {
+	if (chapters.length === 0) return null;
+
+	if (anchor.chapter) {
+		const needle = normalizeAnchorText(anchor.chapter);
+		if (needle.length >= 2) {
+			for (const ch of chapters) {
+				if (normalizeAnchorText(ch.title) === needle) return ch.id;
+			}
+			let best: { id: string; len: number } | null = null;
+			for (const ch of chapters) {
+				const normTitle = normalizeAnchorText(ch.title);
+				if (normTitle.length < 2) continue;
+				if (normTitle.includes(needle) || needle.includes(normTitle)) {
+					if (!best || normTitle.length > best.len) {
+						best = { id: ch.id, len: normTitle.length };
+					}
+				}
+			}
+			if (best) return best.id;
+		}
+	}
+
+	const page = parseLearningPathPages(anchor.pages);
+	if (page !== null) {
+		let fallback: LibraryChapter | null = null;
+		let exactRange: LibraryChapter | null = null;
+		for (const ch of chapters) {
+			if (ch.pageStart !== null && ch.pageStart <= page) {
+				fallback = ch;
+				if (ch.pageEnd === null || ch.pageEnd >= page) {
+					exactRange = ch;
+				}
+			}
+		}
+		return (exactRange ?? fallback)?.id ?? null;
+	}
+
+	return null;
+}
+
+/** Find the 0-based chapter index covering `pageNo` (last chapter with `pageStart <= pageNo`, else 0). */
+export function findChapterIndexForPage(chapters: LibraryChapter[], pageNo: number): number {
+	if (chapters.length === 0) return 0;
+	let bestIdx = 0;
+	for (let i = 0; i < chapters.length; i++) {
+		const ch = chapters[i]!;
+		if (ch.pageStart !== null && ch.pageStart <= pageNo) {
+			bestIdx = i;
+		}
+	}
+	return bestIdx;
+}

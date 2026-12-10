@@ -167,7 +167,12 @@ export class LibraryManager {
 			if (cached && cached.parsedDirRelPath) {
 				const cachedDirAbs = resolveLibraryPath(this.rootDir, cached.parsedDirRelPath);
 				if (fs.existsSync(cachedDirAbs)) {
-					const job = this.store.createJob({
+					const origAbs = resolveLibraryPath(this.rootDir, doc.originalRelPath);
+		if (!fs.existsSync(origAbs)) {
+			throw new Error("原文件已被清理，无法重新解析，请重新导入原文件");
+		}
+
+		const job = this.store.createJob({
 						docId: doc.id,
 						provider: input.options.provider,
 						options: input.options,
@@ -206,6 +211,11 @@ export class LibraryManager {
 					}
 				}
 			}
+		}
+
+		const origAbs = resolveLibraryPath(this.rootDir, doc.originalRelPath);
+		if (!fs.existsSync(origAbs)) {
+			throw new Error("原文件已被清理，无法重新解析，请重新导入原文件");
 		}
 
 		const job = this.store.createJob({
@@ -378,6 +388,7 @@ export class LibraryManager {
 		const deleted = this.store.deleteDocument(docId);
 		await fsp.rm(path.join(this.rootDir, "originals", docId), { recursive: true, force: true }).catch(() => {});
 		await fsp.rm(path.join(this.rootDir, "parsed", docId), { recursive: true, force: true }).catch(() => {});
+		await fsp.rm(path.join(this.rootDir, "cache", "page-renders", docId), { recursive: true, force: true }).catch(() => {});
 		return deleted;
 	}
 

@@ -8,17 +8,21 @@ import {
 	CheckSquareIcon,
 	ChevronLeftIcon,
 	ChevronRightIcon,
+	Columns2Icon,
 	DownloadIcon,
 	FileArchiveIcon,
 	FileTextIcon,
 	FolderInputIcon,
 	FolderPlusIcon,
+	HardDriveIcon,
 	ImageIcon,
+	ListChecksIcon,
 	ListTreeIcon,
 	Loader2Icon,
 	MoreHorizontalIcon,
 	PlayIcon,
 	RefreshCwIcon,
+	RouteIcon,
 	SearchIcon,
 	SettingsIcon,
 	ShieldAlertIcon,
@@ -32,8 +36,11 @@ import {
 	ZoomOutIcon,
 } from "lucide-react";
 import { LibraryMarkdown } from "./library-markdown";
+import { PdfPageCompare } from "./pdf-page-compare";
+import { StorageDialog } from "./storage-dialog";
 import {
 	DEFAULT_LIBRARY_PARSER_SETTINGS,
+	findChapterIndexForPage,
 	isRemoteParserProvider,
 	resolveParserEndpoint,
 	type BuiltinParserProviderId,
@@ -126,12 +133,33 @@ interface PendingConsentBatch {
 	endpoint: string | null;
 }
 
+interface LinkedLearningPathNodeClient {
+	pathId: string;
+	pathTitle: string;
+	nodeId: string;
+	nodeTitle: string;
+	nodeType: string;
+	progression: string;
+	progressionState: "unstarted" | "learning" | "mastered";
+	chapter?: string;
+	pages?: string;
+	chapterId: string | null;
+}
+
+interface LearningPathLinksClient {
+	pluginInstalled: boolean;
+	totalPaths: number;
+	linkedNodes: LinkedLearningPathNodeClient[];
+}
+
 interface DocDetailState {
 	document: LibraryDocument;
 	chapters: LibraryChapter[];
 	figures: LibraryFigure[];
 	jobs: LibraryParseJob[];
 	markdown: string | null;
+	originalAvailable: boolean;
+	isPdf: boolean;
 }
 
 interface LightboxImage {
@@ -156,7 +184,15 @@ export function LibraryView() {
 	const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 	const [activeDocId, setActiveDocId] = useState<string | null>(null);
 	const [docDetail, setDocDetail] = useState<DocDetailState | null>(null);
-	const [detailTab, setDetailTab] = useState<"markdown" | "outline" | "figures" | "jobs">("markdown");
+	const [detailTab, setDetailTab] = useState<"markdown" | "outline" | "figures" | "paths" | "jobs">("markdown");
+	const [lpLinks, setLpLinks] = useState<LearningPathLinksClient | null>(null);
+	const [compareOpen, setCompareOpen] = useState<boolean>(() => {
+		if (typeof window === "undefined") return false;
+		try { return localStorage.getItem("lh:library-compare-open") === "1"; } catch { return false; }
+	});
+	const [comparePage, setComparePage] = useState(1);
+	const [detailWide, setDetailWide] = useState(false);
+	const [storageOpen, setStorageOpen] = useState(false);
 
 	const [searchQuery, setSearchQuery] = useState("");
 	const [searchHits, setSearchHits] = useState<LibrarySearchHit[] | null>(null);
@@ -177,6 +213,9 @@ export function LibraryView() {
 	const [lightboxZoom, setLightboxZoom] = useState(1);
 
 	const moreMenuRef = useRef<HTMLDivElement>(null);
+	const detailScrollRef = useRef<HTMLDivElement>(null);
+	const pendingJumpRef = useRef<{ docId: string; pageNo: number } | null>(null);
+	const restoredDocIdRef = useRef<string | null>(null);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const zipInputRef = useRef<HTMLInputElement>(null);
 	const folderInputRef = useRef<HTMLInputElement>(null);
@@ -229,9 +268,86 @@ export function LibraryView() {
 		setActiveChapterIdx(0);
 		setFallbackChunkIdx(0);
 		setMoreMenuOpen(false);
-		if (activeDocId) void fetchDocDetail(activeDocId);
-		else setDocDetail(null);
+		setLpLinks(null);
+		restoredDocIdRef.current = null;
+		if (activeDocId) {
+			void fetchDocDetail(activeDocId);
+			void fetch(`/api/library/documents/${encodeURIComponent(activeDocId)}/learning-path?linksOnly=1`, { cache: "no-store" })
+				.then((r) => (r.ok ? r.json() : null))
+				.then((d: { links?: LearningPathLinksClient } | null) => {
+					if (d?.links) setLpLinks(d.links);
+				})
+				.catch(() => {});
+		} else {
+			setDocDetail(null);
+		}
 	}, [activeDocId, fetchDocDetail]);
+
+	useEffect(() => {
+		if (!docDetail || docDetail.document.id !== activeDocId) return;
+		const docId = docDetail.document.id;
+		const pending = pendingJumpRef.current;
+		if (pending && pending.docId === docId) {
+			pendingJumpRef.current = null;
+			restoredDocIdRef.current = docId;
+			const chIdx = findChapterIndexForPage(docDetail.chapters, pending.pageNo);
+			setActiveChapterIdx(chIdx);
+			setComparePage(Math.max(1, pending.pageNo));
+			return;
+		}
+		if (restoredDocIdRef.current === docId) return;
+		restoredDocIdRef.current = docId;
+		try {
+			const raw = localStorage.getItem(`lh:library-progress:${docId}`);
+			if (!raw) return;
+			const saved = JSON.parse(raw) as { chapterId?: string; chunkIdx?: number };
+			if (saved.chapterId && docDetail.chapters.length > 0) {
+				const idx = docDetail.chapters.findIndex((c) => c.id === saved.chapterId);
+				if (idx >= 0) {
+					setActiveChapterIdx(idx);
+					const ch = docDetail.chapters[idx]!;
+					if (ch.pageStart !== null) setComparePage(ch.pageStart);
+					setNotice({ kind: "ok", text: `已恢复到上次阅读：${ch.title}` });
+				}
+			} else if (typeof saved.chunkIdx === "number" && saved.chunkIdx > 0) {
+				setFallbackChunkIdx(saved.chunkIdx);
+			}
+		} catch {}
+	}, [docDetail, activeDocId]);
+
+	useEffect(() => {
+		if (!docDetail || docDetail.document.id !== activeDocId) return;
+		if (restoredDocIdRef.current !== docDetail.document.id) return;
+		const ch = docDetail.chapters[activeChapterIdx];
+		try {
+			localStorage.setItem(
+				`lh:library-progress:${docDetail.document.id}`,
+				JSON.stringify({ chapterId: ch?.id, chunkIdx: fallbackChunkIdx }),
+			);
+		} catch {}
+	}, [docDetail, activeDocId, activeChapterIdx, fallbackChunkIdx]);
+
+	useEffect(() => {
+		try { localStorage.setItem("lh:library-compare-open", compareOpen ? "1" : "0"); } catch {}
+	}, [compareOpen]);
+
+	useEffect(() => {
+		if (!docDetail) return;
+		const ch = docDetail.chapters[activeChapterIdx];
+		if (ch?.pageStart !== null && ch?.pageStart !== undefined) {
+			setComparePage(ch.pageStart);
+		}
+	}, [docDetail, activeChapterIdx]);
+
+	useEffect(() => {
+		const el = detailScrollRef.current;
+		if (!el || typeof ResizeObserver === "undefined") return;
+		const update = () => setDetailWide(el.clientWidth >= 900);
+		update();
+		const obs = new ResizeObserver(update);
+		obs.observe(el);
+		return () => obs.disconnect();
+	}, [activeDocId]);
 
 	useEffect(() => {
 		if (!moreMenuOpen) return;
@@ -259,6 +375,7 @@ export function LibraryView() {
 		const win = window as Window & { __lhHandleAndroidBack?: () => boolean };
 		const handler = () => {
 			if (lightbox) { setLightbox(null); return true; }
+			if (storageOpen) { setStorageOpen(false); return true; }
 			if (moreMenuOpen) { setMoreMenuOpen(false); return true; }
 			if (consentBatch) { setConsentBatch(null); return true; }
 			if (showMobileJobs) { setShowMobileJobs(false); return true; }
@@ -270,7 +387,7 @@ export function LibraryView() {
 		return () => {
 			if (win.__lhHandleAndroidBack === handler) delete win.__lhHandleAndroidBack;
 		};
-	}, [lightbox, moreMenuOpen, consentBatch, showMobileJobs, activeDocId, searchHits]);
+	}, [lightbox, storageOpen, moreMenuOpen, consentBatch, showMobileJobs, activeDocId, searchHits]);
 
 	const openLightbox = (img: LightboxImage) => {
 		setLightboxZoom(1);
@@ -289,6 +406,17 @@ export function LibraryView() {
 
 	const promptForChapter = (doc: LibraryDocument, ch: LibraryChapter) =>
 		`请基于教材《${doc.title}》（docId: ${doc.id}）的章节「${ch.title}」（chapterId: ${ch.id}${ch.pageStart !== null ? `, PDF P.${ch.pageStart}` : ""}）为我讲解核心概念，请调用 read_section 按需读取该章节内容。`;
+
+	const promptForPractice = (doc: LibraryDocument, ch: LibraryChapter) =>
+		`请基于教材《${doc.title}》（docId: ${doc.id}）章节「${ch.title}」（chapterId: ${ch.id}${ch.pageStart !== null ? `, PDF P.${ch.pageStart}` : ""}）为我出 5 道由浅入深的练习题（可含选择、填空、简答或计算），请先调用 read_section 读取该章节内容，然后一次只出一题，等我作答后再批改讲解并出下一题。`;
+
+	const promptForLpNode = (doc: LibraryDocument, node: LinkedLearningPathNodeClient, mode: "teach" | "practice") => {
+		const loc = [node.chapter ? `章节「${node.chapter}」` : "", node.pages ? `P.${node.pages}` : ""].filter(Boolean).join(" ");
+		if (mode === "practice") {
+			return `请结合学习路径「${node.pathTitle}」的节点「${node.nodeTitle}」（nodeId: ${node.nodeId}），基于教材《${doc.title}》（docId: ${doc.id}）${loc ? `的${loc}` : ""}为我出 5 道由浅入深的练习题，一次只出一题，等我作答后再批改讲解并出下一题。`;
+		}
+		return `请结合学习路径「${node.pathTitle}」的节点「${node.nodeTitle}」（nodeId: ${node.nodeId}），基于教材《${doc.title}》（docId: ${doc.id}）${loc ? `的${loc}` : ""}为我讲解，按需调用 read_section / read_page。`;
+	};
 
 	const promptForFigure = (doc: LibraryDocument, fig: { caption?: string; figureId?: string; pageNo?: number | null }) =>
 		`请查看教材《${doc.title}》（docId: ${doc.id}）中的图表${fig.caption ? `「${fig.caption}」` : ""}${fig.figureId || fig.pageNo ? `（${[fig.figureId ? `figureId: ${fig.figureId}` : "", fig.pageNo ? `PDF P.${fig.pageNo}` : ""].filter(Boolean).join(", ")}）` : ""}，请调用 ${fig.figureId ? "read_figure（必要时 read_page visualFallback=true）" : "read_page（必要时 visualFallback=true）"}结合原图为我详细讲解。`;
@@ -613,6 +741,16 @@ export function LibraryView() {
 					>
 						<SettingsIcon className="mr-1 size-3.5" />
 						解析设置
+					</Button>
+					<Button
+						type="button"
+						size="sm"
+						variant="ghost"
+						onClick={() => setStorageOpen(true)}
+						className="h-8 text-xs"
+					>
+						<HardDriveIcon className="mr-1 size-3.5" />
+						存储管理
 					</Button>
 				</div>
 
@@ -976,7 +1114,16 @@ export function LibraryView() {
 										<button
 											key={`${hit.docId}-${hit.pageNo}-${idx}`}
 											type="button"
-											onClick={() => { setActiveDocId(hit.docId); setDetailTab("markdown"); }}
+											onClick={() => {
+												if (activeDocId === hit.docId && docDetail && docDetail.document.id === hit.docId) {
+													setActiveChapterIdx(findChapterIndexForPage(docDetail.chapters, hit.pageNo));
+													setComparePage(Math.max(1, hit.pageNo));
+												} else {
+													pendingJumpRef.current = { docId: hit.docId, pageNo: hit.pageNo };
+													setActiveDocId(hit.docId);
+												}
+												setDetailTab("markdown");
+											}}
 											className="block w-full rounded-md border border-border p-3 text-left transition-colors hover:bg-accent/50"
 										>
 											<div className="flex items-center justify-between gap-2 text-xs font-medium">
@@ -1129,13 +1276,19 @@ export function LibraryView() {
 													<DownloadIcon className="size-3.5 shrink-0" /> 导出 Markdown
 												</a>
 											)}
-											<a
-												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/export?format=original`}
-												onClick={() => setMoreMenuOpen(false)}
-												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
-											>
-												<DownloadIcon className="size-3.5 shrink-0" /> 下载原文件
-											</a>
+											{docDetail.originalAvailable ? (
+												<a
+													href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/export?format=original`}
+													onClick={() => setMoreMenuOpen(false)}
+													className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+												>
+													<DownloadIcon className="size-3.5 shrink-0" /> 下载原文件
+												</a>
+											) : (
+												<div className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left text-muted-foreground">
+													<DownloadIcon className="size-3.5 shrink-0" /> 原文件已清理
+												</div>
+											)}
 											<a
 												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
 												onClick={() => setMoreMenuOpen(false)}
@@ -1143,15 +1296,27 @@ export function LibraryView() {
 											>
 												<ListTreeIcon className="size-3.5 shrink-0" /> 导出学习路径包
 											</a>
+											{docDetail.originalAvailable && (
+												<button
+													type="button"
+													onClick={() => {
+														setMoreMenuOpen(false);
+														requestParseDocs([docDetail.document], true);
+													}}
+													className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+												>
+													<RefreshCwIcon className="size-3.5 shrink-0" /> 重新解析
+												</button>
+											)}
 											<button
 												type="button"
 												onClick={() => {
 													setMoreMenuOpen(false);
-													requestParseDocs([docDetail.document], true);
+													setStorageOpen(true);
 												}}
 												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
 											>
-												<RefreshCwIcon className="size-3.5 shrink-0" /> 重新解析
+												<HardDriveIcon className="size-3.5 shrink-0" /> 存储管理
 											</button>
 											<hr className="my-1 border-border" />
 											<button
@@ -1185,6 +1350,7 @@ export function LibraryView() {
 								{ id: "markdown", label: "正文精排", icon: FileTextIcon },
 								{ id: "outline", label: `章节 (${docDetail.chapters.length})`, icon: ListTreeIcon },
 								{ id: "figures", label: `图表 (${docDetail.figures.length})`, icon: ImageIcon },
+								{ id: "paths", label: `路径 (${lpLinks?.linkedNodes.length ?? 0})`, icon: RouteIcon },
 								{ id: "jobs", label: `任务 (${docDetail.jobs.length})`, icon: RefreshCwIcon },
 							] as const).map((t) => {
 								const Icon = t.icon;
@@ -1204,7 +1370,7 @@ export function LibraryView() {
 							})}
 						</div>
 
-						<div className="flex-1 overflow-y-auto p-4 text-xs">
+						<div ref={detailScrollRef} className="flex-1 overflow-y-auto p-4 text-xs">
 							{detailTab === "markdown" && (() => {
 								const md = docDetail.markdown;
 								if (!md) {
@@ -1229,10 +1395,14 @@ export function LibraryView() {
 									slice = md.slice(safeChunkIdx * FALLBACK_CHUNK_CHARS, (safeChunkIdx + 1) * FALLBACK_CHUNK_CHARS);
 								}
 
+								const canCompare = docDetail.isPdf && docDetail.originalAvailable;
+								const showCompare = canCompare && compareOpen;
+								const splitCompare = showCompare && detailWide;
+
 								return (
 									<div className="space-y-4">
 										{currentChapter && (
-											<div className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/30 px-3 py-2">
+											<div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/30 px-3 py-2">
 												<div className="min-w-0">
 													<div className="truncate font-medium text-foreground">{currentChapter.title}</div>
 													<div className="text-[10px] text-muted-foreground">
@@ -1242,28 +1412,89 @@ export function LibraryView() {
 															: ""}
 													</div>
 												</div>
+												<div className="flex shrink-0 items-center gap-1.5">
+													{canCompare && (
+														<Button
+															type="button"
+															size="sm"
+															variant={compareOpen ? "default" : "outline"}
+															onClick={() => setCompareOpen((v) => !v)}
+															className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
+														>
+															<Columns2Icon className="mr-1 size-3" /> 对照原页
+														</Button>
+													)}
+													<Button
+														type="button"
+														size="sm"
+														variant="outline"
+														onClick={() => startTeachingWithPrompt(promptForPractice(docDetail.document, currentChapter))}
+														className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
+													>
+														<ListChecksIcon className="mr-1 size-3" /> 刷题练习
+													</Button>
+													<Button
+														type="button"
+														size="sm"
+														variant="secondary"
+														onClick={() => startTeachingWithPrompt(promptForChapter(docDetail.document, currentChapter))}
+														className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
+													>
+														<SparklesIcon className="mr-1 size-3" /> 学习此章节
+													</Button>
+												</div>
+											</div>
+										)}
+
+										{!currentChapter && canCompare && (
+											<div className="flex justify-end">
 												<Button
 													type="button"
 													size="sm"
-													variant="secondary"
-													onClick={() => startTeachingWithPrompt(promptForChapter(docDetail.document, currentChapter))}
+													variant={compareOpen ? "default" : "outline"}
+													onClick={() => setCompareOpen((v) => !v)}
 													className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
 												>
-													<SparklesIcon className="mr-1 size-3" /> 学习此章节
+													<Columns2Icon className="mr-1 size-3" /> 对照原页
 												</Button>
 											</div>
 										)}
 
-										<LibraryMarkdown
-											text={slice}
-											onImageClick={(src, alt) =>
-												openLightbox({
-													src,
-													caption: alt,
-													pageNo: currentChapter?.pageStart ?? null,
-												})
-											}
-										/>
+										{showCompare && !splitCompare && (
+											<PdfPageCompare
+												docId={docDetail.document.id}
+												page={comparePage}
+												pageCount={docDetail.document.pageCount}
+												onPageChange={setComparePage}
+												onZoom={(src, caption) => openLightbox({ src, caption, pageNo: comparePage })}
+												variant="inline"
+											/>
+										)}
+
+										<div className={cn(splitCompare && "grid grid-cols-2 items-start gap-4")}>
+											<div className="min-w-0">
+												<LibraryMarkdown
+													text={slice}
+													onImageClick={(src, alt) =>
+														openLightbox({
+															src,
+															caption: alt,
+															pageNo: currentChapter?.pageStart ?? null,
+														})
+													}
+												/>
+											</div>
+											{splitCompare && (
+												<PdfPageCompare
+													docId={docDetail.document.id}
+													page={comparePage}
+													pageCount={docDetail.document.pageCount}
+													onPageChange={setComparePage}
+													onZoom={(src, caption) => openLightbox({ src, caption, pageNo: comparePage })}
+													variant="side"
+												/>
+											)}
+										</div>
 
 										{chapterClipped && (
 											<p className="rounded bg-muted px-3 py-2 text-[11px] text-muted-foreground">
@@ -1306,21 +1537,34 @@ export function LibraryView() {
 													<ChevronRightIcon className="ml-0.5 size-3.5" />
 												</Button>
 											</div>
-											<Button
-												type="button"
-												size="sm"
-												onClick={() =>
-													startTeachingWithPrompt(
-														currentChapter
-															? promptForChapter(docDetail.document, currentChapter)
-															: promptForDocument(docDetail.document),
-													)
-												}
-												className="h-7 shrink-0 whitespace-nowrap px-2.5 text-[11px]"
-											>
-												<SparklesIcon className="mr-1 size-3" />
-												{currentChapter ? "学习此章节" : "用此教材教学"}
-											</Button>
+											<div className="flex items-center gap-1.5">
+												{currentChapter && (
+													<Button
+														type="button"
+														size="sm"
+														variant="outline"
+														onClick={() => startTeachingWithPrompt(promptForPractice(docDetail.document, currentChapter))}
+														className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
+													>
+														<ListChecksIcon className="mr-1 size-3" /> 刷题练习
+													</Button>
+												)}
+												<Button
+													type="button"
+													size="sm"
+													onClick={() =>
+														startTeachingWithPrompt(
+															currentChapter
+																? promptForChapter(docDetail.document, currentChapter)
+																: promptForDocument(docDetail.document),
+														)
+													}
+													className="h-7 shrink-0 whitespace-nowrap px-2.5 text-[11px]"
+												>
+													<SparklesIcon className="mr-1 size-3" />
+													{currentChapter ? "学习此章节" : "用此教材教学"}
+												</Button>
+											</div>
 										</div>
 									</div>
 								);
@@ -1351,11 +1595,42 @@ export function LibraryView() {
 													{ch.title}
 												</button>
 												<div className="flex shrink-0 items-center gap-1.5">
+													{(() => {
+														const chNodes = lpLinks?.linkedNodes.filter((n) => n.chapterId === ch.id) ?? [];
+														if (chNodes.length === 0) return null;
+														const masteredCount = chNodes.filter((n) => n.progressionState === "mastered").length;
+														const anyLearning = chNodes.some((n) => n.progressionState === "learning");
+														const allMastered = masteredCount === chNodes.length;
+														return (
+															<span
+																className={cn(
+																	"shrink-0 rounded px-1.5 py-0.5 text-[10px] whitespace-nowrap",
+																	allMastered
+																		? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+																		: anyLearning
+																			? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+																			: "bg-muted text-muted-foreground",
+																)}
+															>
+																已掌握 {masteredCount}/{chNodes.length}
+															</span>
+														);
+													})()}
 													{ch.pageStart !== null && (
 														<span className="shrink-0 font-mono text-[10px] text-muted-foreground whitespace-nowrap">
 															P.{ch.pageStart}{ch.pageEnd && ch.pageEnd !== ch.pageStart ? `–${ch.pageEnd}` : ""}
 														</span>
 													)}
+													<Button
+														type="button"
+														size="sm"
+														variant="ghost"
+														onClick={() => startTeachingWithPrompt(promptForPractice(docDetail.document, ch))}
+														className="h-6 shrink-0 whitespace-nowrap px-1.5 text-[10px]"
+														title="刷题练习"
+													>
+														<ListChecksIcon className="size-3" />
+													</Button>
 													<Button
 														type="button"
 														size="sm"
@@ -1421,6 +1696,113 @@ export function LibraryView() {
 												</div>
 											);
 										})}
+									</div>
+								)
+							)}
+
+							{detailTab === "paths" && (
+								!lpLinks || !lpLinks.pluginInstalled ? (
+									<div className="space-y-3 rounded-md border border-border bg-muted/20 p-4 text-center">
+										<p className="text-muted-foreground">
+											尚未检测到 Learning Paths 插件数据。安装并启用 Learning Paths 插件后，可在此直接查看本教材关联的知识节点与掌握进度。
+										</p>
+										<a
+											href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
+											className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent"
+										>
+											<DownloadIcon className="size-3.5" /> 导出学习路径大纲包
+										</a>
+									</div>
+								) : lpLinks.linkedNodes.length === 0 ? (
+									<div className="space-y-3 rounded-md border border-border bg-muted/20 p-4 text-center">
+										<p className="text-muted-foreground">
+											已检测到 {lpLinks.totalPaths} 条学习路径，但暂无节点通过 <code className="rounded bg-muted px-1">sourceAnchor.reference</code> 关联到本教材（需包含教材标题、文件名或 docId）。
+										</p>
+										<a
+											href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
+											className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent"
+										>
+											<DownloadIcon className="size-3.5" /> 导出学习路径大纲包
+										</a>
+									</div>
+								) : (
+									<div className="space-y-4">
+										{Array.from(
+											lpLinks.linkedNodes.reduce((acc, node) => {
+												const list = acc.get(node.pathTitle) ?? [];
+												list.push(node);
+												acc.set(node.pathTitle, list);
+												return acc;
+											}, new Map<string, LinkedLearningPathNodeClient[]>()),
+										).map(([pathTitle, nodes]) => (
+											<div key={pathTitle} className="space-y-2 rounded-md border border-border p-3">
+												<div className="font-medium text-foreground">{pathTitle}</div>
+												<ul className="space-y-2">
+													{nodes.map((node) => {
+														const badgeCls =
+															node.progressionState === "mastered"
+																? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+																: node.progressionState === "learning"
+																	? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+																	: "bg-muted text-muted-foreground";
+														const badgeLabel =
+															node.progressionState === "mastered"
+																? "已掌握"
+																: node.progressionState === "learning"
+																	? "学习中"
+																	: "未开始";
+														return (
+															<li key={`${node.pathId}:${node.nodeId}`} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 px-2.5 py-2">
+																<div className="min-w-0 flex-1">
+																	<div className="flex items-center gap-1.5">
+																		<span className="truncate font-medium text-foreground">{node.nodeTitle}</span>
+																		<span className={cn("shrink-0 rounded px-1.5 py-0.5 text-[10px]", badgeCls)}>{badgeLabel}</span>
+																	</div>
+																	<div className="mt-0.5 text-[10px] text-muted-foreground">
+																		{[node.nodeType, node.chapter, node.pages ? `P.${node.pages}` : ""].filter(Boolean).join(" · ")}
+																	</div>
+																</div>
+																<div className="flex shrink-0 items-center gap-1">
+																	{node.chapterId && (
+																		<Button
+																			type="button"
+																			size="sm"
+																			variant="outline"
+																			onClick={() => {
+																				const idx = docDetail.chapters.findIndex((c) => c.id === node.chapterId);
+																				if (idx >= 0) setActiveChapterIdx(idx);
+																				setDetailTab("markdown");
+																			}}
+																			className="h-6 px-2 text-[10px]"
+																		>
+																			跳到章节
+																		</Button>
+																	)}
+																	<Button
+																		type="button"
+																		size="sm"
+																		variant="outline"
+																		onClick={() => startTeachingWithPrompt(promptForLpNode(docDetail.document, node, "practice"))}
+																		className="h-6 px-2 text-[10px]"
+																	>
+																		刷题
+																	</Button>
+																	<Button
+																		type="button"
+																		size="sm"
+																		variant="secondary"
+																		onClick={() => startTeachingWithPrompt(promptForLpNode(docDetail.document, node, "teach"))}
+																		className="h-6 px-2 text-[10px]"
+																	>
+																		开课
+																	</Button>
+																</div>
+															</li>
+														);
+													})}
+												</ul>
+											</div>
+										))}
 									</div>
 								)
 							)}
@@ -1593,6 +1975,17 @@ export function LibraryView() {
 					</div>
 				</div>
 			)}
+
+			<StorageDialog
+				open={storageOpen}
+				onClose={() => setStorageOpen(false)}
+				onChanged={() => {
+					void fetchLibrary();
+					if (activeDocId) void fetchDocDetail(activeDocId);
+				}}
+				onError={(msg) => setNotice({ kind: "err", text: msg })}
+				onSuccess={(msg) => setNotice({ kind: "ok", text: msg })}
+			/>
 		</div>
 	);
 }

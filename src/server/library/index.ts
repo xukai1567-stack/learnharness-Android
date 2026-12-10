@@ -6,3 +6,5 @@ export * from "./manager.ts";
 export * from "./settings.ts";
 export * from "./agent-port.ts";
 export * from "./learning-paths.ts";
+export * from "./page-render.ts";
+export * from "./storage.ts";
