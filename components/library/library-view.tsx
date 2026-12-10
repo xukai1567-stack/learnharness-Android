@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+	ArrowLeftIcon,
 	BookOpenIcon,
 	CheckSquareIcon,
 	DownloadIcon,
@@ -147,6 +148,8 @@ export function LibraryView() {
 	const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 	const [consentBatch, setConsentBatch] = useState<PendingConsentBatch | null>(null);
 	const [parseProviderOverride, setParseProviderOverride] = useState<BuiltinParserProviderId | "">("");
+	const [showMobileCourseInput, setShowMobileCourseInput] = useState(false);
+	const [showMobileJobs, setShowMobileJobs] = useState(false);
 
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const zipInputRef = useRef<HTMLInputElement>(null);
@@ -202,6 +205,22 @@ export function LibraryView() {
 		}, 2000);
 		return () => clearInterval(timer);
 	}, [hasActiveJobs, fetchLibrary, fetchDocDetail, activeDocId]);
+
+	// Wire layered Android system Back gesture: Privacy modal -> Search hits -> Full-screen doc preview.
+	useEffect(() => {
+		const win = window as Window & { __lhHandleAndroidBack?: () => boolean };
+		const handler = () => {
+			if (consentBatch) { setConsentBatch(null); return true; }
+			if (showMobileJobs) { setShowMobileJobs(false); return true; }
+			if (activeDocId) { setActiveDocId(null); return true; }
+			if (searchHits !== null) { setSearchHits(null); setSearchQuery(""); return true; }
+			return false;
+		};
+		win.__lhHandleAndroidBack = handler;
+		return () => {
+			if (win.__lhHandleAndroidBack === handler) delete win.__lhHandleAndroidBack;
+		};
+	}, [consentBatch, showMobileJobs, activeDocId, searchHits]);
 
 	const effectiveCourseId = selectedCourseId && selectedCourseId !== "__unfiled__" ? selectedCourseId : null;
 
@@ -579,10 +598,137 @@ export function LibraryView() {
 				</div>
 			)}
 
-			{/* Main Body: Left Course/Search Rail + Center Document List + Right Preview */}
+			{/* Mobile Portrait Top Strip: Horizontal Course Pills + Search + Active Jobs Banner (hidden on md+ or when reading a doc full-screen) */}
+			{!activeDocId && (
+				<div className="flex flex-col gap-2 border-b border-border bg-muted/20 px-3 py-2 md:hidden">
+					<form
+						onSubmit={(e) => { e.preventDefault(); void handleSearch(); }}
+						className="flex items-center gap-1.5"
+					>
+						<Input
+							value={searchQuery}
+							onChange={(e) => {
+								setSearchQuery(e.target.value);
+								if (!e.target.value.trim()) setSearchHits(null);
+							}}
+							placeholder="全文检索教材内容…"
+							className="h-8 text-xs"
+						/>
+						<Button type="submit" size="sm" variant="secondary" disabled={searching} className="h-8 px-2.5">
+							<SearchIcon className="size-3.5" />
+						</Button>
+					</form>
+
+					<div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs">
+						<button
+							type="button"
+							onClick={() => setSelectedCourseId(null)}
+							className={cn(
+								"shrink-0 rounded-full px-2.5 py-1 text-[11px] transition-colors",
+								selectedCourseId === null ? "bg-foreground text-background font-medium" : "bg-muted text-muted-foreground",
+							)}
+						>
+							全部资料
+						</button>
+						<button
+							type="button"
+							onClick={() => setSelectedCourseId("__unfiled__")}
+							className={cn(
+								"shrink-0 rounded-full px-2.5 py-1 text-[11px] transition-colors",
+								selectedCourseId === "__unfiled__" ? "bg-foreground text-background font-medium" : "bg-muted text-muted-foreground",
+							)}
+						>
+							未分类
+						</button>
+						{courses.map((c) => (
+							<button
+								key={c.id}
+								type="button"
+								onClick={() => setSelectedCourseId(c.id)}
+								className={cn(
+									"shrink-0 rounded-full px-2.5 py-1 text-[11px] transition-colors",
+									selectedCourseId === c.id ? "bg-foreground text-background font-medium" : "bg-muted text-muted-foreground",
+								)}
+							>
+								{c.name}
+							</button>
+						))}
+						<button
+							type="button"
+							onClick={() => setShowMobileCourseInput((v) => !v)}
+							className="shrink-0 rounded-full border border-dashed border-border px-2.5 py-1 text-[11px] text-muted-foreground"
+						>
+							+ 新建课程
+						</button>
+					</div>
+
+					{showMobileCourseInput && (
+						<form
+							onSubmit={(e) => {
+								e.preventDefault();
+								void handleCreateCourse().then(() => setShowMobileCourseInput(false));
+							}}
+							className="flex items-center gap-1.5"
+						>
+							<Input
+								value={newCourseName}
+								onChange={(e) => setNewCourseName(e.target.value)}
+								placeholder="输入新课程名称…"
+								className="h-7 text-xs"
+							/>
+							<Button type="submit" size="sm" disabled={addingCourse || !newCourseName.trim()} className="h-7 text-xs">
+								创建
+							</Button>
+						</form>
+					)}
+
+					{jobs.length > 0 && (
+						<div className="rounded-md border border-border bg-background/80 px-2.5 py-1.5 text-[11px]">
+							<button
+								type="button"
+								onClick={() => setShowMobileJobs((v) => !v)}
+								className="flex w-full items-center justify-between gap-2"
+							>
+								<span className="flex items-center gap-1.5 font-medium">
+									{hasActiveJobs && <Loader2Icon className="size-3 animate-spin text-blue-500" />}
+									解析队列：{JOB_STATE_LABEL[jobs[0]!.state]} ({jobs[0]!.progress}%)
+								</span>
+								<span className="text-[10px] text-muted-foreground">{showMobileJobs ? "收起" : `展开 (${jobs.length})`}</span>
+							</button>
+							{showMobileJobs && (
+								<div className="mt-2 space-y-1.5 border-t border-border pt-2">
+									{jobs.slice(0, 5).map((j) => {
+										const isActive = ACTIVE_STATES.has(j.state);
+										return (
+											<div key={j.id} className="flex items-center justify-between gap-2 text-[10px]">
+												<div className="min-w-0 flex-1">
+													<div className="truncate font-medium">{JOB_STATE_LABEL[j.state]} · {j.progress}%</div>
+													{j.error && <div className="truncate text-destructive">{j.error}</div>}
+												</div>
+												{isActive && (
+													<Button type="button" size="sm" variant="ghost" onClick={() => void handleJobAction(j.id, "cancel")} className="h-6 px-1.5 text-[10px]">
+														取消
+													</Button>
+												)}
+												{(j.state === "failed" || j.state === "cancelled") && (
+													<Button type="button" size="sm" variant="ghost" onClick={() => void handleJobAction(j.id, "retry")} className="h-6 px-1.5 text-[10px]">
+														重试
+													</Button>
+												)}
+											</div>
+										);
+									})}
+								</div>
+							)}
+						</div>
+					)}
+				</div>
+			)}
+
+			{/* Main Body: Left Course/Search Rail (md+) + Center Document List + Right Preview (full-screen on mobile when active) */}
 			<div className="flex min-h-0 flex-1 flex-col md:flex-row overflow-hidden">
-				{/* Left Rail: Courses & Search */}
-				<aside className="flex w-full shrink-0 flex-col border-b border-border bg-muted/20 p-3 md:w-56 md:border-r md:border-b-0 overflow-y-auto">
+				{/* Left Rail: Courses & Search (tablet/desktop only) */}
+				<aside className="hidden w-56 shrink-0 flex-col border-r border-border bg-muted/20 p-3 md:flex overflow-y-auto">
 					<form
 						onSubmit={(e) => { e.preventDefault(); void handleSearch(); }}
 						className="mb-3 flex items-center gap-1"
@@ -715,8 +861,8 @@ export function LibraryView() {
 					)}
 				</aside>
 
-				{/* Center: Search Results OR Document List */}
-				<section className="flex min-h-0 flex-1 flex-col overflow-hidden border-r border-border">
+				{/* Center: Search Results OR Document List (hidden on mobile when previewing a doc full-screen) */}
+				<section className={cn("flex min-h-0 flex-1 flex-col overflow-hidden md:border-r md:border-border", docDetail ? "hidden md:flex" : "flex")}>
 					{selectedDocs.length > 0 && (
 						<div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-accent/40 px-3 py-2 text-xs">
 							<span>已选择 {selectedDocs.length} 份资料</span>
@@ -856,15 +1002,27 @@ export function LibraryView() {
 					</div>
 				</section>
 
-				{/* Right Pane: Multimodal Document Detail & Preview */}
+				{/* Right Pane: Multimodal Document Detail & Preview (full-screen on mobile portrait) */}
 				{docDetail && (
-					<aside className="flex w-full flex-col overflow-hidden bg-background md:w-[46%]">
-						<div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-							<div className="min-w-0">
-								<h2 className="truncate text-xs font-semibold">{docDetail.document.title}</h2>
-								<p className="truncate font-mono text-[10px] text-muted-foreground">
-									ID: {docDetail.document.id} · SHA256: {docDetail.document.sha256.slice(0, 12)}…
-								</p>
+					<aside className="flex min-h-0 flex-1 w-full flex-col overflow-hidden bg-background md:flex-none md:w-[46%]">
+						<div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5 md:px-4">
+							<div className="flex min-w-0 items-center gap-2">
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									onClick={() => setActiveDocId(null)}
+									className="h-7 shrink-0 px-1.5 text-xs md:hidden"
+									aria-label="返回资料列表"
+								>
+									<ArrowLeftIcon className="mr-0.5 size-4" /> 返回
+								</Button>
+								<div className="min-w-0">
+									<h2 className="truncate text-xs font-semibold">{docDetail.document.title}</h2>
+									<p className="truncate font-mono text-[10px] text-muted-foreground">
+										ID: {docDetail.document.id} · SHA256: {docDetail.document.sha256.slice(0, 12)}…
+									</p>
+								</div>
 							</div>
 							<div className="flex items-center gap-1">
 								<a

@@ -39,6 +39,8 @@ public class MainActivity extends Activity {
     private int exportPickerRequest;
     private String pendingFolderReqId;
     private boolean loaded;
+    private long lastBackPressMs;
+    private static final long DOUBLE_BACK_WINDOW_MS = 2000L;
     private static final int MAX_EXPORT = 25 * 1024 * 1024;
     private static final long MAX_STREAM_EXPORT = 512L * 1024 * 1024;
     private static final int MAX_BASE64_MESSAGE = (MAX_EXPORT * 4) / 3 + 4096;
@@ -78,11 +80,39 @@ public class MainActivity extends Activity {
             handler.post(this::openOpsPanel);
         }
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, () -> {
-            if (web == null) { moveTaskToBack(true); return; }
-            web.evaluateJavascript("(() => { const layer = [...document.querySelectorAll('[data-lh-menu], [role=dialog], [role=menu], [data-testid=chain-table-overlay]')].filter(e=>e.getBoundingClientRect().width>0).at(-1); if(layer) { layer.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})); return true; } const sidebar = document.querySelector('.lh-sidebar'); if(sidebar && getComputedStyle(sidebar).position === 'fixed' && sidebar.getAttribute('aria-hidden') === 'false') { sidebar.querySelector('[aria-label=\"Close sidebar\"]')?.click(); return true; } return false; })()", consumed -> {
-                if (!"true".equals(consumed)) { if (web.canGoBack()) web.goBack(); else moveTaskToBack(true); }
-            });
+            if (web == null) { handleRootBack(); return; }
+            web.evaluateJavascript(
+                "(() => {"
+                + " if (typeof window.__lhHandleAndroidBack === 'function' && window.__lhHandleAndroidBack()) return true;"
+                + " const layer = [...document.querySelectorAll('[data-lh-menu], [role=dialog], [role=menu], [data-testid=chain-table-overlay]')].filter(e=>e.getBoundingClientRect().width>0).at(-1);"
+                + " if (layer) { layer.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})); return true; }"
+                + " const sidebar = document.querySelector('.lh-sidebar');"
+                + " if (sidebar && getComputedStyle(sidebar).position === 'fixed' && sidebar.getAttribute('aria-hidden') === 'false') { sidebar.querySelector('[aria-label=\"Close sidebar\"]')?.click(); return true; }"
+                + " return false;"
+                + " })()",
+                consumed -> {
+                    if (!"true".equals(consumed)) {
+                        if (web.canGoBack()) {
+                            lastBackPressMs = 0;
+                            web.goBack();
+                        } else {
+                            handleRootBack();
+                        }
+                    }
+                }
+            );
         });
+    }
+
+    private void handleRootBack() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastBackPressMs <= DOUBLE_BACK_WINDOW_MS) {
+            lastBackPressMs = 0;
+            moveTaskToBack(true);
+        } else {
+            lastBackPressMs = now;
+            Toast.makeText(this, "再按一次返回退至后台", Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override protected void onNewIntent(Intent intent) {

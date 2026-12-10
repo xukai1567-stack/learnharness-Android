@@ -26,9 +26,47 @@ public class RuntimeService extends Service {
     private volatile boolean stopping;
     private final Handler idleHandler = new Handler(Looper.getMainLooper());
     private final Runnable idleCheck = this::checkIdleAndStop;
+    private final Runnable progressPoll = this::pollLibraryProgress;
+    private PendingIntent openOpsPendingIntent;
+    private volatile boolean hadActiveParseJobs;
     private static final long IDLE_GRACE_MS = 10 * 60 * 1000L;
     private static final long ACTIVE_RECHECK_MS = 60 * 1000L;
+    private static final long PROGRESS_ACTIVE_MS = 3000L;
+    private static final long PROGRESS_IDLE_MS = 12000L;
     private static final long PROCESS_STOP_GRACE_MS = 1500L;
+
+    private static boolean isActiveJobState(String state) {
+        return "queued_upload".equals(state) || "uploading".equals(state)
+            || "queued_parse".equals(state) || "parsing".equals(state)
+            || "downloading".equals(state) || "indexing".equals(state);
+    }
+
+    private Notification buildDefaultNotification() {
+        return new Notification.Builder(this, "runtime_v2")
+            .setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
+            .setContentTitle("LearnHarness 运行中")
+            .setContentText("点此打开运维面板（重启 / 日志 / 恢复悬浮球）")
+            .addAction(new Notification.Action.Builder(null, "运维面板", openOpsPendingIntent).build())
+            .setContentIntent(openOpsPendingIntent)
+            .setOngoing(true)
+            .build();
+    }
+
+    private Notification buildProgressNotification(int activeCount, int progress, String message) {
+        String title = activeCount > 1
+            ? "MinerU 正在解析 " + activeCount + " 份教材 (" + progress + "%)"
+            : "MinerU 正在解析教材 (" + progress + "%)";
+        String body = (message != null && !message.isEmpty()) ? message : "后台解析进行中，请勿强制停止应用";
+        return new Notification.Builder(this, "runtime_v2")
+            .setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setProgress(100, Math.max(0, Math.min(100, progress)), false)
+            .addAction(new Notification.Action.Builder(null, "运维面板", openOpsPendingIntent).build())
+            .setContentIntent(openOpsPendingIntent)
+            .setOngoing(true)
+            .build();
+    }
 
     @Override public void onCreate() {
         super.onCreate();
@@ -40,13 +78,9 @@ public class RuntimeService extends Service {
         channel.setSound(null, null);
         channel.enableVibration(false);
         manager.createNotificationChannel(channel);
-        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         Intent opsIntent = new Intent(this, MainActivity.class).putExtra(MainActivity.EXTRA_OPEN_OPS, true);
-        PendingIntent openOps = PendingIntent.getActivity(this, 1, opsIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        startForeground(1, new Notification.Builder(this, "runtime_v2").setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
-            .setContentTitle("LearnHarness 运行中").setContentText("点此打开运维面板（重启 / 日志 / 恢复悬浮球）")
-            .addAction(new Notification.Action.Builder(null, "运维面板", openOps).build())
-            .setContentIntent(openOps).setOngoing(true).build());
+        openOpsPendingIntent = PendingIntent.getActivity(this, 1, opsIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        startForeground(1, buildDefaultNotification());
         new Thread(this::startRuntime, "learnharness-runtime").start();
     }
 
@@ -77,6 +111,18 @@ public class RuntimeService extends Service {
                 JSONObject activity = getJson("/api/activity");
                 idle &= activity.optJSONArray("jobs") != null && activity.optJSONArray("jobs").length() == 0;
                 idle &= activity.optJSONArray("extractions") != null && activity.optJSONArray("extractions").length() == 0;
+                if (idle) {
+                    JSONObject libJobs = getJson("/api/library/jobs");
+                    JSONArray jobsArr = libJobs.optJSONArray("jobs");
+                    if (jobsArr != null) {
+                        for (int i = 0; i < jobsArr.length(); i++) {
+                            if (isActiveJobState(jobsArr.getJSONObject(i).optString("state"))) {
+                                idle = false;
+                                break;
+                            }
+                        }
+                    }
+                }
             } catch (Exception ignored) { /* Stay alive if the status check is uncertain. */ }
             if (idle && !activityVisible) {
                 Log.i(TAG, "Stopping idle local runtime");
@@ -85,6 +131,58 @@ public class RuntimeService extends Service {
                 idleHandler.postDelayed(idleCheck, ACTIVE_RECHECK_MS);
             }
         }, "learnharness-idle-check").start();
+    }
+
+    private void pollLibraryProgress() {
+        if (stopping || !ready) return;
+        new Thread(() -> {
+            int activeCount = 0;
+            int totalProgress = 0;
+            String firstMessage = "";
+            try {
+                JSONObject libJobs = getJson("/api/library/jobs");
+                JSONArray jobsArr = libJobs.optJSONArray("jobs");
+                if (jobsArr != null) {
+                    for (int i = 0; i < jobsArr.length(); i++) {
+                        JSONObject j = jobsArr.getJSONObject(i);
+                        if (isActiveJobState(j.optString("state"))) {
+                            activeCount++;
+                            totalProgress += j.optInt("progress", 0);
+                            if (firstMessage.isEmpty()) firstMessage = j.optString("message", "");
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            final int count = activeCount;
+            final int avgProgress = count > 0 ? Math.round((float) totalProgress / count) : 0;
+            final String msg = firstMessage;
+            idleHandler.post(() -> {
+                if (stopping) return;
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                if (nm != null) {
+                    if (count > 0) {
+                        hadActiveParseJobs = true;
+                        nm.notify(1, buildProgressNotification(count, avgProgress, msg));
+                    } else if (hadActiveParseJobs) {
+                        hadActiveParseJobs = false;
+                        nm.notify(1, buildDefaultNotification());
+                        PendingIntent openApp = PendingIntent.getActivity(
+                            this, 2, new Intent(this, MainActivity.class),
+                            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                        );
+                        nm.notify(2, new Notification.Builder(this, "runtime_v2")
+                            .setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
+                            .setContentTitle("教材解析已完成")
+                            .setContentText("点击返回 LearnHarness 查看课程资料库")
+                            .setContentIntent(openApp)
+                            .setAutoCancel(true)
+                            .build());
+                    }
+                }
+                idleHandler.postDelayed(progressPoll, count > 0 ? PROGRESS_ACTIVE_MS : PROGRESS_IDLE_MS);
+            });
+        }, "learnharness-progress-poll").start();
     }
 
     private JSONObject getJson(String path) throws IOException, org.json.JSONException {
@@ -165,6 +263,7 @@ public class RuntimeService extends Service {
                     if (connection.getResponseCode() == 200) {
                         ready = true;
                         Log.i(TAG, "Local server ready");
+                        idleHandler.postDelayed(progressPoll, PROGRESS_ACTIVE_MS);
                         break;
                     }
                 } catch (IOException ignored) { /* Next is still starting. */ }

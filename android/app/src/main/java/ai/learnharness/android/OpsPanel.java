@@ -14,6 +14,8 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -222,6 +224,44 @@ final class OpsPanel {
         ulp.topMargin = dp(activity, 10);
         card.addView(updateRow, ulp);
 
+        // Battery optimization / background keep-alive row
+        PowerManager pm = activity.getSystemService(PowerManager.class);
+        boolean ignoringBattery = pm != null && pm.isIgnoringBatteryOptimizations(activity.getPackageName());
+        LinearLayout batteryRow = new LinearLayout(activity);
+        batteryRow.setOrientation(LinearLayout.HORIZONTAL);
+        batteryRow.setGravity(Gravity.CENTER_VERTICAL);
+        batteryRow.setPadding(dp(activity, 14), dp(activity, 11), dp(activity, 14), dp(activity, 11));
+        batteryRow.setBackground(glassDrawable(activity, Color.argb(30, 255, 255, 255), Color.argb(38, 255, 255, 255), 16));
+        batteryRow.setClickable(true);
+        batteryRow.setFocusable(true);
+        batteryRow.setOnClickListener(v -> {
+            dialog.dismiss();
+            openBatterySettings(activity);
+        });
+        TextView batIcon = new TextView(activity);
+        batIcon.setText(ignoringBattery ? "✓" : "⚡");
+        batIcon.setTextSize(15f);
+        batIcon.setTextColor(ignoringBattery ? Color.rgb(110, 231, 183) : Color.rgb(253, 224, 71));
+        batIcon.setPadding(0, 0, dp(activity, 10), 0);
+        batteryRow.addView(batIcon);
+        LinearLayout batText = new LinearLayout(activity);
+        batText.setOrientation(LinearLayout.VERTICAL);
+        TextView batTitle = new TextView(activity);
+        batTitle.setText(ignoringBattery ? "后台保活已开启（无限制）" : "后台保活 / 电池优化设置");
+        batTitle.setTextSize(13.5f);
+        batTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        batTitle.setTextColor(Color.rgb(245, 247, 252));
+        batText.addView(batTitle);
+        TextView batSub = new TextView(activity);
+        batSub.setText(ignoringBattery ? "锁屏与切后台时 MinerU 解析不易被系统回收" : "防止 HyperOS / ColorOS 切后台中断解析与对话流");
+        batSub.setTextSize(11f);
+        batSub.setTextColor(Color.argb(170, 210, 218, 235));
+        batText.addView(batSub);
+        batteryRow.addView(batText, new LinearLayout.LayoutParams(0, -2, 1f));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(activity, 10);
+        card.addView(batteryRow, blp);
+
         // Floating ball switch row
         LinearLayout fabRow = new LinearLayout(activity);
         fabRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -373,6 +413,20 @@ final class OpsPanel {
                 if (conn != null) conn.disconnect();
             }
         }, "learnharness-update-check").start();
+    }
+
+    private static void openBatterySettings(Activity activity) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+            activity.startActivity(intent);
+        } catch (Exception e) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + activity.getPackageName()));
+                activity.startActivity(fallback);
+            } catch (Exception ignored) {
+                Toast.makeText(activity, "请在系统设置 → 应用管理 → LearnHarness → 省电策略中设为无限制", Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private static String currentVersion(Context context) {
