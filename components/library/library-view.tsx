@@ -48,6 +48,7 @@ import {
 	type ParseJobState,
 } from "@/src/core";
 import { useSettingsDialog } from "@/components/settings/settings-dialog.tsx";
+import { SidebarToggle } from "@/components/sidebar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
@@ -549,9 +550,10 @@ export function LibraryView() {
 			{/* Top Header */}
 			<header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
 				<div className="flex items-center gap-2">
-					<BookOpenIcon className="size-4 text-muted-foreground" />
+					<SidebarToggle />
+					<BookOpenIcon className="size-4 shrink-0 text-muted-foreground" />
 					<h1 className="text-sm font-semibold">课程资料库（Course Library）</h1>
-					<span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+					<span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground whitespace-nowrap">
 						{documents.length} 份资料
 					</span>
 				</div>
