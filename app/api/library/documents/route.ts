@@ -36,10 +36,17 @@ export async function GET(request: Request) {
 	const query = url.searchParams.get("q") ?? undefined;
 
 	const mgr = getLibraryManager();
+	let documents = mgr.store.listDocuments({ courseId, folder, status, query });
+	if (documents.length === 0 && courseId === undefined && !folder && !status && !query) {
+		const recovered = await mgr.reconcileOrphanedDocumentsFromDisk();
+		if (recovered > 0) {
+			documents = mgr.store.listDocuments({ courseId, folder, status, query });
+		}
+	}
 	return NextResponse.json(
 		{
 			courses: mgr.store.listCourses(),
-			documents: mgr.store.listDocuments({ courseId, folder, status, query }),
+			documents,
 			jobs: mgr.store.listJobs({ limit: 80 }),
 		},
 		{ headers: NO_STORE },

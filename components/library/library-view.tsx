@@ -158,18 +158,26 @@ export function LibraryView() {
 	const hasActiveJobs = useMemo(() => jobs.some((j) => ACTIVE_STATES.has(j.state)), [jobs]);
 
 	const fetchLibrary = useCallback(async () => {
-		const qs = new URLSearchParams();
-		if (selectedCourseId) qs.set("courseId", selectedCourseId);
-		const res = await fetch(`/api/library/documents?${qs.toString()}`, { cache: "no-store" });
-		if (!res.ok) return;
-		const data = (await res.json()) as {
-			courses: LibraryCourse[];
-			documents: LibraryDocument[];
-			jobs: LibraryParseJob[];
-		};
-		setCourses(data.courses);
-		setDocuments(data.documents);
-		setJobs(data.jobs);
+		try {
+			const qs = new URLSearchParams();
+			if (selectedCourseId) qs.set("courseId", selectedCourseId);
+			const res = await fetch(`/api/library/documents?${qs.toString()}`, { cache: "no-store" });
+			if (!res.ok) {
+				const err = (await res.json().catch(() => ({}))) as { error?: string };
+				setNotice({ kind: "err", text: err.error || `加载资料库失败 (HTTP ${res.status})` });
+				return;
+			}
+			const data = (await res.json()) as {
+				courses: LibraryCourse[];
+				documents: LibraryDocument[];
+				jobs: LibraryParseJob[];
+			};
+			setCourses(data.courses);
+			setDocuments(data.documents);
+			setJobs(data.jobs);
+		} catch (e) {
+			setNotice({ kind: "err", text: e instanceof Error ? e.message : "加载资料库失败" });
+		}
 	}, [selectedCourseId]);
 
 	const fetchSettings = useCallback(async () => {

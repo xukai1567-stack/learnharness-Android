@@ -265,7 +265,9 @@ export class LibraryStore {
 		fs.mkdirSync(this.rootDir, { recursive: true });
 		this.dbPath = path.join(this.rootDir, "library.db");
 		this.db = new DatabaseSync(this.dbPath);
-		this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+		// Use DELETE + FULL synchronous mode so every commit flushes directly into library.db
+		// instead of lingering in an uncheckpointed -wal file when Android SIGKILLs the app on upgrade.
+		this.db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
 		this.db.exec(SCHEMA_SQL);
 	}
 

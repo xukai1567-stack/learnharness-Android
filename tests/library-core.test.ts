@@ -462,8 +462,23 @@ describe("Library Phase 1: LibraryManager, Providers, Caching & Restart Recovery
 				assert.equal(doneZip.state, "completed", `ZIP import failed: ${doneZip.error}`);
 				assert.equal(mgr.store.listChapters(zipDoc.id).length, 2);
 				assert.equal(mgr.store.listFigures(zipDoc.id).length, 2);
-			} finally {
+
+				// 3. Simulate lost library.db (while originals/ and parsed/ remain on disk) -> auto-recover!
 				mgr.close();
+				await fsp.rm(path.join(dir, "library", "library.db"), { force: true });
+				const mgrRecovered = new LibraryManager({ rootDir: path.join(dir, "library"), minFreeReserveBytes: 0 });
+				try {
+					const count = await mgrRecovered.reconcileOrphanedDocumentsFromDisk();
+					assert.equal(count, 2);
+					const restored = mgrRecovered.store.getDocument(zipDoc.id)!;
+					assert.equal(restored.parseStatus, "parsed");
+					assert.equal(mgrRecovered.store.listChapters(zipDoc.id).length, 2);
+					assert.equal(mgrRecovered.store.listFigures(zipDoc.id).length, 2);
+				} finally {
+					mgrRecovered.close();
+				}
+			} finally {
+				try { mgr.close(); } catch {}
 			}
 		});
 	});

@@ -25,7 +25,7 @@ import {
 	type LibraryParseJob,
 } from "../../core/library/index.ts";
 import { LibraryStore } from "../../store/library.ts";
-import { resolveLibraryPath, streamCopyWithSha256 } from "./disk.ts";
+import { hashFileSha256, resolveLibraryPath, streamCopyWithSha256 } from "./disk.ts";
 import { indexParsedDirectory } from "./indexer.ts";
 import { DocumentParserRegistry } from "./provider.ts";
 
@@ -221,6 +221,84 @@ export class LibraryManager {
 		this.store.updateDocument(doc.id, { parseStatus: "queued" });
 		this.scheduleJob(job.id);
 		return { job, cacheHit: false };
+	}
+
+	/**
+	 * Scan `originals/<docId>/` and `parsed/<docId>/<jobId>/` on disk and
+	 * automatically recover any documents missing from `library.db` (e.g. after
+	 * an abrupt Android SIGKILL during an APK upgrade). Re-indexes existing
+	 * MinerU parsed outputs locally with zero cloud calls.
+	 */
+	async reconcileOrphanedDocumentsFromDisk(): Promise<number> {
+		const originalsRoot = path.join(this.rootDir, "originals");
+		if (!fs.existsSync(originalsRoot)) return 0;
+		let recovered = 0;
+		const docDirs = await fsp.readdir(originalsRoot, { withFileTypes: true }).catch(() => []);
+		for (const entry of docDirs) {
+			if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+			const docId = entry.name;
+			if (this.store.getDocument(docId)) continue;
+
+			const docOrigDir = path.join(originalsRoot, docId);
+			const files = await fsp.readdir(docOrigDir, { withFileTypes: true }).catch(() => []);
+			const firstFile = files.find(f => f.isFile() && !f.name.endsWith(".tmp") && !f.name.startsWith("."));
+			if (!firstFile) continue;
+
+			try {
+				const origAbs = path.join(docOrigDir, firstFile.name);
+				const { sha256, sizeBytes } = await hashFileSha256(origAbs);
+				const origRel = `originals/${docId}/${firstFile.name}`;
+				const title = (path.parse(firstFile.name).name || firstFile.name).slice(0, 240);
+				this.store.createDocument({
+					id: docId,
+					courseId: null,
+					folder: "",
+					title,
+					originalFilename: firstFile.name,
+					mimeType: inferLibraryMimeType(firstFile.name),
+					sizeBytes,
+					sha256,
+					originalRelPath: origRel,
+					sourceMeta: { origin: "upload", logicalUri: `lh-doc://${docId}` },
+				});
+
+				// If parsed output already exists on disk, re-index it immediately without re-parsing!
+				const parsedDocDir = path.join(this.rootDir, "parsed", docId);
+				if (fs.existsSync(parsedDocDir)) {
+					const jobDirs = (await fsp.readdir(parsedDocDir, { withFileTypes: true }).catch(() => []))
+						.filter(d => d.isDirectory() && !d.name.startsWith("."));
+					if (jobDirs.length > 0) {
+						// Pick the most recently modified parsed job output.
+						const withMtime = await Promise.all(
+							jobDirs.map(async d => {
+								const full = path.join(parsedDocDir, d.name);
+								const st = await fsp.stat(full).catch(() => null);
+								return { name: d.name, full, mtime: st?.mtimeMs ?? 0 };
+							}),
+						);
+						withMtime.sort((a, b) => b.mtime - a.mtime);
+						const best = withMtime[0]!;
+						const indexed = await indexParsedDirectory({
+							libraryRoot: this.rootDir,
+							docId,
+							parsedDirAbs: best.full,
+						});
+						if (indexed.markdownRelPath || indexed.pageCount > 0) {
+							this.store.replaceDocumentIndex(docId, {
+								provider: "mineru-cloud",
+								cacheKey: computeDocumentCacheKey(sha256, { provider: "mineru-cloud" }),
+								parsedDirRelPath: `parsed/${docId}/${best.name}`,
+								...indexed,
+							});
+						}
+					}
+				}
+				recovered++;
+			} catch {
+				// Skip any corrupt orphan directory without blocking startup.
+			}
+		}
+		return recovered;
 	}
 
 	/**
@@ -489,7 +567,9 @@ export function getLibraryManager(): LibraryManager {
 	const g = globalThis as Record<symbol, LibraryManager | undefined>;
 	if (!g[GLOBAL_KEY]) {
 		const mgr = new LibraryManager();
-		mgr.recoverPendingJobs();
+		void mgr.reconcileOrphanedDocumentsFromDisk().finally(() => {
+			mgr.recoverPendingJobs();
+		});
 		g[GLOBAL_KEY] = mgr;
 	}
 	return g[GLOBAL_KEY]!;
