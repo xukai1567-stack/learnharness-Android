@@ -33,6 +33,7 @@ public class MainActivity extends Activity {
     private int exportPickerRequest;
     private boolean loaded;
     private static final int MAX_EXPORT = 25 * 1024 * 1024;
+    private static final long MAX_STREAM_EXPORT = 512L * 1024 * 1024;
     private static final int MAX_BASE64_MESSAGE = (MAX_EXPORT * 4) / 3 + 4096;
     private static final int REQ_OPEN_DOCUMENT = 1;
     private static final int REQ_RECORD_AUDIO = 2;
@@ -216,19 +217,33 @@ public class MainActivity extends Activity {
             if (!local(Uri.parse(url))) return;
             new Thread(() -> {
                 HttpURLConnection connection = null;
+                File staged = null;
                 try {
                     connection = (HttpURLConnection) new URL(url).openConnection();
                     connection.setRequestProperty("Cookie", CookieManager.getInstance().getCookie(RuntimeService.origin));
                     connection.setInstanceFollowRedirects(false);
                     connection.setConnectTimeout(10000);
-                    connection.setReadTimeout(30000);
-                    if (connection.getResponseCode() != 200 || connection.getContentLengthLong() > MAX_EXPORT) throw new IOException("Cannot download this file");
-                    byte[] bytes;
-                    try (InputStream input = connection.getInputStream()) { bytes = input.readNBytes(MAX_EXPORT + 1); }
+                    connection.setReadTimeout(60000);
+                    if (connection.getResponseCode() != 200 || connection.getContentLengthLong() > MAX_STREAM_EXPORT) throw new IOException("Cannot download this file");
+                    staged = File.createTempFile("learnharness-export-", ".tmp", getCacheDir());
+                    long total = 0;
+                    byte[] buf = new byte[64 * 1024];
+                    try (InputStream input = connection.getInputStream(); OutputStream output = new FileOutputStream(staged)) {
+                        int read;
+                        while ((read = input.read(buf)) != -1) {
+                            total += read;
+                            if (total > MAX_STREAM_EXPORT) throw new IOException("Export too large");
+                            output.write(buf, 0, read);
+                        }
+                    }
                     String name = URLUtil.guessFileName(url, disposition, mime);
-                    runOnUiThread(() -> saveDocument(name, mime, bytes));
-                } catch (IOException error) { runOnUiThread(() -> Toast.makeText(this, "Export failed. Try again.", Toast.LENGTH_LONG).show()); }
-                finally { if (connection != null) connection.disconnect(); }
+                    File readyFile = staged;
+                    staged = null;
+                    runOnUiThread(() -> launchCreateDocument(name, mime, readyFile));
+                } catch (IOException error) {
+                    if (staged != null) staged.delete();
+                    runOnUiThread(() -> Toast.makeText(this, "Export failed. Try again.", Toast.LENGTH_LONG).show());
+                } finally { if (connection != null) connection.disconnect(); }
             }, "learnharness-export").start();
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -326,6 +341,15 @@ public class MainActivity extends Activity {
             staged = File.createTempFile("learnharness-export-", ".tmp", getCacheDir());
             try (OutputStream output = new FileOutputStream(staged)) { output.write(bytes); }
         } catch (IOException error) { Toast.makeText(this, "Could not prepare the export. Check free storage and try again.", Toast.LENGTH_LONG).show(); return; }
+        launchCreateDocument(name, mime, staged);
+    }
+
+    private void launchCreateDocument(String name, String mime, File staged) {
+        if (isFinishing() || isDestroyed() || exportPath != null) {
+            staged.delete();
+            if (exportPath != null) Toast.makeText(this, "Finish the current export first", Toast.LENGTH_SHORT).show();
+            return;
+        }
         exportPath = staged.getAbsolutePath();
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType(mime == null || !mime.contains("/") ? "application/octet-stream" : mime)

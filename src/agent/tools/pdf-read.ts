@@ -27,7 +27,7 @@ const USER_AGENT =
 	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 const FETCH_TIMEOUT_MS = 60_000;
 /** PDFs run bigger than pages — arxiv papers routinely 5-20 MB. */
-const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const MAX_PDF_BYTES = 250 * 1024 * 1024;
 
 /** The pdf-reader doctrine's size classes, by page count. */
 function sizeClass(pageCount: number): "short" | "medium" | "long" {

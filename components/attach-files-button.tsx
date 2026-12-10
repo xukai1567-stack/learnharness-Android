@@ -170,16 +170,38 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 					setUploading(true);
 					setNotice("");
 					try {
-						const form = new FormData();
-						for (const file of selected) form.append("files", file, file.name);
-						const res = await fetch("/api/android/attachments", { method: "POST", body: form });
-						const data = await res.json().catch(() => ({})) as { paths?: string[]; error?: string };
-						if (!res.ok || !Array.isArray(data.paths)) {
-							setNotice(data.error || "Could not attach files. Try again.");
-							return;
+						const CHUNK_BYTES = 8 * 1024 * 1024;
+						const paths: string[] = [];
+						for (const file of selected) {
+							const total = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
+							const uploadId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+							let savedPath: string | null = null;
+							for (let i = 0; i < total; i++) {
+								if (total > 1) setNotice(`Uploading ${file.name} (${i + 1}/${total})…`);
+								const slice = file.slice(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
+								const res = await fetch("/api/android/attachments", {
+									method: "POST",
+									headers: {
+										"Content-Type": "application/octet-stream",
+										"X-LH-Upload-Id": uploadId,
+										"X-LH-File-Name": encodeURIComponent(file.name),
+										"X-LH-Chunk-Index": String(i),
+										"X-LH-Chunk-Total": String(total),
+									},
+									body: slice,
+								});
+								const data = await res.json().catch(() => ({})) as { done?: boolean; path?: string; error?: string };
+								if (!res.ok) {
+									setNotice(data.error || "Could not attach files. Try again.");
+									return;
+								}
+								if (data.done && typeof data.path === "string") savedPath = data.path;
+							}
+							if (savedPath) paths.push(savedPath);
 						}
-						if (data.paths.length > 0) {
-							editorRef.current?.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: data.paths }));
+						setNotice("");
+						if (paths.length > 0) {
+							editorRef.current?.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: paths }));
 						}
 					} catch {
 						setNotice("Could not attach files. Try again.");

@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
 import { downloadFile } from '../components/artifacts/download.ts';
-import { sanitizeAttachmentFilename, saveAndroidAttachments } from '../src/server/android-attachments.ts';
+import { sanitizeAttachmentFilename, saveAndroidAttachmentChunk, saveAndroidAttachments } from '../src/server/android-attachments.ts';
 
 const { authorized, ensureBuiltinPlugins } = createRequire(import.meta.url)('../android/runtime/entry.cjs');
 test('Android local server requires its per-launch capability and exact host/origin', () => {
@@ -55,6 +55,34 @@ test('Android session attachments sanitize filenames and persist into profile/im
         assert.equal(paths.length, 1);
         assert.equal(paths[0], path.join(tmpHome, 'imports', '微积分.md'));
         assert.equal(fs.readFileSync(paths[0]!, 'utf8'), 'hello notes');
+    } finally {
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+});
+
+test('Android chunked session attachments reassemble arbitrarily large files without buffering', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-chunk-'));
+    try {
+        const part1 = await saveAndroidAttachmentChunk({
+            uploadId: 'upload-test-01',
+            filename: '高等数学教材.pdf',
+            chunkIndex: 0,
+            chunkTotal: 2,
+            chunk: Buffer.from('PART-ONE-'),
+        }, tmpHome);
+        assert.deepEqual(part1, { done: false, received: 1 });
+        const part2 = await saveAndroidAttachmentChunk({
+            uploadId: 'upload-test-01',
+            filename: '高等数学教材.pdf',
+            chunkIndex: 1,
+            chunkTotal: 2,
+            chunk: Buffer.from('PART-TWO'),
+        }, tmpHome);
+        assert.equal(part2.done, true);
+        if (part2.done) {
+            assert.equal(part2.path, path.join(tmpHome, 'imports', '高等数学教材.pdf'));
+            assert.equal(fs.readFileSync(part2.path, 'utf8'), 'PART-ONE-PART-TWO');
+        }
     } finally {
         fs.rmSync(tmpHome, { recursive: true, force: true });
     }
