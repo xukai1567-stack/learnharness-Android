@@ -824,6 +824,15 @@ function SessionsSidebar() {
 	});
 
 	return (
+		<>
+		{open && (
+			<div
+				className="lh-sidebar-backdrop"
+				onClick={toggle}
+				aria-hidden="true"
+				data-testid="sidebar-backdrop"
+			/>
+		)}
 		<aside
 			className={cn("lh-sidebar sidebar-motion shrink-0 overflow-hidden duration-200", open ? "w-72" : "w-0")}
 			aria-hidden={!open}
@@ -1204,6 +1213,7 @@ function SessionsSidebar() {
 					onDeleted={onFolderDeleted}
 				/>
 			</aside>
+		</>
 	);
 }
 

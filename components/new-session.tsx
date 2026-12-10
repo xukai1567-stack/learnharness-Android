@@ -291,6 +291,17 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 	const { catalog, configured, zeroKeys } = useModelSetup(initialConfigured);
 	const [setupOpen, setSetupOpen] = useState(false);
 
+	// Accept pre-filled prompts handed off from Course Library ("学习此章节" / "向 AI 提问此图").
+	useEffect(() => {
+		try {
+			const prefill = sessionStorage.getItem("lh:library-prefill-prompt");
+			if (prefill) {
+				sessionStorage.removeItem("lh:library-prefill-prompt");
+				applyText(prefill);
+			}
+		} catch {}
+	}, [applyText]);
+
 	const send = useCallback(() => {
 		const draft = textRef.current.trim();
 		if (!draft || startingRef.current) return;
