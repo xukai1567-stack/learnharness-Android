@@ -311,4 +311,68 @@ describe("Library v17: Oversized PDF auto-split, concurrent queue, resume & merg
 			await fsp.rm(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("fails fast on too_large_for_memory PDF without requesting MinerU upload URL", async () => {
+		const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-v17-oom-"));
+		try {
+			const pdfPath = path.join(dir, "huge.pdf");
+			await makeTextbookPdf(pdfPath, 5);
+			const mock = createMockMineru();
+			const mgr = new LibraryManager({
+				rootDir: dir,
+				fetcher: mock.fetch,
+				getAuth: () => ({ tokens: [{ id: "t1", token: "tok-1" }] }),
+				pollIntervalMs: 5,
+			});
+			const { document: doc } = await mgr.importFileFromPath({ sourcePath: pdfPath, title: "超大内存测试" });
+			// Expand stored original to >heap limit sparse file so inspectPdf hits too_large_for_memory without slow copy.
+			const storedAbs = path.join(dir, doc.originalRelPath);
+			await fsp.truncate(storedAbs, 4 * 1024 * 1024 * 1024);
+
+			const { job } = await mgr.enqueueParse({
+				docId: doc.id,
+				options: { provider: "mineru-cloud", splitMaxPages: 200, splitConcurrency: 2 },
+				userConsented: true,
+			});
+			const res = await mgr.waitForJob(job.id, 10_000);
+			assert.equal(res.state, "failed");
+			assert.equal(mock.inits.length, 0);
+			assert.match(res.error ?? "", /拆分|压缩|内存/);
+			mgr.close();
+		} finally {
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("handles repeated cancel + immediate close() without throwing database is not open", async () => {
+		const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-v17-cancel-close-"));
+		try {
+			const pdfPath = path.join(dir, "book220.pdf");
+			await makeTextbookPdf(pdfPath, 220);
+
+			for (let i = 0; i < 5; i++) {
+				const mockSlow = createMockMineru({ runningPolls: 50 });
+				const mgr = new LibraryManager({
+					rootDir: dir,
+					fetcher: mockSlow.fetch,
+					getAuth: () => ({ tokens: [{ id: "t1", token: "tok-1" }] }),
+					pollIntervalMs: 20,
+				});
+				const { document: doc } = await mgr.importFileFromPath({ sourcePath: pdfPath, title: `并发关闭-${i}` });
+				const { job } = await mgr.enqueueParse({
+					docId: doc.id,
+					options: { provider: "mineru-cloud", splitMaxPages: 200, splitConcurrency: 2 },
+					userConsented: true,
+					forceReparse: true,
+				});
+				await new Promise((r) => setTimeout(r, 30));
+				mgr.cancelJob(job.id);
+				mgr.close();
+				// Allow any in-flight async cleanup microtasks to settle.
+				await new Promise((r) => setTimeout(r, 30));
+			}
+		} finally {
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
+	});
 });

@@ -19,6 +19,7 @@ interface SyncReportClient {
 	examsSynced?: number;
 	zhCacheSynced?: number;
 	errors: string[];
+	warnings?: string[];
 	syncedAt: string;
 }
 
@@ -188,7 +189,11 @@ export function SyncDialog({
 			}
 			if (data.report) setReport(data.report);
 			if (data.settings) setLastSyncAt(data.settings.lastSyncAt);
-			onSuccess(`同步完成：推送 ${data.report?.pushed ?? 0}，拉取 ${data.report?.pulled ?? 0}，跳过 ${data.report?.skipped ?? 0}`);
+			if (data.report?.errors && data.report.errors.length > 0) {
+				onError(`同步部分失败：${data.report.errors.join("；")}`);
+			} else {
+				onSuccess(`同步完成：推送 ${data.report?.pushed ?? 0}，拉取 ${data.report?.pulled ?? 0}，跳过 ${data.report?.skipped ?? 0}`);
+			}
 			onChanged();
 		} catch (e) {
 			onError(e instanceof Error ? e.message : "WebDAV 同步失败");
@@ -319,8 +324,11 @@ export function SyncDialog({
 								本次结果：推送 {report.pushed} 本 · 拉取 {report.pulled} 本 · 跳过 {report.skipped} 本
 								{typeof report.examsSynced === "number" ? ` · 考试 ${report.examsSynced} 场` : ""}
 								{typeof report.zhCacheSynced === "number" ? ` · 汉化缓存 ${report.zhCacheSynced} 条` : ""}
+								{report.warnings && report.warnings.length > 0 && (
+									<div className="mt-1 text-amber-600 dark:text-amber-400">警告：{report.warnings.join("；")}</div>
+								)}
 								{report.errors.length > 0 && (
-									<div className="mt-1 text-destructive">{report.errors.join("；")}</div>
+									<div className="mt-1 text-destructive">错误：{report.errors.join("；")}</div>
 								)}
 							</div>
 						)}

@@ -158,8 +158,25 @@ export async function runSplitParse(ctx: ParseExecutionContext, deps: SplitRunne
 		try {
 			inspection = await inspectPdf(ctx.originalFileAbs);
 		} catch (err) {
-			// Unreadable / too big to inspect locally: let the single-file flow try.
-			if (err instanceof PdfSplitError) return false;
+			if (err instanceof PdfSplitError) {
+				if (err.code === "too_large_for_memory") {
+					throw new PdfSplitError(
+						"too_large_for_memory",
+						`${err.message} 请先在本地拆分或压缩该 PDF 后再导入（已阻止回退到整本上传）。`,
+					);
+				}
+				const fileSize = fs.existsSync(ctx.originalFileAbs) ? fs.statSync(ctx.originalFileAbs).size : ctx.doc.sizeBytes;
+				if (fileSize > deps.maxBytes) {
+					const mb = Math.round(fileSize / (1024 * 1024));
+					const limitMb = Math.round(deps.maxBytes / (1024 * 1024));
+					throw new PdfSplitError(
+						err.code,
+						`PDF 体积（${mb} MB）超过 MinerU 单文件上限（${limitMb} MB），且本机无法自动拆分（${err.message}）。请先在本地拆分或压缩后再导入。`,
+					);
+				}
+				// Unreadable / encrypted but within single-file size limit: let the single-file flow try.
+				return false;
+			}
 			throw err;
 		}
 		if (inspection.pageCount <= deps.maxPages && inspection.sizeBytes <= deps.maxBytes) return false;

@@ -40,9 +40,9 @@
     "SHA256": "83c980a010e957738e3567127801d66a1b9bd7e404a4fda98788048ee57d606c"
   },
   "libsqlite": {
-    "Version": "3.54.1-2",
-    "Filename": "pool/main/libs/libsqlite/libsqlite_3.54.1-2_aarch64.deb",
-    "SHA256": "3f6368dbaa1faf4d6edf2844f6312d5eea25ebf1aea5912bd5cf622f7cb0083c"
+    "Version": "3.55.0",
+    "Filename": "pool/main/libs/libsqlite/libsqlite_3.55.0_aarch64.deb",
+    "SHA256": "0c8374c392f60b43eb61437dae1b30d1a45807960a6b80f356a398b6b722ea3a"
   },
   "libffi": {
     "Version": "3.8.3",

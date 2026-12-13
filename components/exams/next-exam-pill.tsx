@@ -7,30 +7,52 @@ import { findNextUpcomingExam, type ExamRecord } from "@/src/core";
 
 export function NextExamPill() {
 	const router = useRouter();
-	const [next, setNext] = useState<{ exam: ExamRecord; daysLeft: number } | null>(null);
+	const [exams, setExams] = useState<ExamRecord[]>([]);
+	const [now, setNow] = useState<Date>(() => new Date());
 
 	useEffect(() => {
 		let cancelled = false;
-		void fetch("/api/exams", { cache: "no-store" })
-			.then((r) => (r.ok ? r.json() : null))
-			.then((data: { exams?: ExamRecord[] } | null) => {
-				if (cancelled || !data?.exams) return;
-				setNext(findNextUpcomingExam(data.exams));
-			})
-			.catch(() => {});
+		const load = () => {
+			void fetch("/api/exams", { cache: "no-store" })
+				.then((r) => (r.ok ? r.json() : null))
+				.then((data: { exams?: ExamRecord[] } | null) => {
+					if (cancelled || !data?.exams) return;
+					setExams(data.exams);
+					setNow(new Date());
+				})
+				.catch(() => {});
+		};
+		load();
+
+		const onVisibilityChange = () => {
+			if (document.visibilityState === "visible") {
+				setNow(new Date());
+				load();
+			}
+		};
+		document.addEventListener("visibilitychange", onVisibilityChange);
+		const timer = setInterval(() => {
+			setNow(new Date());
+		}, 60_000);
+
 		return () => {
 			cancelled = true;
+			document.removeEventListener("visibilitychange", onVisibilityChange);
+			clearInterval(timer);
 		};
 	}, []);
 
+	const next = findNextUpcomingExam(exams, now);
 	if (!next) return null;
 
 	const inReminderWindow = next.daysLeft <= next.exam.reminderDays;
-	const countdownText = next.daysLeft === 0
-		? "今天开考"
-		: next.daysLeft === 1
-			? "明天开考"
-			: `还有 ${next.daysLeft} 天`;
+	const countdownText = next.inProgress
+		? "进行中"
+		: next.daysLeft === 0
+			? "今天开考"
+			: next.daysLeft === 1
+				? "明天开考"
+				: `还有 ${next.daysLeft} 天`;
 
 	return (
 		<button

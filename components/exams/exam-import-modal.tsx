@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ImageIcon, Loader2Icon, PlusIcon, SparklesIcon, Trash2Icon, XIcon } from "lucide-react";
-import { formatExamTimeRange, splitExamTimeRange, type ExamRecord, type ExtractedExamDraft, type LibraryCourse } from "@/src/core";
+import { examDedupKey, formatExamTimeRange, splitExamTimeRange, type ExamRecord, type ExtractedExamDraft, type LibraryCourse } from "@/src/core";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -16,7 +16,32 @@ interface ReviewRow extends ExtractedExamDraft {
 	key: string;
 	checked: boolean;
 	exists: boolean;
+	possibleDuplicate: boolean;
 	reminderDays: number;
+}
+
+function isPossibleDuplicate(
+	row: { title: string; date: string; time?: string; location?: string },
+	rowIndex: number,
+	allRows: ReadonlyArray<{ title: string; date: string; time?: string; location?: string }>,
+	existingExams: ReadonlyArray<ExamRecord>,
+	exists: boolean,
+): boolean {
+	if (exists || !row.date || !row.title.trim()) return false;
+	const normTitle = row.title.replace(/\s+/g, " ").trim().toLowerCase();
+	const normLoc = (row.location ?? "").trim().toLowerCase();
+	const hasTime = Boolean(row.time?.trim());
+
+	const matchesCandidate = (other: { title: string; date: string; time?: string; location?: string }) => {
+		if (other.date !== row.date) return false;
+		if (other.title.replace(/\s+/g, " ").trim().toLowerCase() !== normTitle) return false;
+		const otherHasTime = Boolean(other.time?.trim());
+		const otherLoc = (other.location ?? "").trim().toLowerCase();
+		return !hasTime || !otherHasTime || normLoc !== otherLoc;
+	};
+
+	if (existingExams.some(matchesCandidate)) return true;
+	return allRows.some((other, i) => i !== rowIndex && matchesCandidate(other));
 }
 
 interface ExamImportModalProps {
@@ -44,7 +69,7 @@ export function ExamImportModal({
 	const [error, setError] = useState<string | null>(null);
 
 	const existingSet = useMemo(
-		() => new Set(existingExams.map((e) => `${e.title.trim().toLowerCase()}::${e.date}`)),
+		() => new Set(existingExams.map((e) => examDedupKey(e.title, e.date, e.time))),
 		[existingExams],
 	);
 
@@ -148,7 +173,8 @@ export function ExamImportModal({
 			});
 			setRows(
 				sorted.map((ex, idx) => {
-					const exists = Boolean(ex.date && existingSet.has(`${ex.title.trim().toLowerCase()}::${ex.date}`));
+					const exists = Boolean(ex.date && existingSet.has(examDedupKey(ex.title, ex.date, ex.time)));
+					const possibleDuplicate = isPossibleDuplicate(ex, idx, sorted, existingExams, exists);
 					return {
 						key: `${idx}-${Date.now()}`,
 						title: ex.title,
@@ -161,6 +187,7 @@ export function ExamImportModal({
 						reminderDays: 3,
 						checked: !exists,
 						exists,
+						possibleDuplicate,
 					};
 				}),
 			);
@@ -386,6 +413,7 @@ export function ExamImportModal({
 											reminderDays: 3,
 											checked: true,
 											exists: false,
+											possibleDuplicate: false,
 										},
 									])
 								}
@@ -414,8 +442,15 @@ export function ExamImportModal({
 												value={row.title}
 												onChange={(e) => {
 													const title = e.target.value;
-													const exists = Boolean(row.date && existingSet.has(`${title.trim().toLowerCase()}::${row.date}`));
-													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, title, exists } : r)));
+													setRows((prev) =>
+														prev.map((r, i) => {
+															if (i !== idx) return r;
+															const next = { ...r, title };
+															const exists = Boolean(next.date && existingSet.has(examDedupKey(next.title, next.date, next.time)));
+															const possibleDuplicate = isPossibleDuplicate(next, i, prev, existingExams, exists);
+															return { ...next, exists, possibleDuplicate };
+														}),
+													);
 												}}
 												placeholder="考试名称 *"
 												className="h-7 text-xs"
@@ -425,6 +460,11 @@ export function ExamImportModal({
 													已存在
 												</span>
 											)}
+											{!row.exists && row.possibleDuplicate && (
+												<span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+													疑似重复
+												</span>
+											)}
 										</div>
 										<div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
 											<Input
@@ -432,8 +472,15 @@ export function ExamImportModal({
 												value={row.date}
 												onChange={(e) => {
 													const date = e.target.value;
-													const exists = Boolean(date && existingSet.has(`${row.title.trim().toLowerCase()}::${date}`));
-													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, date, exists } : r)));
+													setRows((prev) =>
+														prev.map((r, i) => {
+															if (i !== idx) return r;
+															const next = { ...r, date };
+															const exists = Boolean(next.date && existingSet.has(examDedupKey(next.title, next.date, next.time)));
+															const possibleDuplicate = isPossibleDuplicate(next, i, prev, existingExams, exists);
+															return { ...next, exists, possibleDuplicate };
+														}),
+													);
 												}}
 												className="h-7 text-[11px]"
 											/>

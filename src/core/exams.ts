@@ -169,13 +169,41 @@ export function sortExamsChronologically(exams: readonly ExamRecord[]): ExamReco
 	});
 }
 
+export interface NextUpcomingExamResult {
+	exam: ExamRecord;
+	daysLeft: number;
+	inProgress?: boolean;
+}
+
+function hhmmToMinutes(hhmm: string): number {
+	const [h, m] = hhmm.split(":").map(Number);
+	return h! * 60 + m!;
+}
+
 export function findNextUpcomingExam(
 	exams: readonly ExamRecord[],
-	todayStr = formatLocalDate(),
-): { exam: ExamRecord; daysLeft: number } | null {
+	todayOrNow: string | Date = formatLocalDate(),
+): NextUpcomingExamResult | null {
+	const todayStr = todayOrNow instanceof Date ? formatLocalDate(todayOrNow) : todayOrNow;
+	const nowMinutes = todayOrNow instanceof Date ? todayOrNow.getHours() * 60 + todayOrNow.getMinutes() : null;
+
 	for (const exam of sortExamsChronologically(exams)) {
 		const daysLeft = daysUntilExam(exam.date, todayStr);
-		if (daysLeft >= 0) return { exam, daysLeft };
+		if (daysLeft < 0) continue;
+
+		if (daysLeft === 0 && nowMinutes !== null) {
+			const { start, end } = splitExamTimeRange(exam.time);
+			if (start && end) {
+				const startMin = hhmmToMinutes(start);
+				const endMin = hhmmToMinutes(end);
+				if (nowMinutes > endMin) continue;
+				if (nowMinutes >= startMin && nowMinutes <= endMin) {
+					return { exam, daysLeft, inProgress: true };
+				}
+			}
+		}
+
+		return { exam, daysLeft };
 	}
 	return null;
 }
@@ -279,6 +307,13 @@ function matchCourseForExam(
 	return null;
 }
 
+export function examDedupKey(title: string, date: string, time?: string): string {
+	const normTitle = title.replace(/\s+/g, " ").trim().toLowerCase();
+	const normDate = date.trim();
+	const normTime = normalizeExamTime(time ?? "");
+	return `${normTitle}::${normDate}::${normTime}`;
+}
+
 export function parseExtractedExamsJson(
 	rawText: string,
 	courses: ReadonlyArray<{ id: string; name: string }> = [],
@@ -332,11 +367,10 @@ export function parseExtractedExamsJson(
 		if (!title) continue;
 
 		const date = normalizeExamDate(rec.date);
-		const dedupKey = `${title.toLowerCase()}::${date}`;
+		const time = normalizeExamTime(rec.time);
+		const dedupKey = examDedupKey(title, date, time);
 		if (seen.has(dedupKey)) continue;
 		seen.add(dedupKey);
-
-		const time = normalizeExamTime(rec.time);
 		const location = typeof rec.location === "string" ? rec.location.replace(/\s+/g, " ").trim().slice(0, 120) : "";
 		const notes = typeof rec.notes === "string" ? rec.notes.replace(/\s+/g, " ").trim().slice(0, 300) : "";
 		const courseHint = typeof rec.course === "string" ? rec.course : "";

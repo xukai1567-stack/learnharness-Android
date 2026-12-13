@@ -498,6 +498,7 @@ export class LibraryManager {
 			} catch {
 				// Not a split result.
 			}
+			if (this.closed) return;
 			this.store.updateJob(jobId, {
 				state: "completed",
 				progress: 100,
@@ -507,6 +508,7 @@ export class LibraryManager {
 		} catch (err) {
 			// Clean up partial output directory on failure/cancel, keeping original PDF intact!
 			await fsp.rm(parsedOutputDirAbs, { recursive: true, force: true }).catch(() => {});
+			if (this.closed) return;
 			const latest = this.store.getJob(jobId);
 			if (controller.signal.aborted || latest?.state === "cancelled") {
 				this.store.updateJob(jobId, { state: "cancelled", message: "已取消", error: null });

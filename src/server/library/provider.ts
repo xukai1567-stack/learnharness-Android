@@ -606,6 +606,14 @@ export const mineruCloudV4Provider: DocumentParserProvider = {
 				concurrency: clampSplitConcurrency(opts.splitConcurrency ?? defaults.splitConcurrency),
 			});
 			if (handled) return;
+			if (
+				(ctx.doc.mimeType === "application/pdf" || ctx.doc.originalFilename.toLowerCase().endsWith(".pdf")) &&
+				ctx.doc.sizeBytes > MINERU_MAX_BYTES_PER_FILE
+			) {
+				const mb = Math.round(ctx.doc.sizeBytes / (1024 * 1024));
+				const limitMb = Math.round(MINERU_MAX_BYTES_PER_FILE / (1024 * 1024));
+				throw new Error(`PDF 体积（${mb} MB）超过 MinerU 单文件上限（${limitMb} MB），请先在本地拆分或压缩后再导入。`);
+			}
 			await executeCloudWithFailover(ctx);
 		} catch (err) {
 			if (err instanceof Error && mineruPageLimitExceeded(err.message) && !ctx.remoteFile) {
@@ -737,6 +745,14 @@ export const mineruCustomServerProvider: DocumentParserProvider = {
 				concurrency: clampSplitConcurrency(opts.splitConcurrency ?? defaults.splitConcurrency),
 			});
 			if (!handled) {
+				if (
+					(ctx.doc.mimeType === "application/pdf" || ctx.doc.originalFilename.toLowerCase().endsWith(".pdf")) &&
+					ctx.doc.sizeBytes > MINERU_MAX_BYTES_PER_FILE
+				) {
+					const mb = Math.round(ctx.doc.sizeBytes / (1024 * 1024));
+					const limitMb = Math.round(MINERU_MAX_BYTES_PER_FILE / (1024 * 1024));
+					throw new Error(`PDF 体积（${mb} MB）超过 MinerU 单文件上限（${limitMb} MB），请先在本地拆分或压缩后再导入。`);
+				}
 				await executeMinerUV4Flow(ctx, baseUrl, token);
 			}
 		}

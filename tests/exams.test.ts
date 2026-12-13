@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
 	buildMonthCalendarGrid,
 	daysUntilExam,
+	examDedupKey,
 	findActiveExamReminders,
 	findNextUpcomingExam,
 	parseExamsFile,
@@ -120,7 +121,7 @@ describe("Exams: countdown, calendar, course linking & encrypted backup", () => 
 		assert.deepEqual(splitExamTimeRange("09:00-11:00"), { start: "09:00", end: "11:00" });
 		assert.equal(formatExamTimeRange("09:00", "11:00"), "09:00-11:00");
 
-		const raw = "```json\n{\"exams\":[{\"title\":\"高等数学期末考试\",\"date\":\"2026/6/15\",\"time\":\"9:00 ~ 11:00\",\"location\":\"A302\",\"course\":\"高等数学\"},{\"title\":\"高等数学期末考试\",\"date\":\"2026-06-15\"},{\"title\":\"线性代数期中\",\"date\":\"2026.5.4\",\"time\":\"14:00至16:00\"}]}\n```";
+		const raw = "```json\n{\"exams\":[{\"title\":\"高等数学期末考试\",\"date\":\"2026/6/15\",\"time\":\"9:00 ~ 11:00\",\"location\":\"A302\",\"course\":\"高等数学\"},{\"title\":\"高等数学期末考试\",\"date\":\"2026-06-15\",\"time\":\"09:00-11:00\"},{\"title\":\"线性代数期中\",\"date\":\"2026.5.4\",\"time\":\"14:00至16:00\"}]}\n```";
 		const parsed = parseExtractedExamsJson(raw, [{ id: "c1", name: "高等数学" }]);
 		assert.equal(parsed.length, 2);
 		assert.deepEqual(parsed[0], {
@@ -134,5 +135,83 @@ describe("Exams: countdown, calendar, course linking & encrypted backup", () => 
 		assert.equal(parsed[1]?.date, "2026-05-04");
 		assert.equal(parsed[1]?.time, "14:00-16:00");
 		assert.equal(parsed[1]?.courseId, null);
+	});
+
+	it("preserves same-day two-session exams via examDedupKey and handles ended, in-progress, and date-only exams", async () => {
+		const { parseExtractedExamsJson } = await import("../src/core/exams");
+		assert.equal(
+			examDedupKey("高等数学", "2026-06-15", "9:00 ~ 10:00"),
+			examDedupKey("高等数学", "2026-06-15", "09:00-10:00"),
+		);
+		assert.notEqual(
+			examDedupKey("高等数学", "2026-06-15", "09:00-10:00"),
+			examDedupKey("高等数学", "2026-06-15", "14:00-15:00"),
+		);
+
+		const twoSessionsRaw = JSON.stringify({
+			exams: [
+				{ title: "英语口试", date: "2026-06-15", time: "09:00-10:00", location: "A101" },
+				{ title: "英语口试", date: "2026-06-15", time: "14:00-15:00", location: "A102" },
+				{ title: "英语口试", date: "2026-06-15", time: "9:00 ~ 10:00", location: "A101" },
+			],
+		});
+		const twoSessions = parseExtractedExamsJson(twoSessionsRaw);
+		assert.equal(twoSessions.length, 2);
+		assert.equal(twoSessions[0]?.time, "09:00-10:00");
+		assert.equal(twoSessions[1]?.time, "14:00-15:00");
+
+		const todayExams = parseExamsFile({
+			version: 1,
+			exams: [
+				{
+					id: "exam_am",
+					title: "上午场",
+					date: "2026-12-13",
+					time: "09:00-10:00",
+					reminderDays: 3,
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+				},
+				{
+					id: "exam_pm",
+					title: "下午场",
+					date: "2026-12-13",
+					time: "14:00-15:00",
+					reminderDays: 3,
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+				},
+			],
+		}).exams;
+
+		// Morning ended (10:30) -> switches to afternoon
+		const afterMorning = findNextUpcomingExam(todayExams, new Date(2026, 11, 13, 10, 30));
+		assert.equal(afterMorning?.exam.id, "exam_pm");
+		assert.equal(afterMorning?.daysLeft, 0);
+		assert.equal(afterMorning?.inProgress, undefined);
+
+		// Afternoon in-progress (14:30) -> marks inProgress: true
+		const duringAfternoon = findNextUpcomingExam(todayExams, new Date(2026, 11, 13, 14, 30));
+		assert.equal(duringAfternoon?.exam.id, "exam_pm");
+		assert.equal(duringAfternoon?.daysLeft, 0);
+		assert.equal(duringAfternoon?.inProgress, true);
+
+		// Date-only exam retained until end of day (23:59)
+		const dateOnlyExams = parseExamsFile({
+			version: 1,
+			exams: [
+				{
+					id: "exam_date_only",
+					title: "全天考试",
+					date: "2026-12-13",
+					reminderDays: 3,
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+				},
+			],
+		}).exams;
+		const lateNight = findNextUpcomingExam(dateOnlyExams, new Date(2026, 11, 13, 23, 59));
+		assert.equal(lateNight?.exam.id, "exam_date_only");
+		assert.equal(lateNight?.daysLeft, 0);
 	});
 });

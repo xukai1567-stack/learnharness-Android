@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { examDedupKey } from "@/src/core";
 import { createExam, getLibraryManager, readExams } from "@/src/server";
 
 export const dynamic = "force-dynamic";
@@ -34,7 +35,7 @@ export async function POST(request: Request) {
 
 		if (Array.isArray(body.exams)) {
 			const existingKeys = new Set(
-				readExams().map((e) => `${e.title.trim().toLowerCase()}::${e.date}`),
+				readExams().map((e) => examDedupKey(e.title, e.date, e.time)),
 			);
 			const created = [];
 			const skipped: Array<{ title: string; date: string; reason: string }> = [];
@@ -44,7 +45,8 @@ export async function POST(request: Request) {
 				const title = typeof item?.title === "string" ? item.title.replace(/\s+/g, " ").trim() : "";
 				const date = typeof item?.date === "string" ? item.date.trim() : "";
 				if (!title || !date) continue;
-				const key = `${title.toLowerCase()}::${date}`;
+				const time = typeof item?.time === "string" ? item.time.trim() : undefined;
+				const key = examDedupKey(title, date, time);
 				if (existingKeys.has(key)) {
 					skipped.push({ title, date, reason: "已存在" });
 					continue;

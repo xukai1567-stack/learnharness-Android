@@ -5,7 +5,7 @@ import { LIBRARY_DIR, PATHS } from "../../../config.ts";
 import { parseExamsFile, type DocumentParseStatus, type ExamRecord } from "../../core/index.ts";
 import { readWebDavAuth, writeWebDavAuth, type WebDavAuth } from "../../store/auth.ts";
 export { readWebDavAuth, writeWebDavAuth };
-import { readExams } from "../../store/exams.ts";
+import { readExams, readExamTombstones, writeExamTombstones } from "../../store/exams.ts";
 import { exportDocumentBundle, importDocumentBundle } from "./bundle.ts";
 import type { LibraryManager } from "./manager.ts";
 
@@ -46,6 +46,7 @@ export interface WebDavSyncReport {
 	examsSynced?: number;
 	zhCacheSynced?: number;
 	errors: string[];
+	warnings?: string[];
 	syncedAt: string;
 }
 
@@ -55,12 +56,52 @@ export interface ZhCacheEntry {
 	updatedAt: string;
 }
 
+function parseRemoteTombstones(raw: unknown): Record<string, string> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const deleted = (raw as { deleted?: unknown }).deleted;
+	if (deleted === undefined) return {};
+	if (!deleted || typeof deleted !== "object" || Array.isArray(deleted)) {
+		throw new Error("无效的远程 deleted 字段");
+	}
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(deleted)) {
+		if (typeof k === "string" && typeof v === "string" && v.trim()) {
+			out[k] = v;
+		}
+	}
+	return out;
+}
+
+function sameStringRecord(a: Record<string, string>, b: Record<string, string>): boolean {
+	const aKeys = Object.keys(a);
+	const bKeys = Object.keys(b);
+	if (aKeys.length !== bKeys.length) return false;
+	return aKeys.every((k) => a[k] === b[k]);
+}
+
 export function mergeExamRecords(
 	local: ExamRecord[],
 	remote: ExamRecord[],
-): { merged: ExamRecord[]; changedLocal: boolean; changedRemote: boolean } {
+	localTombstones: Record<string, string> = {},
+	remoteTombstones: Record<string, string> = {},
+): {
+	merged: ExamRecord[];
+	mergedTombstones: Record<string, string>;
+	changedLocal: boolean;
+	changedRemote: boolean;
+} {
 	const localById = new Map(local.map((e) => [e.id, e]));
 	const remoteById = new Map(remote.map((e) => [e.id, e]));
+	const allTombstoneIds = new Set([...Object.keys(localTombstones), ...Object.keys(remoteTombstones)]);
+	const mergedTombstones: Record<string, string> = {};
+	for (const id of allTombstoneIds) {
+		const lt = localTombstones[id];
+		const rt = remoteTombstones[id];
+		if (lt && rt) mergedTombstones[id] = lt >= rt ? lt : rt;
+		else if (lt) mergedTombstones[id] = lt;
+		else if (rt) mergedTombstones[id] = rt;
+	}
+
 	const allIds = new Set([...localById.keys(), ...remoteById.keys()]);
 	const merged: ExamRecord[] = [];
 	let changedLocal = false;
@@ -69,25 +110,42 @@ export function mergeExamRecords(
 	for (const id of allIds) {
 		const l = localById.get(id);
 		const r = remoteById.get(id);
+		let winner: ExamRecord | undefined;
 		if (l && !r) {
-			merged.push(l);
+			winner = l;
 			changedRemote = true;
 		} else if (!l && r) {
-			merged.push(r);
+			winner = r;
 			changedLocal = true;
 		} else if (l && r) {
 			if (r.updatedAt > l.updatedAt) {
-				merged.push(r);
+				winner = r;
 				changedLocal = true;
 			} else if (l.updatedAt > r.updatedAt) {
-				merged.push(l);
+				winner = l;
 				changedRemote = true;
 			} else {
-				merged.push(l);
+				winner = l;
 			}
 		}
+		if (!winner) continue;
+
+		const deletedAt = mergedTombstones[id];
+		if (deletedAt && deletedAt > winner.updatedAt) {
+			if (l) changedLocal = true;
+			if (r) changedRemote = true;
+			continue;
+		}
+		if (deletedAt && winner.updatedAt >= deletedAt) {
+			delete mergedTombstones[id];
+		}
+		merged.push(winner);
 	}
-	return { merged, changedLocal, changedRemote };
+
+	if (!sameStringRecord(mergedTombstones, localTombstones)) changedLocal = true;
+	if (!sameStringRecord(mergedTombstones, remoteTombstones)) changedRemote = true;
+
+	return { merged, mergedTombstones, changedLocal, changedRemote };
 }
 
 export function mergeZhCacheEntries(
@@ -384,6 +442,7 @@ export async function syncLibraryWithWebDav(
 	const syncedAt = new Date().toISOString();
 	let examsSynced: number | undefined;
 	let zhCacheSynced: number | undefined;
+	const warnings: string[] = [];
 
 	// 3. Sync Exams & zh-cn-ui model cache under <remotePath>/meta/
 	try {
@@ -394,106 +453,222 @@ export async function syncLibraryWithWebDav(
 
 	// 3a. Exams
 	try {
-		const localExams = readExams(dataDir);
-		let remoteExams: ExamRecord[] = [];
-		let remoteFound = false;
-		if (direction === "both" || direction === "pull") {
-			const exRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta/exams.json"), {
-				method: "GET",
-				headers,
-			});
-			if (exRes.ok) {
-				remoteFound = true;
-				try {
-					remoteExams = parseExamsFile(await exRes.json()).exams;
-				} catch {
-					remoteExams = [];
-				}
+		const examsUrl = joinWebDavUrl(baseUrl, remotePath, "meta/exams.json");
+		const fetchRemoteExams = async (): Promise<{
+			remoteFound: boolean;
+			remoteExams: ExamRecord[];
+			remoteTombstones: Record<string, string>;
+			etag: string | null;
+			rawText: string | null;
+		}> => {
+			const exRes = await fetchImpl(examsUrl, { method: "GET", headers });
+			if (exRes.status === 404) {
+				return { remoteFound: false, remoteExams: [], remoteTombstones: {}, etag: null, rawText: null };
 			}
-		}
-		const { merged, changedLocal, changedRemote } = mergeExamRecords(localExams, remoteExams);
-		if (changedLocal && (direction === "both" || direction === "pull")) {
+			if (!exRes.ok) {
+				throw new Error(`读取远程考试日程失败: HTTP ${exRes.status}`);
+			}
+			const etag = exRes.headers?.get?.("etag") || exRes.headers?.get?.("ETag") || null;
+			const raw = (await exRes.json()) as unknown;
+			const parsed = parseExamsFile(raw);
+			const remoteTombstones = parseRemoteTombstones(raw);
+			return {
+				remoteFound: true,
+				remoteExams: parsed.exams,
+				remoteTombstones,
+				etag,
+				rawText: JSON.stringify(raw, null, 2),
+			};
+		};
+
+		const localExams = readExams(dataDir);
+		const localTombstones = readExamTombstones(dataDir);
+		let remoteState = await fetchRemoteExams();
+		let mergeRes = mergeExamRecords(
+			localExams,
+			remoteState.remoteExams,
+			localTombstones,
+			remoteState.remoteTombstones,
+		);
+
+		const writeLocalExamsAndTombstones = async (
+			merged: ExamRecord[],
+			mergedTombstones: Record<string, string>,
+		) => {
 			const exFile = path.join(dataDir, "exams.json");
 			await fsp.mkdir(path.dirname(exFile), { recursive: true });
 			const tmpEx = `${exFile}.tmp-${process.pid}-${Date.now()}`;
 			await fsp.writeFile(tmpEx, JSON.stringify({ version: 1, exams: merged }, null, 2) + "\n", "utf8");
 			await fsp.rename(tmpEx, exFile);
+			writeExamTombstones(mergedTombstones, dataDir);
+		};
+
+		if (mergeRes.changedLocal && (direction === "both" || direction === "pull")) {
+			await writeLocalExamsAndTombstones(mergeRes.merged, mergeRes.mergedTombstones);
 		}
-		if ((direction === "both" || direction === "push") && merged.length > 0 && (!remoteFound || changedRemote)) {
-			const putEx = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta/exams.json"), {
-				method: "PUT",
-				headers: { ...headers, "Content-Type": "application/json" },
-				body: JSON.stringify({ version: 1, exams: merged }, null, 2),
+
+		const hasExamPayload = mergeRes.merged.length > 0 || Object.keys(mergeRes.mergedTombstones).length > 0;
+		if ((direction === "both" || direction === "push") && hasExamPayload && (!remoteState.remoteFound || mergeRes.changedRemote)) {
+			const putExamsWithCondition = async (state: typeof remoteState, bodyObj: unknown) => {
+				const putHeaders: Record<string, string> = { ...headers, "Content-Type": "application/json" };
+				if (!state.remoteFound) {
+					putHeaders["If-None-Match"] = "*";
+				} else if (state.etag) {
+					putHeaders["If-Match"] = state.etag;
+				} else if (state.rawText !== null) {
+					const ts = new Date().toISOString().replace(/[:.]/g, "-");
+					const backupUrl = joinWebDavUrl(baseUrl, remotePath, `meta/exams.backup-${ts}.json`);
+					await fetchImpl(backupUrl, {
+						method: "PUT",
+						headers: { ...headers, "Content-Type": "application/json" },
+						body: state.rawText,
+					}).catch(() => {});
+					warnings.push(`考试日程远程缺少 ETag，已先创建备份 meta/exams.backup-${ts}.json`);
+				}
+				return fetchImpl(examsUrl, {
+					method: "PUT",
+					headers: putHeaders,
+					body: JSON.stringify(bodyObj, null, 2),
+				});
+			};
+
+			let putEx = await putExamsWithCondition(remoteState, {
+				version: 1,
+				exams: mergeRes.merged,
+				...(Object.keys(mergeRes.mergedTombstones).length > 0 ? { deleted: mergeRes.mergedTombstones } : {}),
 			});
+			if (putEx.status === 412) {
+				remoteState = await fetchRemoteExams();
+				mergeRes = mergeExamRecords(
+					localExams,
+					remoteState.remoteExams,
+					localTombstones,
+					remoteState.remoteTombstones,
+				);
+				if (mergeRes.changedLocal && direction === "both") {
+					await writeLocalExamsAndTombstones(mergeRes.merged, mergeRes.mergedTombstones);
+				}
+				putEx = await putExamsWithCondition(remoteState, {
+					version: 1,
+					exams: mergeRes.merged,
+					...(Object.keys(mergeRes.mergedTombstones).length > 0 ? { deleted: mergeRes.mergedTombstones } : {}),
+				});
+			}
 			if (!putEx.ok) errors.push(`同步考试日程失败: HTTP ${putEx.status}`);
 		}
-		examsSynced = merged.length;
+		examsSynced = mergeRes.merged.length;
 	} catch (err) {
 		errors.push(`同步考试日程失败: ${err instanceof Error ? err.message : String(err)}`);
 	}
 
 	// 3b. zh-cn-ui model cache
 	try {
+		const cacheUrl = joinWebDavUrl(baseUrl, remotePath, "meta/zh-cn-ui-cache.json");
 		const cacheFile = path.join(dataDir, "plugins", "zh-cn-ui", "data", "model-cache.json");
+		const parseCacheEntries = (raw: unknown): Record<string, ZhCacheEntry> => {
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+				throw new Error("无效的远程汉化缓存格式");
+			}
+			const entries = (raw as { entries?: unknown }).entries;
+			if (entries !== undefined && (!entries || typeof entries !== "object" || Array.isArray(entries))) {
+				throw new Error("无效的远程汉化缓存 entries 字段");
+			}
+			const out: Record<string, ZhCacheEntry> = {};
+			for (const [k, v] of Object.entries((entries as Record<string, unknown>) ?? {})) {
+				if (v && typeof v === "object" && typeof (v as ZhCacheEntry).zh === "string") {
+					const rec = v as ZhCacheEntry;
+					out[k] = { zh: rec.zh, model: rec.model || "", updatedAt: rec.updatedAt || "" };
+				}
+			}
+			return out;
+		};
 		const readLocalCache = (): Record<string, ZhCacheEntry> => {
 			try {
 				if (!fs.existsSync(cacheFile)) return {};
-				const raw = JSON.parse(fs.readFileSync(cacheFile, "utf8")) as { entries?: Record<string, unknown> };
-				const out: Record<string, ZhCacheEntry> = {};
-				for (const [k, v] of Object.entries(raw?.entries ?? {})) {
-					if (v && typeof v === "object" && typeof (v as ZhCacheEntry).zh === "string") {
-						const rec = v as ZhCacheEntry;
-						out[k] = { zh: rec.zh, model: rec.model || "", updatedAt: rec.updatedAt || "" };
-					}
-				}
-				return out;
+				const raw = JSON.parse(fs.readFileSync(cacheFile, "utf8")) as unknown;
+				return parseCacheEntries(raw);
 			} catch {
 				return {};
 			}
 		};
-		const localCache = readLocalCache();
-		let remoteCache: Record<string, ZhCacheEntry> = {};
-		let remoteFound = false;
-		if (direction === "both" || direction === "pull") {
-			const cRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta/zh-cn-ui-cache.json"), {
-				method: "GET",
-				headers,
-			});
-			if (cRes.ok) {
-				remoteFound = true;
-				try {
-					const raw = (await cRes.json()) as { entries?: Record<string, unknown> };
-					for (const [k, v] of Object.entries(raw?.entries ?? {})) {
-						if (v && typeof v === "object" && typeof (v as ZhCacheEntry).zh === "string") {
-							const rec = v as ZhCacheEntry;
-							remoteCache[k] = { zh: rec.zh, model: rec.model || "", updatedAt: rec.updatedAt || "" };
-						}
-					}
-				} catch {
-					remoteCache = {};
-				}
+		const fetchRemoteCache = async (): Promise<{
+			remoteFound: boolean;
+			remoteCache: Record<string, ZhCacheEntry>;
+			etag: string | null;
+			rawText: string | null;
+		}> => {
+			const cRes = await fetchImpl(cacheUrl, { method: "GET", headers });
+			if (cRes.status === 404) {
+				return { remoteFound: false, remoteCache: {}, etag: null, rawText: null };
 			}
-		}
-		const { merged, changedLocal, changedRemote } = mergeZhCacheEntries(localCache, remoteCache);
-		if (changedLocal && (direction === "both" || direction === "pull")) {
+			if (!cRes.ok) {
+				throw new Error(`读取远程汉化缓存失败: HTTP ${cRes.status}`);
+			}
+			const etag = cRes.headers?.get?.("etag") || cRes.headers?.get?.("ETag") || null;
+			const raw = (await cRes.json()) as unknown;
+			const remoteCache = parseCacheEntries(raw);
+			return {
+				remoteFound: true,
+				remoteCache,
+				etag,
+				rawText: JSON.stringify(raw, null, 2),
+			};
+		};
+
+		const localCache = readLocalCache();
+		let remoteState = await fetchRemoteCache();
+		let mergeRes = mergeZhCacheEntries(localCache, remoteState.remoteCache);
+
+		const writeLocalCache = async (merged: Record<string, ZhCacheEntry>) => {
 			await fsp.mkdir(path.dirname(cacheFile), { recursive: true });
 			const tmp = `${cacheFile}.tmp-${process.pid}-${Date.now()}`;
 			await fsp.writeFile(tmp, JSON.stringify({ version: 1, entries: merged }, null, 2) + "\n", "utf8");
 			await fsp.rename(tmp, cacheFile);
+		};
+
+		if (mergeRes.changedLocal && (direction === "both" || direction === "pull")) {
+			await writeLocalCache(mergeRes.merged);
 		}
-		if ((direction === "both" || direction === "push") && Object.keys(merged).length > 0 && (!remoteFound || changedRemote)) {
-			const putCache = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta/zh-cn-ui-cache.json"), {
-				method: "PUT",
-				headers: { ...headers, "Content-Type": "application/json" },
-				body: JSON.stringify({ version: 1, entries: merged }, null, 2),
-			});
+		if ((direction === "both" || direction === "push") && Object.keys(mergeRes.merged).length > 0 && (!remoteState.remoteFound || mergeRes.changedRemote)) {
+			const putCacheWithCondition = async (state: typeof remoteState, merged: Record<string, ZhCacheEntry>) => {
+				const putHeaders: Record<string, string> = { ...headers, "Content-Type": "application/json" };
+				if (!state.remoteFound) {
+					putHeaders["If-None-Match"] = "*";
+				} else if (state.etag) {
+					putHeaders["If-Match"] = state.etag;
+				} else if (state.rawText !== null) {
+					const ts = new Date().toISOString().replace(/[:.]/g, "-");
+					const backupUrl = joinWebDavUrl(baseUrl, remotePath, `meta/zh-cn-ui-cache.backup-${ts}.json`);
+					await fetchImpl(backupUrl, {
+						method: "PUT",
+						headers: { ...headers, "Content-Type": "application/json" },
+						body: state.rawText,
+					}).catch(() => {});
+					warnings.push(`汉化缓存远程缺少 ETag，已先创建备份 meta/zh-cn-ui-cache.backup-${ts}.json`);
+				}
+				return fetchImpl(cacheUrl, {
+					method: "PUT",
+					headers: putHeaders,
+					body: JSON.stringify({ version: 1, entries: merged }, null, 2),
+				});
+			};
+
+			let putCache = await putCacheWithCondition(remoteState, mergeRes.merged);
+			if (putCache.status === 412) {
+				remoteState = await fetchRemoteCache();
+				mergeRes = mergeZhCacheEntries(localCache, remoteState.remoteCache);
+				if (mergeRes.changedLocal && direction === "both") {
+					await writeLocalCache(mergeRes.merged);
+				}
+				putCache = await putCacheWithCondition(remoteState, mergeRes.merged);
+			}
 			if (!putCache.ok) errors.push(`同步汉化缓存失败: HTTP ${putCache.status}`);
 		}
-		zhCacheSynced = Object.keys(merged).length;
+		zhCacheSynced = Object.keys(mergeRes.merged).length;
 	} catch (err) {
 		errors.push(`同步汉化缓存失败: ${err instanceof Error ? err.message : String(err)}`);
 	}
 
 	await writeWebDavSyncSettings({ lastSyncAt: syncedAt }, mgr.rootDir);
-	return { pushed, pulled, skipped, examsSynced, zhCacheSynced, errors, syncedAt };
+	return { pushed, pulled, skipped, examsSynced, zhCacheSynced, errors, ...(warnings.length > 0 ? { warnings } : {}), syncedAt };
 }

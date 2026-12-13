@@ -15,9 +15,38 @@ import {
 import { writeFileAtomicSync } from "./atomic-write.ts";
 
 const EXAMS_FILENAME = "exams.json";
+const EXAMS_TOMBSTONES_FILENAME = "exams-tombstones.json";
 
 function examsFilePath(dataDir = PATHS.data): string {
 	return path.join(dataDir, EXAMS_FILENAME);
+}
+
+function examsTombstonesFilePath(dataDir = PATHS.data): string {
+	return path.join(dataDir, EXAMS_TOMBSTONES_FILENAME);
+}
+
+export function readExamTombstones(dataDir = PATHS.data): Record<string, string> {
+	const file = examsTombstonesFilePath(dataDir);
+	try {
+		if (!fs.existsSync(file)) return {};
+		const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+		const out: Record<string, string> = {};
+		for (const [k, v] of Object.entries(raw)) {
+			if (typeof k === "string" && typeof v === "string" && v.trim()) {
+				out[k] = v;
+			}
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+export function writeExamTombstones(tombstones: Record<string, string>, dataDir = PATHS.data): void {
+	const file = examsTombstonesFilePath(dataDir);
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	writeFileAtomicSync(file, `${JSON.stringify(tombstones, null, "\t")}\n`);
 }
 
 function readExamsFileStrict(dataDir = PATHS.data): ExamsFile {
@@ -82,6 +111,11 @@ export function createExam(
 	const current = readExamsFileStrict(dataDir);
 	current.exams.push(record);
 	writeExamsFile(current, dataDir);
+	const tombstones = readExamTombstones(dataDir);
+	if (record.id in tombstones) {
+		delete tombstones[record.id];
+		writeExamTombstones(tombstones, dataDir);
+	}
 	return record;
 }
 
@@ -157,5 +191,8 @@ export function deleteExam(id: string, dataDir = PATHS.data): boolean {
 	const next = current.exams.filter((e) => e.id !== id);
 	if (next.length === current.exams.length) return false;
 	writeExamsFile({ version: CURRENT_EXAMS_VERSION, exams: next }, dataDir);
+	const tombstones = readExamTombstones(dataDir);
+	tombstones[id] = new Date().toISOString();
+	writeExamTombstones(tombstones, dataDir);
 	return true;
 }

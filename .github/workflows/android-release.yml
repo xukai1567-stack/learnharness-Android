@@ -29,6 +29,8 @@ jobs:
           java-version: "17"
       - run: npm ci
       - run: npm run plugins:setup
+      - run: npm run typecheck
+      - run: NODE_ENV=test npx tsx --test tests/android-demo.test.ts tests/android-runtime.test.ts
       - run: npm run build
       - run: node scripts/build-server.mjs
       - name: Install Android native packaging tools
@@ -79,12 +81,23 @@ jobs:
           test "$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id "$apk")" = "ai.learnharness.android"
           python3 android/verify_apk.py --application-id ai.learnharness.android "$apk"
           python3 -m unittest android.tests.test_verify_apk
+          apk_sha256=$(sha256sum "$apk" | awk '{print $1}')
+          {
+            echo "## Android Release Verification"
+            echo "- Commit SHA: \`${GITHUB_SHA}\`"
+            echo "- APK Path: \`$apk\`"
+            echo "- APK SHA-256: \`$apk_sha256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$apk_sha256  $(basename "$apk")" > "${apk}.sha256"
           echo "APK_PATH=$apk" >> "$GITHUB_ENV"
+          echo "APK_SHA256_PATH=${apk}.sha256" >> "$GITHUB_ENV"
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: learnharness-android-apk
-          path: ${{ env.APK_PATH }}
+          path: |
+            ${{ env.APK_PATH }}
+            ${{ env.APK_SHA256_PATH }}
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/') && steps.signing.outputs.signed == 'true'
         uses: softprops/action-gh-release@v2
