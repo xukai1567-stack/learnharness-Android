@@ -396,3 +396,15 @@ export function buildArchitectCurriculumBundle(mgr: LibraryManager, docId: strin
 
 	return lines.join("\n") + "\n";
 }
+
+export function buildArchitectAutoPlanPrompt(
+	doc: { id: string; title: string },
+	sourceId: string,
+	sourceName: string,
+): string {
+	return [
+		`请立即读取已导入的教材大纲包「${sourceName}」${sourceId ? `（sourceId: ${sourceId}）` : ""}，直接为《${doc.title}》生成并保存一条完整、可立即开始学习的 Learning Path。`,
+		`不要停下来反问确认，先基于大纲生成第一版完整路径（后续我再按需微调）。`,
+		`请务必在每个知识节点的 sourceAnchor.reference 中保留「${doc.title} (${doc.id})」，并准确填写对应章节（chapter）与页码（pages）。`,
+	].join("\n");
+}

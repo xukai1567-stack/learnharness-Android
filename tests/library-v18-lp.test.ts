@@ -192,4 +192,17 @@ describe("Library v18: Learning Paths bidirectional integration & old-bundle rec
 			await fsp.rm(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("builds concise one-click Architect auto-plan prompt with sourceId and anchor rules", async () => {
+		const { buildArchitectAutoPlanPrompt } = await import("../src/server/library/learning-paths");
+		const prompt = buildArchitectAutoPlanPrompt(
+			{ id: "doc_123", title: "高等数学" },
+			"src_abc",
+			"高等数学 (doc_123).md",
+		);
+		assert.ok(prompt.includes("src_abc"));
+		assert.ok(prompt.includes("高等数学 (doc_123)"));
+		assert.ok(prompt.includes("不要停下来反问确认"));
+		assert.ok(prompt.length < 600);
+	});
 });

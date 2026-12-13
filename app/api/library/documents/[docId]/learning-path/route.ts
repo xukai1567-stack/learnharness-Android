@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import {
+	buildArchitectAutoPlanPrompt,
 	buildArchitectCurriculumBundle,
 	findLinkedLearningPathNodes,
 	getLibraryManager,
@@ -68,11 +69,36 @@ export async function POST(_request: Request, context: { params: Promise<{ docId
 
 		const sourceId = saved?.reference?.sourceId ?? "";
 		const sourceName = saved?.reference?.name ?? `${doc.title} (${doc.id}).md`;
+
+		let started = false;
+		let conversationId = "";
+		let architectError: string | undefined;
+		try {
+			const now = Date.now();
+			const created = (await host.call("learning-path", "architect.create", {
+				requestId: `lh-lp-create-${doc.id}-${now}`,
+			})) as { conversation?: { id?: string } } | null;
+			conversationId = created?.conversation?.id ?? "";
+			if (conversationId) {
+				const prompt = buildArchitectAutoPlanPrompt(doc, sourceId, sourceName);
+				await host.call("learning-path", "architect.send", {
+					id: conversationId,
+					text: prompt,
+					requestId: `lh-lp-send-${doc.id}-${now}`,
+				});
+				started = true;
+			}
+		} catch (err) {
+			architectError = err instanceof Error ? err.message : String(err);
+		}
+
 		const qs = new URLSearchParams({
 			docId: doc.id,
 			docTitle: doc.title,
 			...(sourceId ? { sourceId } : {}),
 			sourceName,
+			...(started ? { started: "1" } : {}),
+			...(conversationId ? { conversationId } : {}),
 		});
 
 		return NextResponse.json(
@@ -81,6 +107,9 @@ export async function POST(_request: Request, context: { params: Promise<{ docId
 				sourceId,
 				sourceName,
 				deduplicated: Boolean(saved?.deduplicated),
+				started,
+				...(conversationId ? { conversationId } : {}),
+				...(architectError ? { architectError } : {}),
 				pluginUrl: `/plugins/learning-path/paths?${qs.toString()}`,
 			},
 			{ headers: NO_STORE },

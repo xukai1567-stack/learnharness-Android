@@ -21,6 +21,8 @@ interface HandoffContext {
 	docTitle: string;
 	sourceId: string;
 	sourceName: string;
+	started: boolean;
+	conversationId: string;
 }
 
 function setNativeTextareaValue(el: HTMLTextAreaElement, value: string): void {
@@ -50,6 +52,8 @@ export function LearningPathLibraryBridge({
 				docTitle: qs.get("docTitle")?.trim() || docId,
 				sourceId: qs.get("sourceId")?.trim() || "",
 				sourceName: qs.get("sourceName")?.trim() || "",
+				started: qs.get("started") === "1",
+				conversationId: qs.get("conversationId")?.trim() || "",
 			});
 		}
 		void fetch("/api/library/learning-path/links", { cache: "no-store" })
@@ -66,16 +70,19 @@ export function LearningPathLibraryBridge({
 		const pane = root.querySelector<HTMLElement>(".lp-architect-pane");
 		if (pane?.hidden) {
 			const createBtn = Array.from(root.querySelectorAll("button")).find((b) =>
-				/create a path/i.test(b.textContent ?? ""),
+				/create a path|创建学习路径|new path|新建路径|architect|规划/i.test(b.textContent ?? ""),
 			);
 			createBtn?.click();
+		}
+		if (ctx.started) {
+			return Boolean(pane && !pane.hidden) || Boolean(root.querySelector(".lp-architect-pane"));
 		}
 		const textarea = root.querySelector<HTMLTextAreaElement>(".lp-architect-pane textarea, textarea");
 		if (!textarea) return false;
 		if (!textarea.value.trim()) {
 			const sourceDesc = ctx.sourceName || ctx.docTitle;
 			const prompt = [
-				`请基于已导入的教材大纲包「${sourceDesc}」${ctx.sourceId ? `（sourceId: ${ctx.sourceId}）` : ""}为《${ctx.docTitle}》规划一条结构化学习路径。`,
+				`请立即读取已导入的教材大纲包「${sourceDesc}」${ctx.sourceId ? `（sourceId: ${ctx.sourceId}）` : ""}，直接为《${ctx.docTitle}》生成并保存一条完整、可立即开始学习的 Learning Path。`,
 				`请务必在每个知识节点的 sourceAnchor.reference 中保留「${ctx.docTitle} (${ctx.docId})」，并准确填写对应章节（chapter）与页码（pages）。`,
 			].join("\n");
 			setNativeTextareaValue(textarea, prompt);
@@ -173,19 +180,23 @@ export function LearningPathLibraryBridge({
 			<div className="flex min-w-0 items-center gap-2">
 				<BookOpenIcon className="size-3.5 shrink-0 text-foreground" />
 				<span className="truncate font-medium text-foreground">
-					已预选教材：《{handoff.docTitle}》大纲包已交给 Learning Paths
+					{handoff.started
+						? `已一键将《${handoff.docTitle}》大纲包交给 Learning Paths，Architect 正在自动生成学习路径…`
+						: `已预选教材：《${handoff.docTitle}》大纲包已交给 Learning Paths（请点击发送开始生成）`}
 				</span>
 			</div>
 			<div className="flex shrink-0 items-center gap-1.5">
-				<Button
-					type="button"
-					size="sm"
-					variant="secondary"
-					onClick={() => void applyArchitectHandoff(handoff)}
-					className="h-7 text-xs"
-				>
-					<SparklesIcon className="mr-1 size-3" /> 填入规划提示词
-				</Button>
+				{!handoff.started && (
+					<Button
+						type="button"
+						size="sm"
+						variant="secondary"
+						onClick={() => void applyArchitectHandoff(handoff)}
+						className="h-7 text-xs"
+					>
+						<SparklesIcon className="mr-1 size-3" /> 填入规划提示词
+					</Button>
+				)}
 				<Button
 					type="button"
 					size="sm"
