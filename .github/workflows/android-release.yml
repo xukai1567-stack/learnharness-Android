@@ -45,10 +45,16 @@ jobs:
         id: signing
         env:
           KEYSTORE_B64: ${{ secrets.LH_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.LH_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.LH_ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.LH_ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
             echo "$KEYSTORE_B64" | base64 --decode > /tmp/learnharness-release.jks
             echo "signed=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "::error::Tagged Android releases must configure all signing secrets (LH_ANDROID_KEYSTORE_BASE64, LH_ANDROID_KEYSTORE_PASSWORD, LH_ANDROID_KEY_ALIAS, LH_ANDROID_KEY_PASSWORD) so users can upgrade in place."
+            exit 1
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
@@ -60,8 +66,8 @@ jobs:
           LH_KEY_ALIAS: ${{ secrets.LH_ANDROID_KEY_ALIAS }}
           LH_KEY_PASSWORD: ${{ secrets.LH_ANDROID_KEY_PASSWORD }}
         run: android/gradlew -p android testDebugUnitTest assembleRelease lintRelease
-      - name: Assemble debug APK fallback (when signing secrets are unset)
-        if: steps.signing.outputs.signed != 'true'
+      - name: Assemble debug APK fallback (manual dispatch without signing secrets)
+        if: github.event_name == 'workflow_dispatch' && steps.signing.outputs.signed != 'true'
         run: android/gradlew -p android testDebugUnitTest assembleDebug lintDebug
       - name: Verify APK
         run: |
@@ -80,7 +86,7 @@ jobs:
           name: learnharness-android-apk
           path: ${{ env.APK_PATH }}
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') && steps.signing.outputs.signed == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.APK_PATH }}

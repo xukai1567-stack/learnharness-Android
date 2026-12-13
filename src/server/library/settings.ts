@@ -9,6 +9,8 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { LIBRARY_DIR } from "../../../config.ts";
 import {
+	clampSplitConcurrency,
+	clampSplitMaxPages,
 	BUILTIN_PARSER_PROVIDERS,
 	DEFAULT_LIBRARY_PARSER_SETTINGS,
 	normalizeParserBaseUrl,
@@ -68,6 +70,9 @@ export function sanitizeLibraryParserSettings(raw: unknown): LibraryParserSettin
 		? rec.language.trim()
 		: DEFAULT_LIBRARY_PARSER_SETTINGS.language;
 
+	const splitMaxPages = clampSplitMaxPages(typeof rec.splitMaxPages === "number" ? rec.splitMaxPages : DEFAULT_LIBRARY_PARSER_SETTINGS.splitMaxPages);
+	const splitConcurrency = clampSplitConcurrency(typeof rec.splitConcurrency === "number" ? rec.splitConcurrency : DEFAULT_LIBRARY_PARSER_SETTINGS.splitConcurrency);
+
 	return {
 		defaultProvider,
 		modelVersion,
@@ -77,6 +82,8 @@ export function sanitizeLibraryParserSettings(raw: unknown): LibraryParserSettin
 		language,
 		customBaseUrl,
 		customProtocol,
+		splitMaxPages,
+		splitConcurrency,
 	};
 }
 

@@ -8,6 +8,7 @@ import { PluginMountPoint, usePlugins } from "@/components/plugins";
 import { SettingsIcon } from "lucide-react";
 import { TopBar } from "@/components/top-bar";
 import { PluginTopBarActions } from "@/components/plugin-chrome";
+import { LearningPathLibraryBridge } from "@/components/library/learning-path-bridge";
 import { usePluginShortcutPage } from "@/components/plugin-shortcuts";
 import { Hint } from "@/components/ui/hint";
 import { useSettingsDialog } from "@/components/settings/settings-dialog";
@@ -36,6 +37,9 @@ export function PluginViewScreen({ pluginId, viewId }: { pluginId: string; viewI
 			</Hint>
 		</TopBar>
 		<div ref={bodyRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+			{pluginId === "learning-path" && viewId === "paths" && plugin?.info.enabled && (
+				<LearningPathLibraryBridge containerRef={bodyRef} />
+			)}
 			<div data-plugin-view-scroll="" className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
 				{snapshot.error && <p role="alert" className="px-5 py-3 text-xs text-destructive">{snapshot.error}</p>}
 				{plugin?.error && <p role="alert" className="px-5 py-3 text-xs text-destructive">{plugin.error}</p>}

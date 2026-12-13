@@ -75,3 +75,4 @@ export { readBackupDownload, stageBackupDownload } from "./backup-downloads.ts";
 export { AndroidAttachmentError, readAndroidWorkspaceFolderFiles, saveAndroidAttachmentChunk, saveAndroidAttachments } from "./android-attachments.ts";
 export * from "./library/index.ts";
 export { readMineruAuth, writeMineruAuth, type MineruAuth } from "../store/auth.ts";
+export { readExams, createExam, updateExam, deleteExam } from "../store/exams.ts";

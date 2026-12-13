@@ -13,6 +13,7 @@ import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.UUID;
 
 /** Copies a user-selected SAF directory tree into app-private profile/workspace for the agent. */
 final class FolderImporter {
@@ -44,6 +45,37 @@ final class FolderImporter {
         return cleaned.length() > 100 ? cleaned.substring(0, 100) : cleaned;
     }
 
+    interface StagingCopier {
+        void copyInto(File stagingDir) throws IOException;
+    }
+
+    static File importIntoUniqueDir(File workspaceRoot, String safeRoot, StagingCopier copier) throws IOException {
+        if (!workspaceRoot.isDirectory() && !workspaceRoot.mkdirs()) {
+            throw new IOException("Cannot create workspace directory");
+        }
+        String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        File stagingDir = new File(workspaceRoot, ".importing-" + suffix);
+        if (!stagingDir.mkdirs()) {
+            throw new IOException("Cannot create staging folder");
+        }
+        try {
+            copier.copyInto(stagingDir);
+        } catch (IOException | RuntimeException e) {
+            deleteTree(stagingDir);
+            throw e;
+        }
+        File destRoot = new File(workspaceRoot, safeRoot + "-" + suffix);
+        while (destRoot.exists()) {
+            suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+            destRoot = new File(workspaceRoot, safeRoot + "-" + suffix);
+        }
+        if (!stagingDir.renameTo(destRoot)) {
+            deleteTree(stagingDir);
+            throw new IOException("Cannot finalize imported folder");
+        }
+        return destRoot;
+    }
+
     static Result importTree(Context context, Uri treeUri) throws IOException {
         ContentResolver resolver = context.getContentResolver();
         String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
@@ -57,16 +89,12 @@ final class FolderImporter {
         }
         String safeRoot = sanitizeName(displayName, "folder");
         File workspaceRoot = new File(new File(context.getFilesDir(), "profile"), "workspace");
-        if (!workspaceRoot.isDirectory() && !workspaceRoot.mkdirs()) {
-            throw new IOException("Cannot create workspace directory");
-        }
-        File destRoot = new File(workspaceRoot, safeRoot);
-        if (destRoot.exists()) deleteTree(destRoot);
-        if (!destRoot.mkdirs()) throw new IOException("Cannot create target folder");
 
         int[] counts = new int[2]; // [copiedFiles, skippedEntries]
         byte[] buffer = new byte[64 * 1024];
-        copyChildren(resolver, treeUri, rootDocId, destRoot, 0, counts, buffer);
+        File destRoot = importIntoUniqueDir(workspaceRoot, safeRoot, stagingDir ->
+            copyChildren(resolver, treeUri, rootDocId, stagingDir, 0, counts, buffer)
+        );
         return new Result(destRoot.getAbsolutePath(), counts[0], counts[1]);
     }
 
@@ -82,7 +110,10 @@ final class FolderImporter {
             DocumentsContract.Document.COLUMN_MIME_TYPE,
         };
         try (Cursor cursor = resolver.query(childrenUri, projection, null, null, null)) {
-            if (cursor == null) return;
+            if (cursor == null) {
+                if (depth == 0) throw new IOException("Cannot read selected folder");
+                return;
+            }
             while (cursor.moveToNext()) {
                 String docId = cursor.getString(0);
                 String rawName = cursor.getString(1);

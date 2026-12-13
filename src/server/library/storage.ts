@@ -142,9 +142,29 @@ export async function cleanupLibraryTemp(mgr: LibraryManager): Promise<number> {
 	}
 	const tempDir = path.join(mgr.rootDir, "tmp");
 	const renderCacheDir = path.join(mgr.rootDir, "cache", "page-renders");
-	const freedBytes = (await walkDirSize(tempDir)) + (await walkDirSize(renderCacheDir));
+	const renderBytes = await walkDirSize(renderCacheDir);
 
-	await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+	// Keep the resumable work dirs of unfinished split jobs (their finished pieces cost parse quota);
+	// everything else under tmp/ — including split dirs of completed or deleted jobs — is stale.
+	const keepSplit = new Set<string>();
+	for (const job of mgr.store.listJobs({ limit: 200 })) {
+		if (job.state !== "completed") keepSplit.add(job.id);
+	}
+	let freedBytes = renderBytes;
+	const splitRoot = path.join(tempDir, "split");
+	for (const entry of await fsp.readdir(tempDir, { withFileTypes: true }).catch(() => [])) {
+		const full = path.join(tempDir, entry.name);
+		if (entry.name !== "split") {
+			freedBytes += entry.isDirectory() ? await walkDirSize(full) : await fileSizeIfExists(full);
+			await fsp.rm(full, { recursive: true, force: true }).catch(() => {});
+		}
+	}
+	for (const entry of await fsp.readdir(splitRoot).catch(() => [] as string[])) {
+		if (keepSplit.has(entry)) continue;
+		const full = path.join(splitRoot, entry);
+		freedBytes += await walkDirSize(full);
+		await fsp.rm(full, { recursive: true, force: true }).catch(() => {});
+	}
 	await fsp.mkdir(tempDir, { recursive: true }).catch(() => {});
 	await fsp.rm(renderCacheDir, { recursive: true, force: true }).catch(() => {});
 	return freedBytes;

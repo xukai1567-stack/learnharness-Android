@@ -390,6 +390,7 @@ export class LibraryManager {
 			if (this.activeControllers.has(job.id) || this.pendingQueue.includes(job.id)) {
 				this.cancelJob(job.id);
 			}
+			await fsp.rm(path.join(this.rootDir, "tmp", "split", job.id), { recursive: true, force: true }).catch(() => {});
 		}
 		const deleted = this.store.deleteDocument(docId);
 		await fsp.rm(path.join(this.rootDir, "originals", docId), { recursive: true, force: true }).catch(() => {});
@@ -485,10 +486,22 @@ export class LibraryManager {
 				...indexed,
 			});
 
+			let reviewNote = "";
+			try {
+				const report = JSON.parse(await fsp.readFile(path.join(parsedOutputDirAbs, "merge_report.json"), "utf8")) as {
+					totalPages?: number;
+					chunkCount?: number;
+					needsReview?: unknown[];
+				};
+				const reviewCount = Array.isArray(report.needsReview) ? report.needsReview.length : 0;
+				reviewNote = `；由 ${report.chunkCount ?? "?"} 个分片合并自 ${report.totalPages ?? "?"} 页原书${reviewCount ? `，${reviewCount} 处待核验（见 merge_report.json）` : ""}`;
+			} catch {
+				// Not a split result.
+			}
 			this.store.updateJob(jobId, {
 				state: "completed",
 				progress: 100,
-				message: `解析完成（${indexed.pageCount} 页，${indexed.chapters.length} 章节，${indexed.figures.length} 图表）`,
+				message: `解析完成（${indexed.pageCount} 页，${indexed.chapters.length} 章节，${indexed.figures.length} 图表${reviewNote}）`,
 				error: null,
 			});
 		} catch (err) {

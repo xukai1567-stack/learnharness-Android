@@ -28,6 +28,10 @@ export interface DocumentParseOptions {
 	language?: string;
 	customBaseUrl?: string;
 	customProtocol?: MinerUCustomProtocol;
+	/** Max pages per uploaded piece when an oversized PDF is auto-split (≤ 200). */
+	splitMaxPages?: number;
+	/** Max pieces of one textbook processed concurrently (1–4). */
+	splitConcurrency?: number;
 }
 
 export interface LibraryParserSettings {
@@ -39,6 +43,8 @@ export interface LibraryParserSettings {
 	language: string;
 	customBaseUrl: string;
 	customProtocol: MinerUCustomProtocol;
+	splitMaxPages: number;
+	splitConcurrency: number;
 }
 
 export const DEFAULT_LIBRARY_PARSER_SETTINGS: Readonly<LibraryParserSettings> = Object.freeze({
@@ -50,6 +56,8 @@ export const DEFAULT_LIBRARY_PARSER_SETTINGS: Readonly<LibraryParserSettings> = 
 	language: "ch",
 	customBaseUrl: "",
 	customProtocol: "v4-compat",
+	splitMaxPages: 200,
+	splitConcurrency: 2,
 });
 
 export const PARSE_JOB_STATES = [
@@ -83,6 +91,8 @@ export interface LibraryDocumentSourceMeta {
 	importedFromZip?: string;
 	/** Stable cross-device logical reference (never an absolute host path). */
 	logicalUri?: string;
+	/** Original document ID preserved across `.lhdoc.zip` imports for matching existing Learning Paths. */
+	originalDocId?: string;
 }
 
 export interface LibraryDocument {

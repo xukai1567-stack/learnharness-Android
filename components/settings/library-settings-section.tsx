@@ -558,6 +558,38 @@ export function LibrarySettingsSection() {
 						/>
 					</label>
 				</div>
+
+				<div className="grid grid-cols-2 gap-3 pt-2">
+					<div className="space-y-1">
+						<label className="block text-[11px] text-muted-foreground">单分片最大页数（splitMaxPages）</label>
+						<select
+							value={settings.splitMaxPages}
+							onChange={(e) => void savePatch({ settings: { splitMaxPages: Number(e.target.value) } })}
+							className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+						>
+							<option value={50}>50 页</option>
+							<option value={100}>100 页</option>
+							<option value={150}>150 页</option>
+							<option value={200}>200 页（MinerU 上限）</option>
+						</select>
+					</div>
+					<div className="space-y-1">
+						<label className="block text-[11px] text-muted-foreground">分片并发数（splitConcurrency）</label>
+						<select
+							value={settings.splitConcurrency}
+							onChange={(e) => void savePatch({ settings: { splitConcurrency: Number(e.target.value) } })}
+							className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+						>
+							<option value={1}>1（低内存串行）</option>
+							<option value={2}>2（推荐）</option>
+							<option value={3}>3</option>
+							<option value={4}>4（最高并发）</option>
+						</select>
+					</div>
+				</div>
+				<p className="text-[11px] text-muted-foreground">
+					超过单分片页数或体积上限的 PDF 将在本机无损拆分后按并发队列解析，并自动合并为整本教材。
+				</p>
 			</div>
 
 			<div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-muted-foreground">

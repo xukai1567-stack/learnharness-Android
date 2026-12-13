@@ -80,7 +80,7 @@ export function LibraryMarkdown({
 	return (
 		<LibraryImageClickContext.Provider value={onImageClick}>
 			<MarkdownDisplayOnlyContext.Provider value={true}>
-				<div className="prose-sm max-w-none break-words text-sm leading-relaxed">
+				<div className="prose-sm max-w-none break-words text-sm leading-relaxed" data-lhzh-skip="" data-library-content="">
 					<ToolContentResponse
 						key={text}
 						mode="static"

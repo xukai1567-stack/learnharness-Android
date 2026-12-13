@@ -311,3 +311,134 @@ export function findChapterIndexForPage(chapters: LibraryChapter[], pageNo: numb
 	}
 	return bestIdx;
 }
+
+export interface CurriculumBundleMetadata {
+	docId?: string;
+	logicalUri?: string;
+	originalFilename?: string;
+	sha256?: string;
+	title?: string;
+}
+
+/** Parse canonical source metadata from a Learning Path Source Bundle Markdown header. */
+export function parseCurriculumBundleMetadata(markdown: string): CurriculumBundleMetadata {
+	const head = markdown.slice(0, 4096);
+	const out: CurriculumBundleMetadata = {};
+	const titleMatch = /^#\s+Learning Path Source Bundle:\s*(.+)$/m.exec(head);
+	if (titleMatch?.[1]?.trim()) out.title = titleMatch[1].trim();
+	const docIdMatch = /^\s*-\s+\*\*Document ID\*\*:\s*`?([^`\r\n]+)`?/m.exec(head);
+	if (docIdMatch?.[1]?.trim()) out.docId = docIdMatch[1].trim();
+	const uriMatch = /^\s*-\s+\*\*Logical URI\*\*:\s*`?([^`\r\n]+)`?/m.exec(head);
+	if (uriMatch?.[1]?.trim()) out.logicalUri = uriMatch[1].trim();
+	const origMatch = /^\s*-\s+\*\*Original Filename\*\*:\s*(.+)$/m.exec(head);
+	if (origMatch?.[1]?.trim()) out.originalFilename = origMatch[1].trim();
+	const shaMatch = /^\s*-\s+\*\*SHA-256\*\*:\s*`?([a-fA-F0-9]{16,128})`?/m.exec(head);
+	if (shaMatch?.[1]?.trim()) out.sha256 = shaMatch[1].trim().toLowerCase();
+	return out;
+}
+
+/** Normalize a textbook title / filename / anchor reference for fuzzy matching across old bundles. */
+export function normalizeLibrarySourceKey(s: string): string {
+	return s
+		.toLowerCase()
+		.replace(/\(\s*doc[_-][a-z0-9]+\s*\)/gi, "")
+		.replace(/(?:-learning-path-source\.md|\.lhdoc\.zip|\.pdf|\.md|\.txt|\.zip)$/i, "")
+		.replace(/[\s\p{P}]+/gu, "");
+}
+
+export interface ParsedFormattedSourceAnchor {
+	reference: string;
+	chapter?: string;
+	section?: string;
+	pages?: string;
+	pageNo: number | null;
+}
+
+/**
+ * Parse Learning Paths' `formatSourceAnchor` string:
+ * `"<reference> — chapter <ch>, section <sec>, pages <p>"` or bare `"<reference>"`.
+ */
+export function parseFormattedSourceAnchor(text: string): ParsedFormattedSourceAnchor {
+	const trimmed = text.trim();
+	const dashIdx = trimmed.indexOf(" — ");
+	if (dashIdx < 0) {
+		const pageMatch = /(?:^|[\s,，(（])(?:pages?|p\.?|第)\s*(\d+)/i.exec(trimmed);
+		const pageNo = pageMatch ? Number.parseInt(pageMatch[1]!, 10) : null;
+		return {
+			reference: trimmed,
+			pageNo: pageNo && Number.isFinite(pageNo) && pageNo >= 1 ? pageNo : null,
+		};
+	}
+	const reference = trimmed.slice(0, dashIdx).trim();
+	const rest = trimmed.slice(dashIdx + 3).trim();
+	let chapter: string | undefined;
+	let section: string | undefined;
+	let pages: string | undefined;
+	for (const part of rest.split(",").map((p) => p.trim()).filter(Boolean)) {
+		if (/^chapter\s+/i.test(part)) chapter = part.replace(/^chapter\s+/i, "").trim();
+		else if (/^section\s+/i.test(part)) section = part.replace(/^section\s+/i, "").trim();
+		else if (/^pages?\s+/i.test(part)) pages = part.replace(/^pages?\s+/i, "").trim();
+	}
+	return {
+		reference,
+		chapter,
+		section,
+		pages,
+		pageNo: parseLearningPathPages(pages),
+	};
+}
+
+export interface LibraryDocMatchCandidate {
+	id: string;
+	title: string;
+	originalFilename: string;
+	originalDocId?: string | null;
+	importedFromZip?: string | null;
+}
+
+/** Match a Learning Paths node/path anchor to a document in Course Library. */
+export function matchLibraryDocumentForAnchor(
+	input: { reference?: string; pathTitle?: string; pathDocId?: string | null },
+	docs: ReadonlyArray<LibraryDocMatchCandidate>,
+): { id: string; title: string } | null {
+	if (docs.length === 0) return null;
+	const ref = (input.reference ?? "").trim();
+	const refLower = ref.toLowerCase();
+
+	// 1. Explicit docId or originalDocId in reference
+	if (refLower) {
+		for (const doc of docs) {
+			if (refLower.includes(doc.id.toLowerCase())) {
+				return { id: doc.id, title: doc.title };
+			}
+			if (doc.originalDocId && refLower.includes(doc.originalDocId.toLowerCase())) {
+				return { id: doc.id, title: doc.title };
+			}
+		}
+	}
+
+	// 2. Auto-resolved docId from path's sourceSpine / uploaded bundle metadata
+	if (input.pathDocId) {
+		const found = docs.find((d) => d.id === input.pathDocId || d.originalDocId === input.pathDocId);
+		if (found) return { id: found.id, title: found.title };
+	}
+
+	// 3. Normalized title / originalFilename / importedFromZip match
+	const refNorm = normalizeLibrarySourceKey(ref);
+	const titleNorm = normalizeLibrarySourceKey(input.pathTitle ?? "");
+	for (const needle of [refNorm, titleNorm]) {
+		if (needle.length < 2) continue;
+		for (const doc of docs) {
+			const keys = [
+				normalizeLibrarySourceKey(doc.title),
+				normalizeLibrarySourceKey(doc.originalFilename),
+				doc.importedFromZip ? normalizeLibrarySourceKey(doc.importedFromZip) : "",
+			].filter((k) => k.length >= 2);
+			if (keys.some((k) => k === needle || needle.includes(k) || k.includes(needle))) {
+				return { id: doc.id, title: doc.title };
+			}
+		}
+	}
+
+	return null;
+}

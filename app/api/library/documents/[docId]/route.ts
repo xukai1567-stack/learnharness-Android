@@ -1,6 +1,7 @@
 import fs from "node:fs";
+import path from "node:path";
 import { NextResponse } from "next/server";
-import { rewriteLibraryMarkdownImages } from "@/src/core";
+import { rewriteLibraryMarkdownImages, type MergeReport } from "@/src/core";
 import { getLibraryManager, resolveLibraryPath } from "@/src/server";
 
 export const dynamic = "force-dynamic";
@@ -31,8 +32,20 @@ export async function GET(request: Request, context: { params: Promise<{ docId: 
 	const originalAvailable = fs.existsSync(resolveLibraryPath(mgr.rootDir, document.originalRelPath));
 	const isPdf = document.mimeType === "application/pdf" || document.originalFilename.toLowerCase().endsWith(".pdf");
 
+	let mergeReport: MergeReport | null = null;
+	if (document.parsedDirRelPath) {
+		try {
+			const reportAbs = path.join(resolveLibraryPath(mgr.rootDir, document.parsedDirRelPath), "merge_report.json");
+			if (fs.existsSync(reportAbs)) {
+				mergeReport = JSON.parse(fs.readFileSync(reportAbs, "utf8")) as MergeReport;
+			}
+		} catch {
+			mergeReport = null;
+		}
+	}
+
 	return NextResponse.json(
-		{ document, chapters, figures, jobs, markdown, originalAvailable, isPdf },
+		{ document, chapters, figures, jobs, markdown, originalAvailable, isPdf, mergeReport },
 		{ headers: NO_STORE },
 	);
 }

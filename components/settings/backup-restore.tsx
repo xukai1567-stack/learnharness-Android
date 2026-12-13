@@ -5,6 +5,7 @@ import { useRef, useState } from "react";
 interface Summary {
 	sessions: number;
 	graphRecords: number;
+	exams?: number;
 	promptOverrides: number;
 	includesSettings: boolean;
 }
@@ -98,7 +99,7 @@ export function BackupRestoreSection() {
 			<div className="min-w-0">
 				<h3 className="font-ui text-sm font-medium">Backup and restore</h3>
 				<p className="mt-1 break-words text-xs text-muted-foreground">
-				Backups encrypt sessions, knowledge, settings and prompt overrides with your password, up to 24 MiB. LearnHarness doesn’t save or recover the password; keep it in a password manager and save the download within five minutes. Saved provider credentials, subscription sign-ins, diagnostics and temporary jobs aren’t included.
+				Backups encrypt sessions, knowledge, exams, settings and prompt overrides with your password, up to 24 MiB. LearnHarness doesn’t save or recover the password; keep it in a password manager and save the download within five minutes. Saved provider credentials, subscription sign-ins, diagnostics and temporary jobs aren’t included.
 				</p>
 			</div>
 			<label className="block min-w-0 space-y-1 text-xs text-muted-foreground" htmlFor="backup-password">
@@ -141,7 +142,7 @@ export function BackupRestoreSection() {
 			{summary && (
 				<div className="min-w-0 space-y-3 rounded-sm border border-border p-3" data-testid="backup-preview">
 					<p className="break-words text-xs text-muted-foreground">
-						{summary.sessions} sessions · {summary.graphRecords} knowledge records · {summary.promptOverrides} prompt overrides · {summary.includesSettings ? "settings included" : "no settings"}
+						{summary.sessions} sessions · {summary.graphRecords} knowledge records · {summary.exams ?? 0} exams · {summary.promptOverrides} prompt overrides · {summary.includesSettings ? "settings included" : "no settings"}
 					</p>
 					<div className="flex flex-wrap gap-2">
 						<button type="button" className="min-h-12 rounded-sm bg-foreground px-4 py-2 text-sm text-background disabled:opacity-50" onClick={() => void transfer("merge")} disabled={busy} data-testid="backup-merge">Merge, keeping this phone’s records</button>
@@ -149,7 +150,7 @@ export function BackupRestoreSection() {
 					</div>
 					{confirmReplace && (
 						<div className="min-w-0 space-y-2 border-t border-border pt-3" role="group" aria-label="Confirm replacing learning data">
-							<p className="break-words text-xs text-muted-foreground">This replaces the sessions, knowledge, settings and prompt overrides currently on this phone. Credentials and temporary jobs remain.</p>
+							<p className="break-words text-xs text-muted-foreground">This replaces the sessions, knowledge, exams, settings and prompt overrides currently on this phone. Credentials and temporary jobs remain.</p>
 							<div className="flex flex-wrap gap-2">
 								<button type="button" className="min-h-12 rounded-sm border border-red-500/50 px-4 py-2 text-sm text-red-500 disabled:opacity-50" onClick={() => void transfer("replace")} disabled={busy} data-testid="backup-confirm-replace">Confirm replace</button>
 								<button type="button" className="min-h-12 rounded-sm border border-border px-4 py-2 text-sm" onClick={() => setConfirmReplace(false)} disabled={busy}>Cancel</button>

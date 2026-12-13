@@ -153,9 +153,14 @@ export async function PATCH(request: Request) {
 			const nextCustomToken = body.customToken === undefined
 				? currentAuth.customToken
 				: body.customToken?.trim() || undefined;
-			const boundCustomUrl = settings.customBaseUrl
-				? normalizeParserBaseUrl(settings.customBaseUrl)
-				: currentAuth.customBaseUrl;
+			let boundCustomUrl: string | undefined;
+			if (body.customToken !== undefined) {
+				boundCustomUrl = nextCustomToken && settings.customBaseUrl
+					? normalizeParserBaseUrl(settings.customBaseUrl)
+					: undefined;
+			} else {
+				boundCustomUrl = currentAuth.customBaseUrl;
+			}
 
 			writeMineruAuth({
 				tokens: nextTokens,

@@ -38,6 +38,8 @@ export function createLibraryToolPort(mgr: LibraryManager = getLibraryManager())
 				language: s.language,
 				customBaseUrl: s.customBaseUrl,
 				customProtocol: s.customProtocol,
+				splitMaxPages: s.splitMaxPages,
+				splitConcurrency: s.splitConcurrency,
 			};
 		},
 		enqueueParse: (input) => mgr.enqueueParse(input),

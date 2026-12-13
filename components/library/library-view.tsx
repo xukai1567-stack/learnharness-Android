@@ -55,6 +55,7 @@ import {
 	type LibraryParseJob,
 	type LibraryParserSettings,
 	type LibrarySearchHit,
+	type MergeReport,
 	type ParseJobState,
 } from "@/src/core";
 import { useSettingsDialog } from "@/components/settings/settings-dialog.tsx";
@@ -146,6 +147,7 @@ interface LinkedLearningPathNodeClient {
 	progressionState: "unstarted" | "learning" | "mastered";
 	chapter?: string;
 	pages?: string;
+	pageNo?: number | null;
 	chapterId: string | null;
 }
 
@@ -163,6 +165,7 @@ interface DocDetailState {
 	markdown: string | null;
 	originalAvailable: boolean;
 	isPdf: boolean;
+	mergeReport?: MergeReport | null;
 }
 
 interface LightboxImage {
@@ -219,12 +222,14 @@ export function LibraryView() {
 	const [activeChapterIdx, setActiveChapterIdx] = useState(0);
 	const [fallbackChunkIdx, setFallbackChunkIdx] = useState(0);
 	const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+	const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
 	const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
 	const [lightboxZoom, setLightboxZoom] = useState(1);
+	const [planningLp, setPlanningLp] = useState(false);
 
 	const moreMenuRef = useRef<HTMLDivElement>(null);
 	const detailScrollRef = useRef<HTMLDivElement>(null);
-	const pendingJumpRef = useRef<{ docId: string; pageNo: number } | null>(null);
+	const pendingJumpRef = useRef<{ docId: string; pageNo: number; chapter?: string; openCompare?: boolean } | null>(null);
 	const restoredDocIdRef = useRef<string | null>(null);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const zipInputRef = useRef<HTMLInputElement>(null);
@@ -275,6 +280,29 @@ export function LibraryView() {
 	}, [fetchLibrary, fetchSettings]);
 
 	useEffect(() => {
+		if (typeof window === "undefined") return;
+		const qs = new URLSearchParams(window.location.search);
+		const courseId = qs.get("courseId")?.trim();
+		if (courseId) {
+			setSelectedCourseId(courseId);
+		}
+		const docId = qs.get("docId")?.trim();
+		if (!docId) return;
+		const rawPage = qs.get("page");
+		const parsedPage = rawPage ? Number.parseInt(rawPage, 10) : NaN;
+		const pageNo = Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : 1;
+		const chapter = qs.get("chapter")?.trim() || undefined;
+		pendingJumpRef.current = {
+			docId,
+			pageNo,
+			chapter,
+			openCompare: Number.isFinite(parsedPage) && parsedPage >= 1,
+		};
+		setActiveDocId(docId);
+		setDetailTab("markdown");
+	}, []);
+
+	useEffect(() => {
 		setActiveChapterIdx(0);
 		setFallbackChunkIdx(0);
 		setMoreMenuOpen(false);
@@ -300,9 +328,18 @@ export function LibraryView() {
 		if (pending && pending.docId === docId) {
 			pendingJumpRef.current = null;
 			restoredDocIdRef.current = docId;
-			const chIdx = findChapterIndexForPage(docDetail.chapters, pending.pageNo);
+			let chIdx = findChapterIndexForPage(docDetail.chapters, pending.pageNo);
+			if (pending.chapter) {
+				const needle = pending.chapter.toLowerCase();
+				const byTitle = docDetail.chapters.findIndex((c) => c.title.toLowerCase().includes(needle) || needle.includes(c.title.toLowerCase()));
+				if (byTitle >= 0) chIdx = byTitle;
+			}
 			setActiveChapterIdx(chIdx);
 			setComparePage(Math.max(1, pending.pageNo));
+			if (pending.openCompare && docDetail.isPdf && docDetail.originalAvailable) {
+				setCompareOpen(true);
+				setNotice({ kind: "ok", text: `已定位到《${docDetail.document.title}》第 ${pending.pageNo} 页` });
+			}
 			return;
 		}
 		if (restoredDocIdRef.current === docId) return;
@@ -572,6 +609,8 @@ export function LibraryView() {
 		language: parserSettings.language,
 		customBaseUrl: parserSettings.customBaseUrl,
 		customProtocol: parserSettings.customProtocol,
+		splitMaxPages: parserSettings.splitMaxPages,
+		splitConcurrency: parserSettings.splitConcurrency,
 	});
 
 	const executeParseBatch = async (
@@ -651,6 +690,29 @@ export function LibraryView() {
 		});
 		if (activeDocId && ids.includes(activeDocId)) setActiveDocId(null);
 		await fetchLibrary();
+	};
+
+	const handlePlanWithLearningPaths = async (doc: LibraryDocument) => {
+		setPlanningLp(true);
+		setNotice(null);
+		try {
+			const res = await fetch(`/api/library/documents/${encodeURIComponent(doc.id)}/learning-path`, {
+				method: "POST",
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				ok?: boolean;
+				pluginUrl?: string;
+				error?: string;
+			};
+			if (!res.ok || !data.pluginUrl) {
+				throw new Error(data.error || "发送大纲包到 Learning Paths 失败");
+			}
+			router.push(data.pluginUrl);
+		} catch (e) {
+			setNotice({ kind: "err", text: e instanceof Error ? e.message : "发送大纲包到 Learning Paths 失败" });
+		} finally {
+			setPlanningLp(false);
+		}
 	};
 
 	const handleSearch = async () => {
@@ -806,7 +868,7 @@ export function LibraryView() {
 						aria-label="选择解析供应商"
 						value={parseProviderOverride || parserSettings.defaultProvider}
 						onChange={(e) => setParseProviderOverride(e.target.value as BuiltinParserProviderId)}
-						className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+						className="h-8 shrink-0 rounded-md border border-input bg-background px-2 text-xs"
 					>
 						<option value="native">本地原生解析</option>
 						<option value="mineru-cloud">MinerU 官方云端</option>
@@ -820,63 +882,142 @@ export function LibraryView() {
 						variant="secondary"
 						disabled={importing}
 						onClick={() => fileInputRef.current?.click()}
-						className="h-8 text-xs"
+						className="h-8 shrink-0 whitespace-nowrap text-xs"
 					>
 						{importing ? <Loader2Icon className="mr-1.5 size-3.5 animate-spin" /> : <UploadIcon className="mr-1.5 size-3.5" />}
 						导入文件
 					</Button>
-					<Button
-						type="button"
-						size="sm"
-						variant="secondary"
-						disabled={importing}
-						onClick={() => void handleImportFolder()}
-						className="h-8 text-xs"
-					>
-						<FolderInputIcon className="mr-1.5 size-3.5" />
-						导入文件夹
-					</Button>
-					<Button
-						type="button"
-						size="sm"
-						variant="outline"
-						disabled={importing}
-						onClick={() => zipInputRef.current?.click()}
-						className="h-8 text-xs"
-					>
-						<FileArchiveIcon className="mr-1.5 size-3.5" />
-						导入 MinerU ZIP
-					</Button>
-					<Button
-						type="button"
-						size="sm"
-						variant="ghost"
-						onClick={() => settingsDialog.open("library")}
-						className="h-8 text-xs"
-					>
-						<SettingsIcon className="mr-1 size-3.5" />
-						解析设置
-					</Button>
-					<Button
-						type="button"
-						size="sm"
-						variant="ghost"
-						onClick={() => setStorageOpen(true)}
-						className="h-8 text-xs"
-					>
-						<HardDriveIcon className="mr-1 size-3.5" />
-						存储管理
-					</Button>
-					<Button
-						type="button"
-						size="sm"
-						variant="ghost"
-						onClick={() => setSyncOpen(true)}
-						className="h-8 text-xs"
-					>
-						<CloudIcon className="mr-1 size-3.5" />
-						同步 / 迁移
-					</Button>
+
+					<div className="hidden sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+						<Button
+							type="button"
+							size="sm"
+							variant="secondary"
+							disabled={importing}
+							onClick={() => void handleImportFolder()}
+							className="h-8 text-xs"
+						>
+							<FolderInputIcon className="mr-1.5 size-3.5" />
+							导入文件夹
+						</Button>
+						<Button
+							type="button"
+							size="sm"
+							variant="outline"
+							disabled={importing}
+							onClick={() => zipInputRef.current?.click()}
+							className="h-8 text-xs"
+						>
+							<FileArchiveIcon className="mr-1.5 size-3.5" />
+							导入 MinerU ZIP
+						</Button>
+						<Button
+							type="button"
+							size="sm"
+							variant="ghost"
+							onClick={() => settingsDialog.open("library")}
+							className="h-8 text-xs"
+						>
+							<SettingsIcon className="mr-1 size-3.5" />
+							解析设置
+						</Button>
+						<Button
+							type="button"
+							size="sm"
+							variant="ghost"
+							onClick={() => setStorageOpen(true)}
+							className="h-8 text-xs"
+						>
+							<HardDriveIcon className="mr-1 size-3.5" />
+							存储管理
+						</Button>
+						<Button
+							type="button"
+							size="sm"
+							variant="ghost"
+							onClick={() => setSyncOpen(true)}
+							className="h-8 text-xs"
+						>
+							<CloudIcon className="mr-1 size-3.5" />
+							同步 / 迁移
+						</Button>
+					</div>
+
+					<div className="relative sm:hidden">
+						<Button
+							type="button"
+							size="sm"
+							variant="outline"
+							aria-label="更多操作"
+							aria-expanded={headerMoreOpen}
+							onClick={() => setHeaderMoreOpen((v) => !v)}
+							className="h-8 px-2 text-xs"
+						>
+							<MoreHorizontalIcon className="size-4" />
+						</Button>
+						{headerMoreOpen && (
+							<>
+								<div
+									className="fixed inset-0 z-30"
+									onClick={() => setHeaderMoreOpen(false)}
+								/>
+								<div className="absolute right-0 top-full z-40 mt-1 w-44 rounded-md border border-border bg-popover p-1 text-xs shadow-lg">
+									<button
+										type="button"
+										disabled={importing}
+										onClick={() => {
+											setHeaderMoreOpen(false);
+											void handleImportFolder();
+										}}
+										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
+									>
+										<FolderInputIcon className="size-3.5 shrink-0" /> 导入文件夹
+									</button>
+									<button
+										type="button"
+										disabled={importing}
+										onClick={() => {
+											setHeaderMoreOpen(false);
+											zipInputRef.current?.click();
+										}}
+										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
+									>
+										<FileArchiveIcon className="size-3.5 shrink-0" /> 导入 MinerU ZIP
+									</button>
+									<button
+										type="button"
+										onClick={() => {
+											setHeaderMoreOpen(false);
+											settingsDialog.open("library");
+										}}
+										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+									>
+										<SettingsIcon className="size-3.5 shrink-0" /> 解析设置
+									</button>
+									<button
+										type="button"
+										onClick={() => {
+											setHeaderMoreOpen(false);
+											setStorageOpen(true);
+										}}
+										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+									>
+										<HardDriveIcon className="size-3.5 shrink-0" /> 存储管理
+									</button>
+									<button
+										type="button"
+										onClick={() => {
+											setHeaderMoreOpen(false);
+											setSyncOpen(true);
+										}}
+										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+									>
+										<CloudIcon className="size-3.5 shrink-0" /> 同步 / 迁移
+									</button>
+								</div>
+							</>
+						)}
+					</div>
 				</div>
 
 				{/* Hidden file inputs */}
@@ -1384,7 +1525,7 @@ export function LibraryView() {
 											{hit.chapterTitle && (
 												<div className="mt-0.5 text-[11px] text-muted-foreground">{hit.chapterTitle}</div>
 											)}
-											<p className="mt-1 line-clamp-3 text-xs text-foreground/80">{hit.snippet}</p>
+											<p data-lhzh-skip="" className="mt-1 line-clamp-3 text-xs text-foreground/80">{hit.snippet}</p>
 										</button>
 									))
 								)}
@@ -1434,7 +1575,7 @@ export function LibraryView() {
 											>
 												<div className="flex flex-wrap items-center gap-1.5">
 													<FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
-													<span className="truncate text-xs font-medium text-foreground">{doc.title}</span>
+													<span data-lhzh-skip="" className="truncate text-xs font-medium text-foreground">{doc.title}</span>
 													<span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium", badge.cls)}>
 														{badge.label}
 													</span>
@@ -1443,7 +1584,7 @@ export function LibraryView() {
 													)}
 												</div>
 												<div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-													<span className="truncate">{doc.originalFilename}</span>
+													<span data-lhzh-skip="" className="truncate">{doc.originalFilename}</span>
 													<span>{formatBytes(doc.sizeBytes)}</span>
 													{doc.folder && <span className="rounded bg-muted px-1">/{doc.folder}</span>}
 													{doc.activeProvider && <span className="font-mono text-[10px]">{doc.activeProvider}</span>}
@@ -1548,6 +1689,17 @@ export function LibraryView() {
 													<DownloadIcon className="size-3.5 shrink-0" /> 原文件已清理
 												</div>
 											)}
+											<button
+												type="button"
+												disabled={planningLp}
+												onClick={() => {
+													setMoreMenuOpen(false);
+													void handlePlanWithLearningPaths(docDetail.document);
+												}}
+												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
+											>
+												<RouteIcon className="size-3.5 shrink-0" /> 用 Learning Paths 规划
+											</button>
 											<a
 												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
 												onClick={() => setMoreMenuOpen(false)}
@@ -1637,6 +1789,33 @@ export function LibraryView() {
 						</div>
 
 						<div ref={detailScrollRef} className="flex-1 overflow-y-auto p-4 text-xs">
+							{docDetail.mergeReport && (
+								<details className="mb-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-[11px]">
+									<summary className="flex cursor-pointer items-center justify-between gap-2 font-medium text-foreground">
+										<span>
+											由 {docDetail.mergeReport.chunkCount} 个分片自动合并（原书 {docDetail.mergeReport.totalPages} 页，有效内容 {docDetail.mergeReport.pagesWithContent} 页）
+										</span>
+										{docDetail.mergeReport.needsReview.length > 0 ? (
+											<span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+												{docDetail.mergeReport.needsReview.length} 处待核验
+											</span>
+										) : (
+											<span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+												完整合并
+											</span>
+										)}
+									</summary>
+									{docDetail.mergeReport.needsReview.length > 0 && (
+										<ul className="mt-2 space-y-1 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+											{docDetail.mergeReport.needsReview.map((item, i) => (
+												<li key={i}>
+													• 第 {item.fromPage}-{item.toPage} 页：{item.detail}
+												</li>
+											))}
+										</ul>
+									)}
+								</details>
+							)}
 							{detailTab === "markdown" && (() => {
 								const md = docDetail.markdown;
 								if (!md) {
@@ -1858,7 +2037,7 @@ export function LibraryView() {
 													}}
 													className="min-w-0 flex-1 truncate text-left"
 												>
-													{ch.title}
+												<span data-lhzh-skip="">{ch.title}</span>
 												</button>
 												<div className="flex shrink-0 items-center gap-1.5">
 													{(() => {
@@ -1941,7 +2120,7 @@ export function LibraryView() {
 														onClick={() => openLightbox({ src, caption: fig.caption, pageNo: fig.pageNo, figureId: fig.id })}
 														className="max-h-48 w-full cursor-zoom-in rounded bg-background object-contain"
 													/>
-													{fig.caption && <p className="mt-1.5 line-clamp-2 text-[11px]">{fig.caption}</p>}
+													{fig.caption && <p data-lhzh-skip="" className="mt-1.5 line-clamp-2 text-[11px]">{fig.caption}</p>}
 													<Button
 														type="button"
 														size="sm"
@@ -1972,27 +2151,67 @@ export function LibraryView() {
 										<p className="text-muted-foreground">
 											尚未检测到 Learning Paths 插件数据。安装并启用 Learning Paths 插件后，可在此直接查看本教材关联的知识节点与掌握进度。
 										</p>
-										<a
-											href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
-											className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent"
-										>
-											<DownloadIcon className="size-3.5" /> 导出学习路径大纲包
-										</a>
+										<div className="flex flex-wrap items-center justify-center gap-2">
+											<Button
+												type="button"
+												size="sm"
+												disabled={planningLp}
+												onClick={() => void handlePlanWithLearningPaths(docDetail.document)}
+												className="h-8 text-xs"
+											>
+												{planningLp ? <Loader2Icon className="mr-1.5 size-3.5 animate-spin" /> : <RouteIcon className="mr-1.5 size-3.5" />}
+												用 Learning Paths 规划
+											</Button>
+											<a
+												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
+												className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-xs font-medium hover:bg-accent"
+											>
+												<DownloadIcon className="size-3.5" /> 导出大纲包
+											</a>
+										</div>
 									</div>
 								) : lpLinks.linkedNodes.length === 0 ? (
 									<div className="space-y-3 rounded-md border border-border bg-muted/20 p-4 text-center">
 										<p className="text-muted-foreground">
-											已检测到 {lpLinks.totalPaths} 条学习路径，但暂无节点通过 <code className="rounded bg-muted px-1">sourceAnchor.reference</code> 关联到本教材（需包含教材标题、文件名或 docId）。
+											已检测到 {lpLinks.totalPaths} 条学习路径，但暂无节点关联到本教材。点击下方按钮将本教材大纲包直接交给 Learning Paths 规划：
 										</p>
-										<a
-											href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
-											className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent"
-										>
-											<DownloadIcon className="size-3.5" /> 导出学习路径大纲包
-										</a>
+										<div className="flex flex-wrap items-center justify-center gap-2">
+											<Button
+												type="button"
+												size="sm"
+												disabled={planningLp}
+												onClick={() => void handlePlanWithLearningPaths(docDetail.document)}
+												className="h-8 text-xs"
+											>
+												{planningLp ? <Loader2Icon className="mr-1.5 size-3.5 animate-spin" /> : <RouteIcon className="mr-1.5 size-3.5" />}
+												用 Learning Paths 规划
+											</Button>
+											<a
+												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
+												className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-xs font-medium hover:bg-accent"
+											>
+												<DownloadIcon className="size-3.5" /> 导出大纲包
+											</a>
+										</div>
 									</div>
 								) : (
 									<div className="space-y-4">
+										<div className="flex flex-wrap items-center justify-between gap-2">
+											<span className="text-[11px] text-muted-foreground">
+												已关联 {lpLinks.linkedNodes.length} 个知识节点
+											</span>
+											<Button
+												type="button"
+												size="sm"
+												variant="outline"
+												disabled={planningLp}
+												onClick={() => void handlePlanWithLearningPaths(docDetail.document)}
+												className="h-7 text-xs"
+											>
+												{planningLp ? <Loader2Icon className="mr-1 size-3 animate-spin" /> : <RouteIcon className="mr-1 size-3" />}
+												用 Learning Paths 规划
+											</Button>
+										</div>
 										{Array.from(
 											lpLinks.linkedNodes.reduce((acc, node) => {
 												const list = acc.get(node.pathTitle) ?? [];
@@ -2002,7 +2221,18 @@ export function LibraryView() {
 											}, new Map<string, LinkedLearningPathNodeClient[]>()),
 										).map(([pathTitle, nodes]) => (
 											<div key={pathTitle} className="space-y-2 rounded-md border border-border p-3">
-												<div className="font-medium text-foreground">{pathTitle}</div>
+												<div className="flex items-center justify-between gap-2">
+													<span className="font-medium text-foreground">{pathTitle}</span>
+													{nodes[0]?.pathId && (
+														<button
+															type="button"
+															onClick={() => router.push(`/plugins/learning-path/paths?pathId=${encodeURIComponent(nodes[0]!.pathId)}`)}
+															className="text-[11px] text-muted-foreground underline hover:text-foreground"
+														>
+															打开路径
+														</button>
+													)}
+												</div>
 												<ul className="space-y-2">
 													{nodes.map((node) => {
 														const badgeCls =
@@ -2017,6 +2247,11 @@ export function LibraryView() {
 																: node.progressionState === "learning"
 																	? "学习中"
 																	: "未开始";
+														const targetPage = node.pageNo ?? (
+															node.chapterId
+																? (docDetail.chapters.find((c) => c.id === node.chapterId)?.pageStart ?? null)
+																: null
+														);
 														return (
 															<li key={`${node.pathId}:${node.nodeId}`} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 px-2.5 py-2">
 																<div className="min-w-0 flex-1">
@@ -2029,19 +2264,27 @@ export function LibraryView() {
 																	</div>
 																</div>
 																<div className="flex shrink-0 items-center gap-1">
-																	{node.chapterId && (
+																	{(node.chapterId || targetPage !== null) && (
 																		<Button
 																			type="button"
 																			size="sm"
 																			variant="outline"
 																			onClick={() => {
-																				const idx = docDetail.chapters.findIndex((c) => c.id === node.chapterId);
-																				if (idx >= 0) setActiveChapterIdx(idx);
+																				const chIdx = node.chapterId
+																					? docDetail.chapters.findIndex((c) => c.id === node.chapterId)
+																					: (targetPage !== null ? findChapterIndexForPage(docDetail.chapters, targetPage) : -1);
+																				if (chIdx >= 0) setActiveChapterIdx(chIdx);
+																				if (targetPage !== null) {
+																					setComparePage(Math.max(1, targetPage));
+																					if (docDetail.isPdf && docDetail.originalAvailable) {
+																						setCompareOpen(true);
+																					}
+																				}
 																				setDetailTab("markdown");
 																			}}
 																			className="h-6 px-2 text-[10px]"
 																		>
-																			跳到章节
+																			{targetPage !== null ? `跳到 P.${targetPage}` : "跳到章节"}
 																		</Button>
 																	)}
 																	<Button

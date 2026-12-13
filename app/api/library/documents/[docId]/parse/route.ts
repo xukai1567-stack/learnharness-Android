@@ -25,6 +25,8 @@ export async function POST(request: Request, context: { params: Promise<{ docId:
 			language: body.options?.language ?? defaults.language,
 			customBaseUrl: body.options?.customBaseUrl ?? defaults.customBaseUrl,
 			customProtocol: body.options?.customProtocol ?? defaults.customProtocol,
+			splitMaxPages: body.options?.splitMaxPages ?? defaults.splitMaxPages,
+			splitConcurrency: body.options?.splitConcurrency ?? defaults.splitConcurrency,
 		};
 
 		const result = await mgr.enqueueParse({

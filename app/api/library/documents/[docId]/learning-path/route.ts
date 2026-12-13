@@ -3,9 +3,12 @@ import {
 	buildArchitectCurriculumBundle,
 	findLinkedLearningPathNodes,
 	getLibraryManager,
+	getPluginHost,
 } from "@/src/server";
 
 export const dynamic = "force-dynamic";
+
+const NO_STORE = { "Cache-Control": "no-store" };
 
 export async function GET(request: Request, context: { params: Promise<{ docId: string }> }) {
 	const { docId } = await context.params;
@@ -14,11 +17,11 @@ export async function GET(request: Request, context: { params: Promise<{ docId: 
 	const linksOnly = url.searchParams.get("linksOnly") === "1";
 	const mgr = getLibraryManager();
 	const doc = mgr.store.getDocument(docId);
-	if (!doc) return NextResponse.json({ error: "Document not found" }, { status: 404 });
+	if (!doc) return NextResponse.json({ error: "Document not found" }, { status: 404, headers: NO_STORE });
 
 	if (linksOnly) {
 		const links = findLinkedLearningPathNodes(doc, undefined, mgr.store.listChapters(docId));
-		return NextResponse.json({ links }, { headers: { "Cache-Control": "no-store" } });
+		return NextResponse.json({ links }, { headers: NO_STORE });
 	}
 
 	const bundle = buildArchitectCurriculumBundle(mgr, docId);
@@ -35,5 +38,57 @@ export async function GET(request: Request, context: { params: Promise<{ docId: 
 	}
 
 	const links = findLinkedLearningPathNodes(doc, undefined, mgr.store.listChapters(docId));
-	return NextResponse.json({ links, bundle }, { headers: { "Cache-Control": "no-store" } });
+	return NextResponse.json({ links, bundle }, { headers: NO_STORE });
+}
+
+export async function POST(_request: Request, context: { params: Promise<{ docId: string }> }) {
+	try {
+		const { docId } = await context.params;
+		const mgr = getLibraryManager();
+		const doc = mgr.store.getDocument(docId);
+		if (!doc) return NextResponse.json({ error: "Document not found" }, { status: 404, headers: NO_STORE });
+
+		const host = await getPluginHost();
+		const lp = host.list().find((p) => p.id === "learning-path");
+		if (!lp || !lp.enabled || lp.status !== "active") {
+			return NextResponse.json(
+				{
+					code: "plugin_unavailable",
+					error: "请先在「设置 → 插件」中安装并启用 Learning Paths 插件。",
+				},
+				{ status: 409, headers: NO_STORE },
+			);
+		}
+
+		const bundle = buildArchitectCurriculumBundle(mgr, docId);
+		const saved = (await host.call("learning-path", "sources.save", {
+			name: `${doc.title} (${doc.id}).md`,
+			markdown: bundle,
+		})) as { reference?: { sourceId?: string; name?: string }; deduplicated?: boolean } | null;
+
+		const sourceId = saved?.reference?.sourceId ?? "";
+		const sourceName = saved?.reference?.name ?? `${doc.title} (${doc.id}).md`;
+		const qs = new URLSearchParams({
+			docId: doc.id,
+			docTitle: doc.title,
+			...(sourceId ? { sourceId } : {}),
+			sourceName,
+		});
+
+		return NextResponse.json(
+			{
+				ok: true,
+				sourceId,
+				sourceName,
+				deduplicated: Boolean(saved?.deduplicated),
+				pluginUrl: `/plugins/learning-path/paths?${qs.toString()}`,
+			},
+			{ headers: NO_STORE },
+		);
+	} catch (error) {
+		return NextResponse.json(
+			{ error: error instanceof Error ? error.message : "Failed to send bundle to Learning Paths" },
+			{ status: 500, headers: NO_STORE },
+		);
+	}
 }

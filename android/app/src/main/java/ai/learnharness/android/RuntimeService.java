@@ -10,7 +10,9 @@ import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.*;
 import org.json.*;
@@ -28,7 +30,7 @@ public class RuntimeService extends Service {
     private final Runnable idleCheck = this::checkIdleAndStop;
     private final Runnable progressPoll = this::pollLibraryProgress;
     private PendingIntent openOpsPendingIntent;
-    private volatile boolean hadActiveParseJobs;
+    private final Set<String> trackedActiveJobIds = new HashSet<>();
     private static final long IDLE_GRACE_MS = 10 * 60 * 1000L;
     private static final long ACTIVE_RECHECK_MS = 60 * 1000L;
     private static final long PROGRESS_ACTIVE_MS = 3000L;
@@ -99,31 +101,66 @@ public class RuntimeService extends Service {
         if (service != null) service.idleHandler.removeCallbacks(service.idleCheck);
     }
 
+    interface JsonEndpoint {
+        JSONObject get(String path) throws Exception;
+    }
+
+    enum ParseBatchOutcome {
+        NONE,
+        COMPLETED,
+        COMPLETED_PARTIAL,
+        FAILED
+    }
+
+    static boolean isRuntimeIdle(JsonEndpoint endpoint) {
+        try {
+            JSONObject chats = endpoint.get("/api/chats");
+            JSONArray rows = chats.optJSONArray("chats");
+            if (rows == null) return false;
+            for (int i = 0; i < rows.length(); i++) {
+                if (rows.getJSONObject(i).optBoolean("busy")) return false;
+            }
+            JSONObject activity = endpoint.get("/api/activity");
+            JSONArray jobs = activity.optJSONArray("jobs");
+            JSONArray extractions = activity.optJSONArray("extractions");
+            if (jobs == null || jobs.length() > 0) return false;
+            if (extractions == null || extractions.length() > 0) return false;
+
+            JSONObject libJobs = endpoint.get("/api/library/jobs");
+            JSONArray jobsArr = libJobs.optJSONArray("jobs");
+            if (jobsArr == null) return false;
+            for (int i = 0; i < jobsArr.length(); i++) {
+                if (isActiveJobState(jobsArr.getJSONObject(i).optString("state"))) return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static ParseBatchOutcome classifyFinishedJobs(Set<String> trackedIds, JSONArray jobsArr) {
+        if (trackedIds == null || trackedIds.isEmpty() || jobsArr == null) return ParseBatchOutcome.NONE;
+        int completed = 0;
+        int failed = 0;
+        for (int i = 0; i < jobsArr.length(); i++) {
+            JSONObject j = jobsArr.optJSONObject(i);
+            if (j == null) continue;
+            String id = j.optString("id", "");
+            if (!trackedIds.contains(id)) continue;
+            String st = j.optString("state", "");
+            if ("completed".equals(st)) completed++;
+            else if ("failed".equals(st)) failed++;
+        }
+        if (completed > 0 && failed > 0) return ParseBatchOutcome.COMPLETED_PARTIAL;
+        if (completed > 0) return ParseBatchOutcome.COMPLETED;
+        if (failed > 0) return ParseBatchOutcome.FAILED;
+        return ParseBatchOutcome.NONE;
+    }
+
     private void checkIdleAndStop() {
         if (stopping || !ready) return;
         new Thread(() -> {
-            boolean idle = false;
-            try {
-                JSONObject chats = getJson("/api/chats");
-                JSONArray rows = chats.optJSONArray("chats");
-                idle = rows != null;
-                for (int i = 0; idle && i < rows.length(); i++) idle = !rows.getJSONObject(i).optBoolean("busy");
-                JSONObject activity = getJson("/api/activity");
-                idle &= activity.optJSONArray("jobs") != null && activity.optJSONArray("jobs").length() == 0;
-                idle &= activity.optJSONArray("extractions") != null && activity.optJSONArray("extractions").length() == 0;
-                if (idle) {
-                    JSONObject libJobs = getJson("/api/library/jobs");
-                    JSONArray jobsArr = libJobs.optJSONArray("jobs");
-                    if (jobsArr != null) {
-                        for (int i = 0; i < jobsArr.length(); i++) {
-                            if (isActiveJobState(jobsArr.getJSONObject(i).optString("state"))) {
-                                idle = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-            } catch (Exception ignored) { /* Stay alive if the status check is uncertain. */ }
+            boolean idle = isRuntimeIdle(this::getJson);
             if (idle && !activityVisible) {
                 Log.i(TAG, "Stopping idle local runtime");
                 stopSelf();
@@ -136,48 +173,75 @@ public class RuntimeService extends Service {
     private void pollLibraryProgress() {
         if (stopping || !ready) return;
         new Thread(() -> {
+            boolean queryOk = false;
+            JSONArray jobsArr = null;
             int activeCount = 0;
             int totalProgress = 0;
             String firstMessage = "";
+            Set<String> currentActiveIds = new HashSet<>();
             try {
                 JSONObject libJobs = getJson("/api/library/jobs");
-                JSONArray jobsArr = libJobs.optJSONArray("jobs");
+                jobsArr = libJobs.optJSONArray("jobs");
                 if (jobsArr != null) {
+                    queryOk = true;
                     for (int i = 0; i < jobsArr.length(); i++) {
                         JSONObject j = jobsArr.getJSONObject(i);
                         if (isActiveJobState(j.optString("state"))) {
                             activeCount++;
                             totalProgress += j.optInt("progress", 0);
                             if (firstMessage.isEmpty()) firstMessage = j.optString("message", "");
+                            String id = j.optString("id", "");
+                            if (!id.isEmpty()) currentActiveIds.add(id);
                         }
                     }
                 }
             } catch (Exception ignored) {}
 
+            final boolean ok = queryOk;
+            final JSONArray finalJobsArr = jobsArr;
             final int count = activeCount;
             final int avgProgress = count > 0 ? Math.round((float) totalProgress / count) : 0;
             final String msg = firstMessage;
             idleHandler.post(() -> {
                 if (stopping) return;
+                if (!ok) {
+                    idleHandler.postDelayed(progressPoll, !trackedActiveJobIds.isEmpty() ? PROGRESS_ACTIVE_MS : PROGRESS_IDLE_MS);
+                    return;
+                }
                 NotificationManager nm = getSystemService(NotificationManager.class);
                 if (nm != null) {
                     if (count > 0) {
-                        hadActiveParseJobs = true;
+                        trackedActiveJobIds.addAll(currentActiveIds);
                         nm.notify(1, buildProgressNotification(count, avgProgress, msg));
-                    } else if (hadActiveParseJobs) {
-                        hadActiveParseJobs = false;
+                    } else if (!trackedActiveJobIds.isEmpty()) {
+                        ParseBatchOutcome outcome = classifyFinishedJobs(trackedActiveJobIds, finalJobsArr);
+                        trackedActiveJobIds.clear();
                         nm.notify(1, buildDefaultNotification());
-                        PendingIntent openApp = PendingIntent.getActivity(
-                            this, 2, new Intent(this, MainActivity.class),
-                            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
-                        );
-                        nm.notify(2, new Notification.Builder(this, "runtime_v2")
-                            .setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
-                            .setContentTitle("教材解析已完成")
-                            .setContentText("点击返回 LearnHarness 查看课程资料库")
-                            .setContentIntent(openApp)
-                            .setAutoCancel(true)
-                            .build());
+                        if (outcome != ParseBatchOutcome.NONE) {
+                            PendingIntent openApp = PendingIntent.getActivity(
+                                this, 2, new Intent(this, MainActivity.class),
+                                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                            );
+                            String title;
+                            String text;
+                            if (outcome == ParseBatchOutcome.COMPLETED_PARTIAL) {
+                                title = "教材解析部分完成";
+                                text = "部分任务解析失败，请返回课程资料库查看详情";
+                            } else if (outcome == ParseBatchOutcome.FAILED) {
+                                title = "教材解析失败";
+                                text = "点击返回 LearnHarness 查看错误详情并重试";
+                            } else {
+                                title = "教材解析已完成";
+                                text = "点击返回 LearnHarness 查看课程资料库";
+                            }
+                            nm.notify(2, new Notification.Builder(this, "runtime_v2")
+                                .setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
+                                .setContentTitle(title)
+                                .setContentText(text)
+                                .setContentIntent(openApp)
+                                .setAutoCancel(true)
+                                .build());
+                        }
                     }
                 }
                 idleHandler.postDelayed(progressPoll, count > 0 ? PROGRESS_ACTIVE_MS : PROGRESS_IDLE_MS);

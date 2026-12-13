@@ -10,3 +10,6 @@ export * from "./page-render.ts";
 export * from "./storage.ts";
 export * from "./bundle.ts";
 export * from "./webdav.ts";
+export * from "./pdf-split.ts";
+export * from "./split-merge.ts";
+export * from "./split-runner.ts";

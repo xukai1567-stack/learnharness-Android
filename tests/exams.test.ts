@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import {
+	buildMonthCalendarGrid,
+	daysUntilExam,
+	findActiveExamReminders,
+	findNextUpcomingExam,
+	parseExamsFile,
+} from "../src/core/exams.ts";
+import { createBackup, inspectBackup, restoreBackup } from "../src/store/backup.ts";
+import { createExam, deleteExam, readExams, updateExam } from "../src/store/exams.ts";
+
+describe("Exams: countdown, calendar, course linking & encrypted backup", () => {
+	it("computes calendar countdowns, nearest exam, active reminders, and 42-cell month grids", () => {
+		assert.equal(daysUntilExam("2026-12-20", "2026-12-13"), 7);
+		assert.equal(daysUntilExam("2026-12-13", "2026-12-13"), 0);
+		assert.equal(daysUntilExam("2026-12-10", "2026-12-13"), -3);
+
+		const grid = buildMonthCalendarGrid(2026, 11); // Dec 2026
+		assert.equal(grid.length, 42);
+		assert.equal(grid.filter((c) => c.inMonth).length, 31);
+
+		const sample = parseExamsFile({
+			version: 1,
+			exams: [
+				{
+					id: "exam_past",
+					title: "已结束期中",
+					date: "2026-12-01",
+					reminderDays: 3,
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+				},
+				{
+					id: "exam_soon",
+					title: "线性代数期末",
+					date: "2026-12-15",
+					time: "09:00",
+					reminderDays: 3,
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+				},
+				{
+					id: "exam_later",
+					title: "大学物理期末",
+					date: "2026-12-28",
+					reminderDays: 5,
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+				},
+			],
+		}).exams;
+
+		const next = findNextUpcomingExam(sample, "2026-12-13");
+		assert.equal(next?.exam.id, "exam_soon");
+		assert.equal(next?.daysLeft, 2);
+
+		const reminders = findActiveExamReminders(sample, "2026-12-13");
+		assert.equal(reminders.length, 1);
+		assert.equal(reminders[0]!.exam.id, "exam_soon");
+	});
+
+	it("supports exam CRUD with course linking and encrypted backup replace & merge restore", async () => {
+		const dirA = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-exams-a-"));
+		const dirB = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-exams-b-"));
+		const password = "correct-horse-battery-staple";
+		try {
+			const e1 = createExam(
+				{
+					title: "高等数学期末",
+					date: "2026-12-20",
+					time: "14:00",
+					courseId: "crs_math",
+					courseName: "高等数学",
+					location: "A302",
+					reminderDays: 7,
+				},
+				dirA,
+			);
+			const e2 = createExam({ title: "英语四级", date: "2026-12-14", reminderDays: 3 }, dirA);
+			assert.equal(readExams(dirA).length, 2);
+			assert.equal(readExams(dirA)[0]!.id, e2.id); // sorted chronologically
+
+			const updated = updateExam(e1.id, { location: "B101", reminderDays: 5 }, dirA);
+			assert.equal(updated?.location, "B101");
+			assert.equal(updated?.reminderDays, 5);
+
+			// Encrypted backup includes exams.json
+			const encrypted = createBackup(dirA, password);
+			const inspected = inspectBackup(encrypted, password);
+			assert.equal(inspected.summary.exams, 2);
+
+			// Replace restore into dirB
+			restoreBackup(dirB, inspected, "replace");
+			const restoredB = readExams(dirB);
+			assert.equal(restoredB.length, 2);
+			assert.equal(restoredB.find((e) => e.id === e1.id)?.courseName, "高等数学");
+
+			// Merge restore: keep dirB's local exam + add new exam from dirA
+			const localOnly = createExam({ title: "本地新增考试", date: "2026-12-30" }, dirB);
+			deleteExam(e2.id, dirB);
+			restoreBackup(dirB, inspected, "merge");
+			const mergedB = readExams(dirB);
+			assert.equal(mergedB.length, 3);
+			assert.ok(mergedB.some((e) => e.id === localOnly.id));
+			assert.ok(mergedB.some((e) => e.id === e2.id));
+		} finally {
+			await fsp.rm(dirA, { recursive: true, force: true });
+			await fsp.rm(dirB, { recursive: true, force: true });
+		}
+	});
+});

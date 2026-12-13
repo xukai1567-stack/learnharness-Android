@@ -1,0 +1,55 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { BellRingIcon, CalendarDaysIcon } from "lucide-react";
+import { findNextUpcomingExam, type ExamRecord } from "@/src/core";
+
+export function NextExamPill() {
+	const router = useRouter();
+	const [next, setNext] = useState<{ exam: ExamRecord; daysLeft: number } | null>(null);
+
+	useEffect(() => {
+		let cancelled = false;
+		void fetch("/api/exams", { cache: "no-store" })
+			.then((r) => (r.ok ? r.json() : null))
+			.then((data: { exams?: ExamRecord[] } | null) => {
+				if (cancelled || !data?.exams) return;
+				setNext(findNextUpcomingExam(data.exams));
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, []);
+
+	if (!next) return null;
+
+	const inReminderWindow = next.daysLeft <= next.exam.reminderDays;
+	const countdownText = next.daysLeft === 0
+		? "今天开考"
+		: next.daysLeft === 1
+			? "明天开考"
+			: `还有 ${next.daysLeft} 天`;
+
+	return (
+		<button
+			type="button"
+			onClick={() => router.push(`/exams?date=${encodeURIComponent(next.exam.date)}`)}
+			title={`${next.exam.title} (${next.exam.date})`}
+			className={
+				inReminderWindow
+					? "pointer-events-auto ml-auto inline-flex max-w-[calc(100vw-68px)] items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-800 shadow-sm backdrop-blur transition-colors hover:bg-amber-500/25 dark:text-amber-200 sm:max-w-[260px]"
+					: "pointer-events-auto ml-auto inline-flex max-w-[calc(100vw-68px)] items-center gap-1.5 rounded-full border border-border bg-card/90 px-3 py-1 text-xs font-medium text-foreground shadow-sm backdrop-blur transition-colors hover:bg-accent sm:max-w-[260px]"
+			}
+		>
+			{inReminderWindow ? (
+				<BellRingIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+			) : (
+				<CalendarDaysIcon className="size-3.5 shrink-0 text-muted-foreground" />
+			)}
+			<span data-lhzh-skip="" className="truncate">{next.exam.title}</span>
+			<span className="shrink-0 font-mono text-[11px] opacity-85">· {countdownText}</span>
+		</button>
+	);
+}

@@ -8,6 +8,7 @@ import { parseSourceOrganization } from "../core/source-organization.ts";
 import { isValidSegmentPath } from "../core/prompt-segments.ts";
 import { sanitizeRenderSettings } from "../core/render-settings.ts";
 import { sanitizeUserSettings, CURRENT_SETTINGS_VERSION } from "../core/settings.ts";
+import { parseExamsFile, type ExamRecord } from "../core/exams.ts";
 import { isCheckpoint, isCoverageEntry, isGraphChain, isGraphNode, isNotesSource, isPosition } from "../core/graph-validation.ts";
 import { projectView } from "../core/view.ts";
 
@@ -43,6 +44,7 @@ export interface BackupSummary {
 	graphRecords: number;
 	promptOverrides: number;
 	includesSettings: boolean;
+	exams?: number;
 }
 
 interface BackupEntry {
@@ -74,7 +76,7 @@ function deriveKey(password: Buffer, salt: Buffer): Buffer {
 }
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 function safePath(file: string): boolean {
-	if (file === "settings.json") return true;
+	if (file === "settings.json" || file === "exams.json") return true;
 	if (/^chats\/[A-Za-z0-9_-]+\.json$/.test(file)) return true;
 	const match = /^graph\/([^/]+)$/.exec(file);
 	if (match && GRAPH_FILES.has(match[1]!)) return true;
@@ -173,6 +175,13 @@ function validateContent(relative: string, bytes: Buffer): Buffer {
 	let value: unknown;
 	try { value = JSON.parse(text); } catch { return fail("The backup contains damaged structured data."); }
 	if (relative === "settings.json") return Buffer.from(`${JSON.stringify(safeSettings(value), null, "\t")}\n`);
+	if (relative === "exams.json") {
+		try {
+			return Buffer.from(`${JSON.stringify(parseExamsFile(value), null, "\t")}\n`);
+		} catch (error) {
+			return fail(error instanceof Error ? error.message : "The backup contains damaged exam records.");
+		}
+	}
 	if (relative.startsWith("chats/")) {
 		const id = path.basename(relative, ".json");
 		if (!isRecord(value) || value.id !== id || typeof value.title !== "string" || !value.title.trim()
@@ -220,12 +229,20 @@ function makeSummary(createdAt: string, entries: Map<string, Buffer>): BackupSum
 	for (const [file, bytes] of entries) {
 		if (file.startsWith("graph/") && file.endsWith(".jsonl")) graphRecords += decodeUtf8(bytes).split("\n").filter((line) => line.trim()).length;
 	}
+	let examsCount: number | undefined;
+	const examsBytes = entries.get("exams.json");
+	if (examsBytes) {
+		try {
+			examsCount = parseExamsFile(JSON.parse(decodeUtf8(examsBytes))).exams.length;
+		} catch { /* validated earlier */ }
+	}
 	return {
 		createdAt,
 		sessions: [...entries.keys()].filter((file) => file.startsWith("chats/")).length,
 		graphRecords,
 		promptOverrides: [...entries.keys()].filter((file) => file.startsWith("prompts/")).length,
 		includesSettings: entries.has("settings.json"),
+		...(examsCount !== undefined ? { exams: examsCount } : {}),
 	};
 }
 
@@ -233,9 +250,9 @@ export function createBackup(dataDir: string, password: string): Buffer {
 	validatePassword(password);
 	if (fs.existsSync(dataDir) && fs.lstatSync(dataDir).isSymbolicLink()) fail("The profile data folder is a link and cannot be backed up safely.");
 	const files: string[] = [];
-	for (const rel of ["settings.json", "chats", "graph", "prompts"]) {
+	for (const rel of ["settings.json", "exams.json", "chats", "graph", "prompts"]) {
 		const target = path.join(/*turbopackIgnore: true*/ dataDir, rel);
-		if (rel === "settings.json") { if (fileBytes(dataDir, rel)) files.push(rel); }
+		if (rel === "settings.json" || rel === "exams.json") { if (fileBytes(dataDir, rel)) files.push(rel); }
 		else walkFiles(target, rel, files);
 	}
 	files.sort();
@@ -371,7 +388,7 @@ export function restoreBackup(dataDir: string, backup: ParsedBackup, mode: "merg
 	try {
 		fs.mkdirSync(stage);
 		if (fs.existsSync(dataDir)) {
-			const replaced = mode === "replace" ? new Set(["settings.json", "chats", "graph", "prompts"]) : null;
+			const replaced = mode === "replace" ? new Set(["settings.json", "exams.json", "chats", "graph", "prompts"]) : null;
 			for (const name of fs.readdirSync(dataDir)) {
 				if (replaced?.has(name)) continue;
 				fs.cpSync(path.join(dataDir, name), path.join(stage, name), { recursive: true, errorOnExist: true, force: false, dereference: false });
@@ -382,6 +399,15 @@ export function restoreBackup(dataDir: string, backup: ParsedBackup, mode: "merg
 			checkNoLinkedPath(stage, relative);
 			if (mode === "merge" && fs.existsSync(target)) {
 				if (relative.startsWith("chats/") || relative.startsWith("prompts/") || relative === "settings.json") continue;
+				if (relative === "exams.json") {
+					const existing = parseExamsFile(JSON.parse(fs.readFileSync(target, "utf8")));
+					const incoming = parseExamsFile(JSON.parse(decodeUtf8(source)));
+					const byId = new Map<string, ExamRecord>();
+					for (const item of incoming.exams) byId.set(item.id, item);
+					for (const item of existing.exams) byId.set(item.id, item);
+					fs.writeFileSync(target, `${JSON.stringify({ version: 1, exams: [...byId.values()] }, null, "\t")}\n`);
+					continue;
+				}
 				if (relative.startsWith("graph/")) {
 					const merged = mergeGraphFile(stage, relative, source);
 					fs.mkdirSync(path.dirname(target), { recursive: true });

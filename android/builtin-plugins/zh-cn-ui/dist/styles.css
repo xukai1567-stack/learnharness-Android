@@ -1,0 +1,42 @@
+/* 插件设置页样式：只作用于 .lhzh 内部，跟随宿主主题变量。 */
+.lhzh { display: flex; flex-direction: column; gap: 20px; max-width: 720px; font-size: 13px; color: var(--foreground); }
+.lhzh-section { display: flex; flex-direction: column; gap: 10px; padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+.lhzh-section:last-child { border-bottom: 0; }
+.lhzh-h { margin: 0; font-size: 12px; letter-spacing: 0.08em; font-weight: 600; }
+.lhzh-desc { margin: 0; color: var(--muted-foreground); line-height: 1.6; font-size: 12px; }
+.lhzh-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in oklab, var(--card) 60%, transparent); }
+.lhzh-row-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.lhzh-label { font-weight: 500; }
+.lhzh-value { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.lhzh-select, .lhzh-input {
+	min-width: 0; max-width: 100%; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border);
+	background: var(--background); color: var(--foreground); font: inherit; font-size: 12.5px;
+}
+.lhzh-select { width: 280px; }
+.lhzh-input { flex: 1 1 220px; }
+.lhzh-select:focus-visible, .lhzh-input:focus-visible, .lhzh-btn:focus-visible, .lhzh-seg-btn:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.lhzh-preview { font-size: 15px; line-height: 1.6; padding: 4px 2px 0; color: var(--foreground); overflow-wrap: anywhere; }
+.lhzh-warn { font-size: 11.5px; color: var(--lh-warning, #b7791f); font-family: var(--font-ui); }
+.lhzh-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.lhzh-btn {
+	padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--card);
+	color: var(--foreground); font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap;
+}
+.lhzh-btn:hover { background: var(--accent); }
+.lhzh-mini { padding: 2px 8px; font-size: 11.5px; }
+.lhzh-range { flex: 1 1 240px; accent-color: var(--lh-accent, var(--primary)); }
+.lhzh-note { min-height: 1em; font-size: 12px; color: var(--muted-foreground); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; }
+.lhzh-seg { display: inline-flex; width: fit-content; padding: 3px; gap: 3px; border-radius: 9px; border: 1px solid var(--border); background: var(--card); }
+.lhzh-seg-btn { padding: 6px 18px; border: 0; border-radius: 6px; background: transparent; color: var(--muted-foreground); font: inherit; cursor: pointer; }
+.lhzh-seg-btn.is-on { background: var(--background); color: var(--foreground); box-shadow: 0 0 0 1px var(--border); font-weight: 600; }
+.lhzh-toggle { display: flex; align-items: center; gap: 8px; cursor: pointer; line-height: 1.5; }
+.lhzh-toggle.is-sub { font-size: 12px; color: var(--muted-foreground); }
+.lhzh-toggle input { accent-color: var(--lh-accent, var(--primary)); width: 14px; height: 14px; flex: none; }
+.lhzh-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.lhzh-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border-radius: 999px; border: 1px solid var(--border); font-size: 12px; }
+.lhzh-chip-x { border: 0; background: transparent; color: var(--muted-foreground); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px; }
+.lhzh-chip-x:hover { color: var(--foreground); }
+@media (max-width: 560px) {
+	.lhzh-select { width: 100%; }
+	.lhzh-row-head { flex-direction: column; align-items: stretch; }
+}

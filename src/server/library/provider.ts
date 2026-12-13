@@ -25,7 +25,14 @@ import { readMineruAuth, type MineruTokenEntry } from "../../store/auth.ts";
 import { openPdfBytes } from "../../agent/subagents/pdf-ops.ts";
 import { streamResponseToFile } from "./disk.ts";
 import { safeExtractZip } from "./safe-zip.ts";
-import { markMineruTokenState, readMineruTokenStates } from "./settings.ts";
+import { markMineruTokenState, readLibraryParserSettings, readMineruTokenStates } from "./settings.ts";
+import { runSplitParse } from "./split-runner.ts";
+import {
+	clampSplitConcurrency,
+	clampSplitMaxPages,
+	MINERU_MAX_BYTES_PER_FILE,
+	mineruPageLimitExceeded,
+} from "../../core/library/index.ts";
 
 export interface ParseExecutionContext {
 	job: LibraryParseJob;
@@ -58,6 +65,8 @@ export interface ParseExecutionContext {
 	pollIntervalMs?: number;
 	/** Clock override for Beijing-date daily quota reset tests. */
 	now?: () => Date;
+	/** Internal: overrides the remote file name / data_id when a piece of a split textbook is uploaded. */
+	remoteFile?: { name: string; dataId: string };
 }
 
 export interface DocumentParserProvider {
@@ -241,9 +250,9 @@ async function executeMinerUV4Flow(
 			model_version: opts.modelVersion || "vlm",
 			files: [
 				{
-					name: ctx.doc.originalFilename,
+					name: ctx.remoteFile?.name ?? ctx.doc.originalFilename,
 					is_ocr: Boolean(opts.isOcr),
-					data_id: ctx.doc.id,
+					data_id: ctx.remoteFile?.dataId ?? ctx.doc.id,
 				},
 			],
 		};
@@ -284,12 +293,12 @@ async function executeMinerUV4Flow(
 			throw new Error("MinerU API did not return batch_id or presigned upload URL");
 		}
 
-		// Persist batchId immediately before streaming upload.
+		// Do NOT persist remoteBatchId before PUT succeeds; otherwise an interrupted
+		// upload would resume into polling an unuploaded batch forever.
 		ctx.updateJob({
 			state: "uploading",
 			progress: 12,
 			message: "正在流式上传文档到 MinerU…",
-			remoteBatchId: batchId,
 		});
 
 		const stat = await fsp.stat(ctx.originalFileAbs);
@@ -307,7 +316,12 @@ async function executeMinerUV4Flow(
 			const detail = await putRes.text().catch(() => "");
 			throw new Error(`MinerU file upload failed (${putRes.status}): ${detail.slice(0, 200)}`);
 		}
-		ctx.updateJob({ state: "queued_parse", progress: 25, message: "文件已上传，等待 MinerU 队列解析…" });
+		ctx.updateJob({
+			state: "queued_parse",
+			progress: 25,
+			message: "文件已上传，等待 MinerU 队列解析…",
+			remoteBatchId: batchId,
+		});
 	}
 
 	// Step B: Poll batch status until done (resumes seamlessly after app restart!).
@@ -449,15 +463,16 @@ function clearJobBatchForFailover(ctx: ParseExecutionContext): void {
 	});
 }
 
-export const mineruCloudV4Provider: DocumentParserProvider = {
-	info: {
-		id: "mineru-cloud",
-		name: "MinerU 官方云端 API (v4)",
-		description: "使用 mineru.net 官方精准解析 API（支持公式、表格、OCR、多 Token 自动顺延与断点恢复）。",
-		requiresCloudUpload: true,
-		supportsRemoteResume: true,
-	},
-	async execute(ctx) {
+/** Raised when every configured token is exhausted/invalid: retrying other pieces is pointless. */
+export class MinerUAllTokensUnavailableError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "MinerUAllTokensUnavailableError";
+	}
+}
+
+/** One file (or one piece of a split textbook) through the multi-token failover flow. */
+async function executeCloudWithFailover(ctx: ParseExecutionContext): Promise<void> {
 		// If remoteZipUrl is already ready, download directly without consuming token quota.
 		if (ctx.job.remoteZipUrl) {
 			await executeMinerUV4Flow(ctx, MINERU_CLOUD_BASE_URL, undefined);
@@ -513,7 +528,7 @@ export const mineruCloudV4Provider: DocumentParserProvider = {
 		});
 
 		if (candidates.length === 0) {
-			throw new Error("所有 MinerU Token 今日额度已用尽（北京时间 00:00 自动恢复）或已失效，请在「解析设置」中添加备用 Token 或重置状态。");
+			throw new MinerUAllTokensUnavailableError("所有 MinerU Token 今日额度已用尽（北京时间 00:00 自动恢复）或已失效，请在「解析设置」中添加备用 Token 或重置状态。");
 		}
 
 		let lastTokenErr: MinerUTokenIssueError | null = null;
@@ -565,9 +580,39 @@ export const mineruCloudV4Provider: DocumentParserProvider = {
 			}
 		}
 
-		throw new Error(
+		throw new MinerUAllTokensUnavailableError(
 			`所有 MinerU Token 今日额度已用尽或已失效（${lastTokenErr?.message ?? "无可用 Token"}），北京时间次日 00:00 将自动恢复。`,
 		);
+}
+
+export const mineruCloudV4Provider: DocumentParserProvider = {
+	info: {
+		id: "mineru-cloud",
+		name: "MinerU 官方云端 API (v4)",
+		description: "使用 mineru.net 官方精准解析 API（支持公式、表格、OCR、超大教材自动拆分合并、多 Token 自动顺延与断点恢复）。",
+		requiresCloudUpload: true,
+		supportsRemoteResume: true,
+	},
+	async execute(ctx) {
+		const opts = ctx.job.options;
+		const defaults = readLibraryParserSettings(ctx.libraryRootDir ?? LIBRARY_DIR);
+		try {
+			const handled = await runSplitParse(ctx, {
+				runChunk: executeCloudWithFailover,
+				isFatal: (err) => err instanceof MinerUAllTokensUnavailableError,
+				needsReupload: (err) => err instanceof Error && /^MinerU parse failed|^MinerU .*batch.*not found/i.test(err.message),
+				maxPages: clampSplitMaxPages(opts.splitMaxPages ?? defaults.splitMaxPages),
+				maxBytes: MINERU_MAX_BYTES_PER_FILE,
+				concurrency: clampSplitConcurrency(opts.splitConcurrency ?? defaults.splitConcurrency),
+			});
+			if (handled) return;
+			await executeCloudWithFailover(ctx);
+		} catch (err) {
+			if (err instanceof Error && mineruPageLimitExceeded(err.message) && !ctx.remoteFile) {
+				throw new Error(`${err.message}（本机未能自动拆分该 PDF：可能因文件已加密、损坏或设备内存不足。请先解除加密或用其他工具拆分后再导入）`);
+			}
+			throw err;
+		}
 	},
 };
 
@@ -681,7 +726,19 @@ export const mineruCustomServerProvider: DocumentParserProvider = {
 		if ((ctx.job.options.customProtocol ?? "v4-compat") === "mineru-api") {
 			await executeSelfHostedFileParse(ctx, baseUrl, token);
 		} else {
-			await executeMinerUV4Flow(ctx, baseUrl, token);
+			const opts = ctx.job.options;
+			const defaults = readLibraryParserSettings(ctx.libraryRootDir ?? LIBRARY_DIR);
+			const handled = await runSplitParse(ctx, {
+				runChunk: (chunkCtx) => executeMinerUV4Flow(chunkCtx, baseUrl, token),
+				isFatal: (err) => err instanceof MinerUAllTokensUnavailableError,
+				needsReupload: (err) => err instanceof Error && /^MinerU parse failed|^MinerU .*batch.*not found/i.test(err.message),
+				maxPages: clampSplitMaxPages(opts.splitMaxPages ?? defaults.splitMaxPages),
+				maxBytes: MINERU_MAX_BYTES_PER_FILE,
+				concurrency: clampSplitConcurrency(opts.splitConcurrency ?? defaults.splitConcurrency),
+			});
+			if (!handled) {
+				await executeMinerUV4Flow(ctx, baseUrl, token);
+			}
 		}
 	},
 };
