@@ -136,7 +136,7 @@ describe("zh-cn-ui v2.0.0: backend, tiered priority, model cache & Android auto-
 			const upgradedManifest = JSON.parse(
 				await fsp.readFile(path.join(oldDist, "manifest.json"), "utf8"),
 			) as { version: string; backend?: string };
-			assert.equal(upgradedManifest.version, "2.0.0");
+			assert.equal(upgradedManifest.version, "2.0.3");
 			assert.equal(upgradedManifest.backend, "backend.cjs");
 			assert.equal(fs.existsSync(path.join(oldDist, "backend.cjs")), true);
 		} finally {
@@ -152,5 +152,77 @@ describe("zh-cn-ui v2.0.0: backend, tiered priority, model cache & Android auto-
 			lookupTiered("3 sessions · 12 knowledge records · 2 exams · 1 prompt overrides · settings included", new Map(), new Map()),
 			"3 个会话 · 12 条知识记录 · 2 场考试 · 1 个提示词覆盖 · 包含设置",
 		);
+	});
+
+	it("filters unconfigured providers, selects defaultModel, and calls inference with purpose=user", async () => {
+		const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-zhcn-model-"));
+		try {
+			const backendMod = require("../android/builtin-plugins/zh-cn-ui/dist/backend.cjs") as {
+				activate: (ctx: unknown) => () => void;
+			};
+			const handlers = new Map<string, (input: unknown) => Promise<unknown> | unknown>();
+			let seenModel: unknown = null;
+			let seenPurpose: unknown = null;
+			const dispose = backendMod.activate({
+				directory: path.join(tmp, "plugins", "zh-cn-ui", "dist"),
+				dataDirectory: path.join(tmp, "data"),
+				signal: new AbortController().signal,
+				handle: (name: string, fn: (input: unknown) => unknown) => { handlers.set(name, fn); return () => {}; },
+				events: { on: () => () => {}, emit: () => {} },
+				inference: {
+					catalog: async () => ({
+						providers: [
+							{ id: "unconfigured", keyPresent: false },
+							{ id: "openai", keyPresent: true },
+						],
+						models: [
+							{ provider: "unconfigured", id: "bad-model", name: "Bad" },
+							{ provider: "openai", id: "gpt-4o-mini", name: "GPT-4o Mini" },
+						],
+						slots: { cheap: { model: { provider: "openai", id: "gpt-4o-mini" } } },
+					}),
+					complete: async (req: { model: unknown; purpose: unknown }) => {
+						seenModel = req.model;
+						seenPurpose = req.purpose;
+						return {
+							stopReason: "stop",
+							content: [{ type: "text", text: JSON.stringify({ "Course Schedule": "课程表" }) }],
+						};
+					},
+				},
+			});
+			const boot = await handlers.get("i18n.bootstrap")!({}) as {
+				models: Array<{ provider: string; id: string }>;
+				defaultModel: { provider: string; id: string } | null;
+			};
+			assert.deepEqual(boot.models.map((m) => `${m.provider}/${m.id}`), ["openai/gpt-4o-mini"]);
+			assert.deepEqual(boot.defaultModel && `${boot.defaultModel.provider}/${boot.defaultModel.id}`, "openai/gpt-4o-mini");
+
+			await handlers.get("i18n.setConfig")!({ modelTranslateEnabled: true });
+			const trRes = await handlers.get("i18n.translateBatch")!({ texts: ["Course Schedule"] }) as {
+				translations: Record<string, string>;
+			};
+			assert.deepEqual(seenModel, { provider: "openai", id: "gpt-4o-mini" });
+			assert.equal(seenPurpose, "user");
+			assert.equal(trRes.translations["Course Schedule"], "课程表");
+
+			const updRes = await handlers.get("i18n.updateCacheEntry")!({ key: "Course Schedule", zh: "课程日程" }) as {
+				ok: boolean;
+				totalCached: number;
+				entry: { zh: string; model: string };
+			};
+			assert.equal(updRes.ok, true);
+			assert.equal(updRes.entry.zh, "课程日程");
+			assert.equal(updRes.entry.model, "manual");
+
+			const boot2 = await handlers.get("i18n.bootstrap")!({}) as {
+				cacheEntries: Array<{ key: string; zh: string }>;
+			};
+			assert.equal(boot2.cacheEntries[0]?.key, "Course Schedule");
+			assert.equal(boot2.cacheEntries[0]?.zh, "课程日程");
+			dispose();
+		} finally {
+			await fsp.rm(tmp, { recursive: true, force: true });
+		}
 	});
 });

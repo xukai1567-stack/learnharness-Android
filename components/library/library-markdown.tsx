@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useContext, useEffect, useRef, useState, type ComponentProps } from "react";
+import { SparklesIcon, XIcon } from "lucide-react";
 import type { ExtraProps } from "streamdown";
 import { ToolContentResponse } from "@/components/ai-elements/message";
 import { MarkdownDisplayOnlyContext, mdComponents } from "@/components/md-blocks";
@@ -73,14 +74,54 @@ const LINK_SAFETY = { enabled: false };
 export function LibraryMarkdown({
 	text,
 	onImageClick,
+	onAskSelection,
 }: {
 	text: string;
 	onImageClick?: ImageClickHandler;
+	onAskSelection?: (selectedText: string) => void;
 }) {
+	const containerRef = useRef<HTMLDivElement>(null);
+	const [selectedText, setSelectedText] = useState("");
+
+	useEffect(() => {
+		if (!onAskSelection || typeof document === "undefined") {
+			setSelectedText("");
+			return;
+		}
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		const checkSelection = () => {
+			const sel = window.getSelection();
+			const root = containerRef.current;
+			if (!sel || sel.isCollapsed || !root || !sel.anchorNode || !sel.focusNode) {
+				setSelectedText("");
+				return;
+			}
+			if (!root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) {
+				setSelectedText("");
+				return;
+			}
+			const clean = sel.toString().replace(/\s+/g, " ").trim();
+			if (clean.length >= 6 && clean.length <= 1200) {
+				setSelectedText(clean);
+			} else {
+				setSelectedText("");
+			}
+		};
+		const onSelectionChange = () => {
+			if (timer) clearTimeout(timer);
+			timer = setTimeout(checkSelection, 150);
+		};
+		document.addEventListener("selectionchange", onSelectionChange);
+		return () => {
+			if (timer) clearTimeout(timer);
+			document.removeEventListener("selectionchange", onSelectionChange);
+		};
+	}, [onAskSelection]);
+
 	return (
 		<LibraryImageClickContext.Provider value={onImageClick}>
 			<MarkdownDisplayOnlyContext.Provider value={true}>
-				<div className="prose-sm max-w-none break-words text-sm leading-relaxed" data-lhzh-skip="" data-library-content="">
+				<div ref={containerRef} className="prose-sm max-w-none break-words text-sm leading-relaxed" data-lhzh-skip="" data-library-content="">
 					<ToolContentResponse
 						key={text}
 						mode="static"
@@ -92,6 +133,33 @@ export function LibraryMarkdown({
 						{text}
 					</ToolContentResponse>
 				</div>
+				{selectedText && onAskSelection && (
+					<div className="fixed bottom-5 right-5 z-40 flex items-center gap-1 rounded-full border border-border bg-background/95 p-1 shadow-lg backdrop-blur">
+						<button
+							type="button"
+							onClick={() => {
+								const q = selectedText;
+								setSelectedText("");
+								window.getSelection()?.removeAllRanges();
+								onAskSelection(q);
+							}}
+							className="inline-flex items-center gap-1.5 rounded-full bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90"
+						>
+							<SparklesIcon className="size-3.5" /> 问 AI 导师
+						</button>
+						<button
+							type="button"
+							onClick={() => {
+								setSelectedText("");
+								window.getSelection()?.removeAllRanges();
+							}}
+							aria-label="清除选中"
+							className="rounded-full p-1 text-muted-foreground hover:text-foreground"
+						>
+							<XIcon className="size-3.5" />
+						</button>
+					</div>
+				)}
 			</MarkdownDisplayOnlyContext.Provider>
 		</LibraryImageClickContext.Provider>
 	);

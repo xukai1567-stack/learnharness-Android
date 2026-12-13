@@ -112,4 +112,27 @@ describe("Exams: countdown, calendar, course linking & encrypted backup", () => 
 			await fsp.rm(dirB, { recursive: true, force: true });
 		}
 	});
+
+	it("parses extracted exam JSON with date/time-range normalization, course auto-matching, and deduplication", async () => {
+		const { parseExtractedExamsJson, isValidExamTime, splitExamTimeRange, formatExamTimeRange } = await import("../src/core/exams");
+		assert.equal(isValidExamTime("09:00"), true);
+		assert.equal(isValidExamTime("09:00-11:00"), true);
+		assert.deepEqual(splitExamTimeRange("09:00-11:00"), { start: "09:00", end: "11:00" });
+		assert.equal(formatExamTimeRange("09:00", "11:00"), "09:00-11:00");
+
+		const raw = "```json\n{\"exams\":[{\"title\":\"高等数学期末考试\",\"date\":\"2026/6/15\",\"time\":\"9:00 ~ 11:00\",\"location\":\"A302\",\"course\":\"高等数学\"},{\"title\":\"高等数学期末考试\",\"date\":\"2026-06-15\"},{\"title\":\"线性代数期中\",\"date\":\"2026.5.4\",\"time\":\"14:00至16:00\"}]}\n```";
+		const parsed = parseExtractedExamsJson(raw, [{ id: "c1", name: "高等数学" }]);
+		assert.equal(parsed.length, 2);
+		assert.deepEqual(parsed[0], {
+			title: "高等数学期末考试",
+			date: "2026-06-15",
+			time: "09:00-11:00",
+			location: "A302",
+			courseId: "c1",
+			courseName: "高等数学",
+		});
+		assert.equal(parsed[1]?.date, "2026-05-04");
+		assert.equal(parsed[1]?.time, "14:00-16:00");
+		assert.equal(parsed[1]?.courseId, null);
+	});
 });

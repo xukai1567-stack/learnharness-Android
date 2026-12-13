@@ -33,7 +33,7 @@ export interface ExamsFile {
 }
 
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)(?:-([01]\d|2[0-3]):([0-5]\d))?$/;
 
 export function isValidExamDate(date: string): boolean {
 	const m = DATE_RE.exec(date);
@@ -48,6 +48,22 @@ export function isValidExamDate(date: string): boolean {
 
 export function isValidExamTime(time: string): boolean {
 	return TIME_RE.test(time);
+}
+
+export function splitExamTimeRange(time?: string): { start: string; end: string } {
+	if (!time) return { start: "", end: "" };
+	const m = TIME_RE.exec(time.trim());
+	if (!m) return { start: "", end: "" };
+	const start = `${m[1]}:${m[2]}`;
+	const end = m[3] && m[4] ? `${m[3]}:${m[4]}` : "";
+	return { start, end };
+}
+
+export function formatExamTimeRange(start: string, end: string): string {
+	const s = start.trim();
+	const e = end.trim();
+	if (!s) return "";
+	return e ? `${s}-${e}` : s;
 }
 
 export function clampExamReminderDays(value: unknown): number {
@@ -201,4 +217,142 @@ export function buildMonthCalendarGrid(year: number, monthIndex0: number): Calen
 		});
 	}
 	return cells;
+}
+
+export interface ExtractedExamDraft {
+	title: string;
+	date: string;
+	time?: string;
+	location?: string;
+	notes?: string;
+	courseId?: string | null;
+	courseName?: string;
+}
+
+function normalizeExamDate(raw: unknown): string {
+	if (typeof raw !== "string") return "";
+	const m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(raw.trim());
+	if (!m) return "";
+	const candidate = `${m[1]}-${m[2]!.padStart(2, "0")}-${m[3]!.padStart(2, "0")}`;
+	return isValidExamDate(candidate) ? candidate : "";
+}
+
+function normalizeExamTime(raw: unknown): string {
+	if (typeof raw !== "string") return "";
+	const rangeMatch = /^(\d{1,2}):(\d{2})\s*(?:-|~|～|—|–|至|到)\s*(\d{1,2}):(\d{2})/.exec(raw.trim());
+	if (rangeMatch) {
+		const sh = Number(rangeMatch[1]);
+		const sm = Number(rangeMatch[2]);
+		const eh = Number(rangeMatch[3]);
+		const em = Number(rangeMatch[4]);
+		if (sh >= 0 && sh <= 23 && sm >= 0 && sm <= 59 && eh >= 0 && eh <= 23 && em >= 0 && em <= 59) {
+			return `${String(sh).padStart(2, "0")}:${String(sm).padStart(2, "0")}-${String(eh).padStart(2, "0")}:${String(em).padStart(2, "0")}`;
+		}
+	}
+	const m = /^(\d{1,2}):(\d{2})/.exec(raw.trim());
+	if (!m) return "";
+	const hh = Number(m[1]);
+	const mm = Number(m[2]);
+	if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return "";
+	return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+function matchCourseForExam(
+	hint: string,
+	title: string,
+	courses: ReadonlyArray<{ id: string; name: string }>,
+): { id: string; name: string } | null {
+	if (courses.length === 0) return null;
+	const cleanHint = hint.trim().toLowerCase();
+	const cleanTitle = title.trim().toLowerCase();
+
+	if (cleanHint) {
+		const exact = courses.find((c) => c.name.trim().toLowerCase() === cleanHint);
+		if (exact) return exact;
+	}
+	for (const c of courses) {
+		const cn = c.name.trim().toLowerCase();
+		if (cn.length >= 2 && (cleanHint.includes(cn) || cleanTitle.includes(cn))) {
+			return c;
+		}
+	}
+	return null;
+}
+
+export function parseExtractedExamsJson(
+	rawText: string,
+	courses: ReadonlyArray<{ id: string; name: string }> = [],
+): ExtractedExamDraft[] {
+	if (typeof rawText !== "string" || !rawText.trim()) return [];
+	let cleaned = rawText.trim();
+	const fenceMatch = /^```(?:json)?\s*\n?([\s\S]*?)\n?```\s*$/i.exec(cleaned);
+	if (fenceMatch) {
+		cleaned = fenceMatch[1]!.trim();
+	} else {
+		const objStart = cleaned.indexOf("{");
+		const arrStart = cleaned.indexOf("[");
+		if (arrStart >= 0 && (objStart < 0 || arrStart < objStart)) {
+			const arrEnd = cleaned.lastIndexOf("]");
+			if (arrEnd > arrStart) cleaned = cleaned.slice(arrStart, arrEnd + 1);
+		} else if (objStart >= 0) {
+			const objEnd = cleaned.lastIndexOf("}");
+			if (objEnd > objStart) cleaned = cleaned.slice(objStart, objEnd + 1);
+		}
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(cleaned);
+	} catch {
+		return [];
+	}
+
+	const rawList: unknown[] = Array.isArray(parsed)
+		? parsed
+		: parsed && typeof parsed === "object" && Array.isArray((parsed as { exams?: unknown }).exams)
+			? (parsed as { exams: unknown[] }).exams
+			: [];
+
+	const seen = new Set<string>();
+	const out: ExtractedExamDraft[] = [];
+
+	for (const item of rawList) {
+		if (!item || typeof item !== "object") continue;
+		const rec = item as {
+			title?: unknown;
+			name?: unknown;
+			date?: unknown;
+			time?: unknown;
+			location?: unknown;
+			notes?: unknown;
+			course?: unknown;
+		};
+		const rawTitle = typeof rec.title === "string" ? rec.title : typeof rec.name === "string" ? rec.name : "";
+		const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, 120);
+		if (!title) continue;
+
+		const date = normalizeExamDate(rec.date);
+		const dedupKey = `${title.toLowerCase()}::${date}`;
+		if (seen.has(dedupKey)) continue;
+		seen.add(dedupKey);
+
+		const time = normalizeExamTime(rec.time);
+		const location = typeof rec.location === "string" ? rec.location.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+		const notes = typeof rec.notes === "string" ? rec.notes.replace(/\s+/g, " ").trim().slice(0, 300) : "";
+		const courseHint = typeof rec.course === "string" ? rec.course : "";
+		const matched = matchCourseForExam(courseHint, title, courses);
+
+		out.push({
+			title,
+			date,
+			...(time ? { time } : {}),
+			...(location ? { location } : {}),
+			...(notes ? { notes } : {}),
+			courseId: matched ? matched.id : null,
+			...(matched ? { courseName: matched.name } : {}),
+		});
+		if (out.length >= 60) break;
+	}
+
+	return out;
 }

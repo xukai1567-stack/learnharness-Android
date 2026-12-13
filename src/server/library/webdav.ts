@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { LIBRARY_DIR } from "../../../config.ts";
-import type { DocumentParseStatus } from "../../core/index.ts";
+import { LIBRARY_DIR, PATHS } from "../../../config.ts";
+import { parseExamsFile, type DocumentParseStatus, type ExamRecord } from "../../core/index.ts";
 import { readWebDavAuth, writeWebDavAuth, type WebDavAuth } from "../../store/auth.ts";
 export { readWebDavAuth, writeWebDavAuth };
+import { readExams } from "../../store/exams.ts";
 import { exportDocumentBundle, importDocumentBundle } from "./bundle.ts";
 import type { LibraryManager } from "./manager.ts";
 
@@ -42,8 +43,84 @@ export interface WebDavSyncReport {
 	pushed: number;
 	pulled: number;
 	skipped: number;
+	examsSynced?: number;
+	zhCacheSynced?: number;
 	errors: string[];
 	syncedAt: string;
+}
+
+export interface ZhCacheEntry {
+	zh: string;
+	model: string;
+	updatedAt: string;
+}
+
+export function mergeExamRecords(
+	local: ExamRecord[],
+	remote: ExamRecord[],
+): { merged: ExamRecord[]; changedLocal: boolean; changedRemote: boolean } {
+	const localById = new Map(local.map((e) => [e.id, e]));
+	const remoteById = new Map(remote.map((e) => [e.id, e]));
+	const allIds = new Set([...localById.keys(), ...remoteById.keys()]);
+	const merged: ExamRecord[] = [];
+	let changedLocal = false;
+	let changedRemote = false;
+
+	for (const id of allIds) {
+		const l = localById.get(id);
+		const r = remoteById.get(id);
+		if (l && !r) {
+			merged.push(l);
+			changedRemote = true;
+		} else if (!l && r) {
+			merged.push(r);
+			changedLocal = true;
+		} else if (l && r) {
+			if (r.updatedAt > l.updatedAt) {
+				merged.push(r);
+				changedLocal = true;
+			} else if (l.updatedAt > r.updatedAt) {
+				merged.push(l);
+				changedRemote = true;
+			} else {
+				merged.push(l);
+			}
+		}
+	}
+	return { merged, changedLocal, changedRemote };
+}
+
+export function mergeZhCacheEntries(
+	local: Record<string, ZhCacheEntry>,
+	remote: Record<string, ZhCacheEntry>,
+): { merged: Record<string, ZhCacheEntry>; changedLocal: boolean; changedRemote: boolean } {
+	const allKeys = new Set([...Object.keys(local), ...Object.keys(remote)]);
+	const merged: Record<string, ZhCacheEntry> = {};
+	let changedLocal = false;
+	let changedRemote = false;
+
+	for (const key of allKeys) {
+		const l = local[key];
+		const r = remote[key];
+		if (l && !r) {
+			merged[key] = l;
+			changedRemote = true;
+		} else if (!l && r) {
+			merged[key] = r;
+			changedLocal = true;
+		} else if (l && r) {
+			if (r.updatedAt > l.updatedAt) {
+				merged[key] = r;
+				changedLocal = true;
+			} else if (l.updatedAt > r.updatedAt) {
+				merged[key] = l;
+				changedRemote = true;
+			} else {
+				merged[key] = l;
+			}
+		}
+	}
+	return { merged, changedLocal, changedRemote };
 }
 
 export function normalizeWebDavBaseUrl(raw: string): string {
@@ -176,8 +253,10 @@ export async function syncLibraryWithWebDav(
 		settingsOverride?: Partial<WebDavSyncSettings>;
 		authOverride?: WebDavAuth;
 		fetchImpl?: typeof fetch;
+		dataDir?: string;
 	},
 ): Promise<WebDavSyncReport> {
+	const dataDir = opts?.dataDir ?? PATHS.data;
 	const saved = readWebDavSyncSettings(mgr.rootDir);
 	const settings: WebDavSyncSettings = { ...saved, ...opts?.settingsOverride };
 	const baseUrl = normalizeWebDavBaseUrl(settings.baseUrl);
@@ -303,6 +382,118 @@ export async function syncLibraryWithWebDav(
 	}
 
 	const syncedAt = new Date().toISOString();
+	let examsSynced: number | undefined;
+	let zhCacheSynced: number | undefined;
+
+	// 3. Sync Exams & zh-cn-ui model cache under <remotePath>/meta/
+	try {
+		await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta"), { method: "MKCOL", headers });
+	} catch {
+		// Ignore MKCOL errors; individual PUTs will report if server blocks writes.
+	}
+
+	// 3a. Exams
+	try {
+		const localExams = readExams(dataDir);
+		let remoteExams: ExamRecord[] = [];
+		let remoteFound = false;
+		if (direction === "both" || direction === "pull") {
+			const exRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta/exams.json"), {
+				method: "GET",
+				headers,
+			});
+			if (exRes.ok) {
+				remoteFound = true;
+				try {
+					remoteExams = parseExamsFile(await exRes.json()).exams;
+				} catch {
+					remoteExams = [];
+				}
+			}
+		}
+		const { merged, changedLocal, changedRemote } = mergeExamRecords(localExams, remoteExams);
+		if (changedLocal && (direction === "both" || direction === "pull")) {
+			const exFile = path.join(dataDir, "exams.json");
+			await fsp.mkdir(path.dirname(exFile), { recursive: true });
+			const tmpEx = `${exFile}.tmp-${process.pid}-${Date.now()}`;
+			await fsp.writeFile(tmpEx, JSON.stringify({ version: 1, exams: merged }, null, 2) + "\n", "utf8");
+			await fsp.rename(tmpEx, exFile);
+		}
+		if ((direction === "both" || direction === "push") && merged.length > 0 && (!remoteFound || changedRemote)) {
+			const putEx = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta/exams.json"), {
+				method: "PUT",
+				headers: { ...headers, "Content-Type": "application/json" },
+				body: JSON.stringify({ version: 1, exams: merged }, null, 2),
+			});
+			if (!putEx.ok) errors.push(`同步考试日程失败: HTTP ${putEx.status}`);
+		}
+		examsSynced = merged.length;
+	} catch (err) {
+		errors.push(`同步考试日程失败: ${err instanceof Error ? err.message : String(err)}`);
+	}
+
+	// 3b. zh-cn-ui model cache
+	try {
+		const cacheFile = path.join(dataDir, "plugins", "zh-cn-ui", "data", "model-cache.json");
+		const readLocalCache = (): Record<string, ZhCacheEntry> => {
+			try {
+				if (!fs.existsSync(cacheFile)) return {};
+				const raw = JSON.parse(fs.readFileSync(cacheFile, "utf8")) as { entries?: Record<string, unknown> };
+				const out: Record<string, ZhCacheEntry> = {};
+				for (const [k, v] of Object.entries(raw?.entries ?? {})) {
+					if (v && typeof v === "object" && typeof (v as ZhCacheEntry).zh === "string") {
+						const rec = v as ZhCacheEntry;
+						out[k] = { zh: rec.zh, model: rec.model || "", updatedAt: rec.updatedAt || "" };
+					}
+				}
+				return out;
+			} catch {
+				return {};
+			}
+		};
+		const localCache = readLocalCache();
+		let remoteCache: Record<string, ZhCacheEntry> = {};
+		let remoteFound = false;
+		if (direction === "both" || direction === "pull") {
+			const cRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta/zh-cn-ui-cache.json"), {
+				method: "GET",
+				headers,
+			});
+			if (cRes.ok) {
+				remoteFound = true;
+				try {
+					const raw = (await cRes.json()) as { entries?: Record<string, unknown> };
+					for (const [k, v] of Object.entries(raw?.entries ?? {})) {
+						if (v && typeof v === "object" && typeof (v as ZhCacheEntry).zh === "string") {
+							const rec = v as ZhCacheEntry;
+							remoteCache[k] = { zh: rec.zh, model: rec.model || "", updatedAt: rec.updatedAt || "" };
+						}
+					}
+				} catch {
+					remoteCache = {};
+				}
+			}
+		}
+		const { merged, changedLocal, changedRemote } = mergeZhCacheEntries(localCache, remoteCache);
+		if (changedLocal && (direction === "both" || direction === "pull")) {
+			await fsp.mkdir(path.dirname(cacheFile), { recursive: true });
+			const tmp = `${cacheFile}.tmp-${process.pid}-${Date.now()}`;
+			await fsp.writeFile(tmp, JSON.stringify({ version: 1, entries: merged }, null, 2) + "\n", "utf8");
+			await fsp.rename(tmp, cacheFile);
+		}
+		if ((direction === "both" || direction === "push") && Object.keys(merged).length > 0 && (!remoteFound || changedRemote)) {
+			const putCache = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta/zh-cn-ui-cache.json"), {
+				method: "PUT",
+				headers: { ...headers, "Content-Type": "application/json" },
+				body: JSON.stringify({ version: 1, entries: merged }, null, 2),
+			});
+			if (!putCache.ok) errors.push(`同步汉化缓存失败: HTTP ${putCache.status}`);
+		}
+		zhCacheSynced = Object.keys(merged).length;
+	} catch (err) {
+		errors.push(`同步汉化缓存失败: ${err instanceof Error ? err.message : String(err)}`);
+	}
+
 	await writeWebDavSyncSettings({ lastSyncAt: syncedAt }, mgr.rootDir);
-	return { pushed, pulled, skipped, errors, syncedAt };
+	return { pushed, pulled, skipped, examsSynced, zhCacheSynced, errors, syncedAt };
 }

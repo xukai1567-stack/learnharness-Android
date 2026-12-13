@@ -150,4 +150,70 @@ describe("Library v15: .lhdoc.zip bundles & WebDAV incremental sync", () => {
 			await fsp.rm(dirB, { recursive: true, force: true });
 		}
 	});
+
+	it("syncs exams and zh-cn-ui model cache bidirectionally via WebDAV", async () => {
+		const { createExam, readExams } = await import("../src/store/exams");
+		const dirA = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-dav-meta-a-"));
+		const dirB = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-dav-meta-b-"));
+		const mgrA = new LibraryManager({ rootDir: path.join(dirA, "lib") });
+		const mgrB = new LibraryManager({ rootDir: path.join(dirB, "lib") });
+		const remote = new Map<string, Buffer>();
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method ?? "GET").toUpperCase();
+			if (method === "MKCOL") return new Response("", { status: 201 });
+			if (method === "GET") {
+				const buf = remote.get(url);
+				return buf ? new Response(new Uint8Array(buf), { status: 200 }) : new Response("Not Found", { status: 404 });
+			}
+			if (method === "PUT") {
+				const body = init?.body;
+				const buf = typeof body === "string" ? Buffer.from(body, "utf8") : Buffer.from(body as Uint8Array);
+				remote.set(url, buf);
+				return new Response("", { status: 201 });
+			}
+			return new Response("Method Not Allowed", { status: 405 });
+		};
+
+		try {
+			createExam({ title: "微积分期末", date: "2026-06-20" }, dirA);
+			const cacheA = path.join(dirA, "plugins", "zh-cn-ui", "data", "model-cache.json");
+			await fsp.mkdir(path.dirname(cacheA), { recursive: true });
+			await fsp.writeFile(cacheA, JSON.stringify({
+				version: 1,
+				entries: { "Exam Schedule": { zh: "考试日程", model: "gpt-4o-mini", updatedAt: "2026-12-13T10:00:00.000Z" } },
+			}));
+
+			const repA = await syncLibraryWithWebDav(mgrA, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirA,
+			});
+			assert.equal(repA.examsSynced, 1);
+			assert.equal(repA.zhCacheSynced, 1);
+
+			const repB = await syncLibraryWithWebDav(mgrB, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirB,
+			});
+			assert.equal(repB.examsSynced, 1);
+			assert.equal(repB.zhCacheSynced, 1);
+			assert.equal(readExams(dirB)[0]?.title, "微积分期末");
+			const cacheB = JSON.parse(await fsp.readFile(path.join(dirB, "plugins", "zh-cn-ui", "data", "model-cache.json"), "utf8")) as {
+				entries: Record<string, { zh: string }>;
+			};
+			assert.equal(cacheB.entries["Exam Schedule"]?.zh, "考试日程");
+		} finally {
+			mgrA.store.close();
+			mgrB.store.close();
+			await fsp.rm(dirA, { recursive: true, force: true });
+			await fsp.rm(dirB, { recursive: true, force: true });
+		}
+	});
 });

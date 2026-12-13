@@ -21,7 +21,52 @@ export async function POST(request: Request) {
 			location?: string;
 			notes?: string;
 			reminderDays?: number;
+			exams?: Array<{
+				title?: string;
+				date?: string;
+				time?: string;
+				courseId?: string | null;
+				location?: string;
+				notes?: string;
+				reminderDays?: number;
+			}>;
 		};
+
+		if (Array.isArray(body.exams)) {
+			const existingKeys = new Set(
+				readExams().map((e) => `${e.title.trim().toLowerCase()}::${e.date}`),
+			);
+			const created = [];
+			const skipped: Array<{ title: string; date: string; reason: string }> = [];
+			const store = getLibraryManager().store;
+
+			for (const item of body.exams.slice(0, 60)) {
+				const title = typeof item?.title === "string" ? item.title.replace(/\s+/g, " ").trim() : "";
+				const date = typeof item?.date === "string" ? item.date.trim() : "";
+				if (!title || !date) continue;
+				const key = `${title.toLowerCase()}::${date}`;
+				if (existingKeys.has(key)) {
+					skipped.push({ title, date, reason: "已存在" });
+					continue;
+				}
+				const cid = item.courseId ? String(item.courseId).trim() : null;
+				const course = cid ? store.getCourse(cid) : null;
+				const exam = createExam({
+					title,
+					date,
+					...(item.time ? { time: String(item.time) } : {}),
+					courseId: course ? course.id : null,
+					...(course ? { courseName: course.name } : {}),
+					...(item.location ? { location: String(item.location) } : {}),
+					...(item.notes ? { notes: String(item.notes) } : {}),
+					...(item.reminderDays !== undefined ? { reminderDays: Number(item.reminderDays) } : {}),
+				});
+				existingKeys.add(key);
+				created.push(exam);
+			}
+
+			return NextResponse.json({ created, skipped }, { status: 201, headers: NO_STORE });
+		}
 
 		const courseId = body.courseId ? String(body.courseId).trim() : null;
 		const course = courseId ? getLibraryManager().store.getCourse(courseId) : null;

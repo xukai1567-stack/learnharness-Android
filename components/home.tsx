@@ -105,6 +105,26 @@ export function Home({
 	const [mode, setMode] = useState<"teach" | "practice">("teach");
 	const [practiceProps, setPracticeProps] = useState<{ id: string; name: string; statement: string }[]>([]);
 	const [chainSelectOpen, setChainSelectOpen] = useState(false);
+
+	useEffect(() => {
+		if (typeof window === "undefined") return;
+		const qs = new URLSearchParams(window.location.search);
+		const prefillTopic = qs.get("topic")?.trim();
+		const prefillMode = qs.get("mode")?.trim();
+		let changed = false;
+		if (prefillTopic && !topicRef.current) {
+			topicRef.current = prefillTopic;
+			setTopic(prefillTopic);
+			changed = true;
+		}
+		if (prefillMode === "practice" || prefillMode === "teach") {
+			setMode(prefillMode);
+			changed = true;
+		}
+		if (changed) {
+			window.history.replaceState(null, "", "/");
+		}
+	}, []);
 	// The chain table is CONTROLLED off this id set (the lifted pick).
 	const pickedIds = useMemo(() => new Set(practiceProps.map((p) => p.id)), [practiceProps]);
 

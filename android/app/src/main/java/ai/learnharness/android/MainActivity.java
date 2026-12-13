@@ -28,6 +28,7 @@ public class MainActivity extends Activity {
     private static final String TAG = "LearnHarness";
     static final String EXTRA_OPEN_OPS = "ai.learnharness.android.OPEN_OPS";
     private WebView web;
+    private LinearLayout splashContainer;
     private TextView status;
     private TextView opsHandle;
     private FrameLayout root;
@@ -65,12 +66,33 @@ public class MainActivity extends Activity {
             return insets;
         });
         setContentView(root);
+        splashContainer = new LinearLayout(this);
+        splashContainer.setOrientation(LinearLayout.VERTICAL);
+        splashContainer.setGravity(Gravity.CENTER);
+        splashContainer.setPadding(64, 64, 64, 64);
+
+        TextView brandTitle = new TextView(this);
+        brandTitle.setText("LearnHarness");
+        brandTitle.setTextColor(Color.rgb(245, 245, 245));
+        brandTitle.setTextSize(22);
+        brandTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        brandTitle.setGravity(Gravity.CENTER);
+        splashContainer.addView(brandTitle);
+
+        android.widget.ProgressBar spinner = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyle);
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(-2, -2);
+        spinLp.topMargin = 36;
+        spinLp.bottomMargin = 28;
+        splashContainer.addView(spinner, spinLp);
+
         status = new TextView(this);
         status.setText("正在启动 LearnHarness…\n\n首次启动会解压本地运行环境。");
-        status.setTextColor(Color.rgb(230, 230, 230));
+        status.setTextColor(Color.rgb(163, 163, 163));
+        status.setTextSize(13);
         status.setGravity(Gravity.CENTER);
-        status.setPadding(48, 48, 48, 48);
-        root.addView(status, new FrameLayout.LayoutParams(-1, -1));
+        splashContainer.addView(status);
+
+        root.addView(splashContainer, new FrameLayout.LayoutParams(-1, -1));
         attachOpsHandle();
         registerOpsShortcut();
         requestNotificationPermissionIfNeeded();
@@ -275,7 +297,7 @@ public class MainActivity extends Activity {
         } else if (RuntimeService.ready && !loaded) {
             loaded = true;
             openApp();
-        } else handler.postDelayed(this::awaitRuntime, 250);
+        } else handler.postDelayed(this::awaitRuntime, 100);
     }
 
     private boolean local(Uri uri) {
@@ -313,7 +335,7 @@ public class MainActivity extends Activity {
             }
             @Override public void onPageFinished(WebView view, String url) {
                 if (!local(Uri.parse(url))) return;
-                status.setVisibility(View.GONE);
+                if (splashContainer != null) splashContainer.setVisibility(View.GONE);
                 if (opsHandle != null) opsHandle.bringToFront();
                 // The message port is delivered only to the app's main frame, never demo iframes.
                 if (exportPort != null) exportPort.close();
@@ -595,7 +617,7 @@ public class MainActivity extends Activity {
         if (web != null) { root.removeView(web); web.destroy(); web = null; }
         loaded = false;
         status.setText("LearnHarness 正在恢复页面…");
-        status.setVisibility(View.VISIBLE);
+        if (splashContainer != null) splashContainer.setVisibility(View.VISIBLE);
         if (!RuntimeService.ready) startForegroundService(new Intent(this, RuntimeService.class));
         handler.removeCallbacksAndMessages(null);
         handler.post(this::awaitRuntime);

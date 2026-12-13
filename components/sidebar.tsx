@@ -200,6 +200,40 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 		return () => window.removeEventListener(event, onToggle);
 	}, [toggle]);
 
+	useEffect(() => {
+		if (!narrow) return;
+		let startX = 0;
+		let startY = 0;
+		let startTime = 0;
+		const onTouchStart = (e: TouchEvent) => {
+			if (e.touches.length !== 1) return;
+			const t = e.touches[0]!;
+			startX = t.clientX;
+			startY = t.clientY;
+			startTime = Date.now();
+		};
+		const onTouchEnd = (e: TouchEvent) => {
+			if (!startTime || e.changedTouches.length !== 1) return;
+			const t = e.changedTouches[0]!;
+			const dx = t.clientX - startX;
+			const dy = t.clientY - startY;
+			const dt = Date.now() - startTime;
+			startTime = 0;
+			if (dt > 600 || Math.abs(dy) > 48 || Math.abs(dx) < 56) return;
+			if (!open && startX <= 28 && dx >= 56) {
+				setOpen(true);
+			} else if (open && dx <= -56) {
+				setOpen(false);
+			}
+		};
+		window.addEventListener("touchstart", onTouchStart, { passive: true });
+		window.addEventListener("touchend", onTouchEnd, { passive: true });
+		return () => {
+			window.removeEventListener("touchstart", onTouchStart);
+			window.removeEventListener("touchend", onTouchEnd);
+		};
+	}, [narrow, open]);
+
 	return (
 		<SidebarContext.Provider value={{ open: open && !narrow, toggle }}>
 			{/* transitions gated on mount: no slide-in flash on page load */}

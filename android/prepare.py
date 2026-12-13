@@ -128,6 +128,31 @@ def is_host_native_binary(file: Path) -> bool:
         return False
 
 
+def prune_standalone_for_android(standalone: Path) -> None:
+    """Remove repo/build-only files swept in by Next.js tracing to shrink assets/server.zip."""
+    pruned_bytes = 0
+    for rel_dir in ("docs", "tests", "build", "src", "components", "app", "e2e", "electron", ".github"):
+        target = standalone / rel_dir
+        if target.is_dir():
+            for f in target.rglob("*"):
+                if f.is_file() and not f.is_symlink():
+                    pruned_bytes += f.stat().st_size
+            shutil.rmtree(target, ignore_errors=True)
+    for rel_file in ("tsconfig.tsbuildinfo", "package-lock.json"):
+        target = standalone / rel_file
+        if target.is_file():
+            pruned_bytes += target.stat().st_size
+            target.unlink()
+    next_dir = standalone / ".next"
+    if next_dir.is_dir():
+        for map_file in next_dir.rglob("*.map"):
+            if map_file.is_file():
+                pruned_bytes += map_file.stat().st_size
+                map_file.unlink()
+    if pruned_bytes > 0:
+        print(f"Pruned {pruned_bytes / 1048576:.2f} MiB of non-runtime payload from standalone")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reuse-native", action="store_true", help="Reuse existing jniLibs/arm64-v8a and cert/notices from the previous build")
@@ -252,6 +277,8 @@ def main():
         shutil.rmtree(builtin_dst)
     if builtin_src.is_dir():
         shutil.copytree(builtin_src, builtin_dst)
+    prune_standalone_for_android(standalone)
+
     links = {}
     for file in standalone.rglob("*"):
         if file.is_symlink():

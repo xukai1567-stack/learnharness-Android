@@ -110,6 +110,8 @@ export class Translator {
 		this.pluginLocales = new Map();
 		this.modelCache = new Map();
 		this.onMiss = null;
+		this.pendingMutations = [];
+		this.rafId = 0;
 		this.observer = new MutationObserver((records) => this.onMutations(records));
 		this.titleOrig = null;
 		this.titleApplied = null;
@@ -177,6 +179,11 @@ export class Translator {
 		if (!this.on) return;
 		this.on = false;
 		this.observer.disconnect();
+		if (this.rafId && typeof cancelAnimationFrame === "function") {
+			cancelAnimationFrame(this.rafId);
+		}
+		this.rafId = 0;
+		this.pendingMutations = [];
 		for (const [node, rec] of this.texts) if (node.data === rec.applied) node.data = rec.orig;
 		for (const [el, map] of this.attrs) for (const [a, rec] of map) if (el.getAttribute(a) === rec.applied) el.setAttribute(a, rec.orig);
 		this.texts.clear();
@@ -221,6 +228,33 @@ export class Translator {
 	}
 
 	onMutations(records) {
+		for (const r of records) {
+			const t = r.target;
+			if (t) {
+				const el = t.nodeType === 1 ? t : t.parentElement;
+				if (el && typeof el.closest === "function" && el.closest("[data-chat-content],[data-library-content],[data-lhzh-skip]")) {
+					continue;
+				}
+			}
+			this.pendingMutations.push(r);
+		}
+		if (this.pendingMutations.length === 0) return;
+		if (typeof requestAnimationFrame === "function") {
+			if (!this.rafId) {
+				this.rafId = requestAnimationFrame(() => {
+					this.rafId = 0;
+					this.flushMutations();
+				});
+			}
+		} else {
+			this.flushMutations();
+		}
+	}
+
+	flushMutations() {
+		if (this.pendingMutations.length === 0) return;
+		const records = this.pendingMutations;
+		this.pendingMutations = [];
 		const parents = new Set();
 		for (const r of records) {
 			if (r.type === "characterData") {

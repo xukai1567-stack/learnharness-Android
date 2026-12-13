@@ -41,6 +41,7 @@ import { LibraryMarkdown } from "./library-markdown";
 import { PdfPageCompare } from "./pdf-page-compare";
 import { StorageDialog } from "./storage-dialog";
 import { SyncDialog } from "./sync-dialog";
+import { CourseImportModal } from "./course-import-modal";
 import {
 	DEFAULT_LIBRARY_PARSER_SETTINGS,
 	findChapterIndexForPage,
@@ -206,6 +207,9 @@ export function LibraryView() {
 	const [detailWide, setDetailWide] = useState(false);
 	const [storageOpen, setStorageOpen] = useState(false);
 	const [syncOpen, setSyncOpen] = useState(false);
+	const [courseImportOpen, setCourseImportOpen] = useState(false);
+	const [renamingDoc, setRenamingDoc] = useState<{ id: string; title: string } | null>(null);
+	const [renamingBusy, setRenamingBusy] = useState(false);
 
 	const [searchQuery, setSearchQuery] = useState("");
 	const [searchHits, setSearchHits] = useState<LibrarySearchHit[] | null>(null);
@@ -393,7 +397,8 @@ export function LibraryView() {
 		update();
 		const obs = new ResizeObserver(update);
 		obs.observe(el);
-		return () => obs.disconnect();
+
+	return () => obs.disconnect();
 	}, [activeDocId]);
 
 	useEffect(() => {
@@ -404,18 +409,65 @@ export function LibraryView() {
 			}
 		};
 		document.addEventListener("pointerdown", onDown);
-		return () => document.removeEventListener("pointerdown", onDown);
+
+	return () => document.removeEventListener("pointerdown", onDown);
 	}, [moreMenuOpen]);
 
-	// Poll every 2s while parse jobs are active.
+	// Poll every 2s while parse jobs are active (pauses when tab/app is hidden).
 	useEffect(() => {
 		if (!hasActiveJobs) return;
-		const timer = setInterval(() => {
+		const tick = () => {
+			if (typeof document !== "undefined" && document.hidden) return;
 			void fetchLibrary();
 			if (activeDocId) void fetchDocDetail(activeDocId);
-		}, 2000);
-		return () => clearInterval(timer);
-	}, [hasActiveJobs, fetchLibrary, fetchDocDetail, activeDocId]);
+		};
+		const timer = setInterval(tick, 2000);
+		const onVis = () => {
+			if (!document.hidden) tick();
+		};
+		document.addEventListener("visibilitychange", onVis);
+		return () => {
+			clearInterval(timer);
+			document.removeEventListener("visibilitychange", onVis);
+		};
+	}, [hasActiveJobs, activeDocId, fetchLibrary, fetchDocDetail]);
+
+	useEffect(() => {
+		if (!activeDocId) return;
+		if (pendingJumpRef.current?.docId === activeDocId) return;
+		try {
+			const raw = localStorage.getItem("lh:library:reading-pos");
+			if (!raw) return;
+			const map = JSON.parse(raw) as Record<string, { chapterIdx?: number; chunkIdx?: number }>;
+			const saved = map[activeDocId];
+			if (!saved) return;
+			if (typeof saved.chapterIdx === "number" && saved.chapterIdx >= 0) {
+				setActiveChapterIdx(saved.chapterIdx);
+			}
+			if (typeof saved.chunkIdx === "number" && saved.chunkIdx >= 0) {
+				setFallbackChunkIdx(saved.chunkIdx);
+			}
+		} catch {
+			// Ignore malformed localStorage.
+		}
+	}, [activeDocId]);
+
+	useEffect(() => {
+		if (!activeDocId) return;
+		try {
+			const raw = localStorage.getItem("lh:library:reading-pos");
+			const map = raw ? (JSON.parse(raw) as Record<string, { chapterIdx: number; chunkIdx: number; updatedAt: number }>) : {};
+			map[activeDocId] = { chapterIdx: activeChapterIdx, chunkIdx: fallbackChunkIdx, updatedAt: Date.now() };
+			const keys = Object.keys(map);
+			if (keys.length > 100) {
+				keys.sort((a, b) => (map[a]?.updatedAt ?? 0) - (map[b]?.updatedAt ?? 0));
+				for (const k of keys.slice(0, keys.length - 100)) delete map[k];
+			}
+			localStorage.setItem("lh:library:reading-pos", JSON.stringify(map));
+		} catch {
+			// Ignore quota errors.
+		}
+	}, [activeDocId, activeChapterIdx, fallbackChunkIdx]);
 
 	// Wire layered Android system Back gesture: Lightbox -> More menu -> Privacy modal -> Mobile jobs -> Full-screen doc preview -> Search hits.
 	useEffect(() => {
@@ -432,7 +484,8 @@ export function LibraryView() {
 			return false;
 		};
 		win.__lhHandleAndroidBack = handler;
-		return () => {
+
+	return () => {
 			if (win.__lhHandleAndroidBack === handler) delete win.__lhHandleAndroidBack;
 		};
 	}, [lightbox, storageOpen, syncOpen, moreMenuOpen, consentBatch, showMobileJobs, activeDocId, searchHits]);
@@ -850,6 +903,29 @@ export function LibraryView() {
 		}
 	};
 
+	const handleRenameDoc = async () => {
+		if (!renamingDoc || !renamingDoc.title.trim() || renamingBusy) return;
+		setRenamingBusy(true);
+		try {
+			const res = await fetch(`/api/library/documents/${encodeURIComponent(renamingDoc.id)}`, {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ title: renamingDoc.title.trim() }),
+			});
+			const data = (await res.json()) as { document?: LibraryDocument; error?: string };
+			if (!res.ok || !data.document) throw new Error(data.error || "重命名失败");
+			const updated = data.document;
+			setDocuments((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+			setDocDetail((prev) => (prev && prev.document.id === updated.id ? { ...prev, document: updated } : prev));
+			setRenamingDoc(null);
+			setNotice({ kind: "ok", text: `已重命名为「${updated.title}」` });
+		} catch (e) {
+			setNotice({ kind: "err", text: e instanceof Error ? e.message : "重命名失败" });
+		} finally {
+			setRenamingBusy(false);
+		}
+	};
+
 	return (
 		<div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
 			{/* Top Header */}
@@ -1136,6 +1212,13 @@ export function LibraryView() {
 						>
 							+ 新建课程
 						</button>
+						<button
+							type="button"
+							onClick={() => setCourseImportOpen(true)}
+							className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-border px-2.5 py-1 text-[11px] text-muted-foreground hover:text-foreground"
+						>
+							<SparklesIcon className="size-3" /> 识图导入
+						</button>
 					</div>
 
 					{availableFolders.length > 0 && (
@@ -1216,7 +1299,8 @@ export function LibraryView() {
 								<div className="mt-2 space-y-1.5 border-t border-border pt-2">
 									{jobs.slice(0, 5).map((j) => {
 										const isActive = ACTIVE_STATES.has(j.state);
-										return (
+
+	return (
 											<div key={j.id} className="flex items-center justify-between gap-2 text-[10px]">
 												<div className="min-w-0 flex-1">
 													<div className="truncate font-medium">{JOB_STATE_LABEL[j.state]} · {j.progress}%</div>
@@ -1373,6 +1457,15 @@ export function LibraryView() {
 							<FolderPlusIcon className="size-3.5" />
 						</Button>
 					</form>
+					<Button
+						type="button"
+						size="sm"
+						variant="outline"
+						onClick={() => setCourseImportOpen(true)}
+						className="mt-2 h-7 w-full justify-center text-[11px]"
+					>
+						<SparklesIcon className="mr-1 size-3" /> 识图批量导入课程
+					</Button>
 
 					{/* Active Job Queue Summary */}
 					{jobs.length > 0 && (
@@ -1384,7 +1477,8 @@ export function LibraryView() {
 							<div className="space-y-1.5">
 								{jobs.slice(0, 6).map((j) => {
 									const isActive = ACTIVE_STATES.has(j.state);
-									return (
+
+	return (
 										<div key={j.id} className="rounded border border-border/70 bg-background p-2 text-[11px]">
 											<div className="flex items-center justify-between gap-1">
 												<span className="font-medium">{JOB_STATE_LABEL[j.state]}</span>
@@ -1552,7 +1646,8 @@ export function LibraryView() {
 									const checked = selectedIds.has(doc.id);
 									const badge = DOC_STATUS_BADGE[doc.parseStatus];
 									const isSelected = activeDocId === doc.id;
-									return (
+
+	return (
 										<div
 											key={doc.id}
 											className={cn(
@@ -1730,6 +1825,16 @@ export function LibraryView() {
 												type="button"
 												onClick={() => {
 													setMoreMenuOpen(false);
+													setRenamingDoc({ id: docDetail.document.id, title: docDetail.document.title });
+												}}
+												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+											>
+												<FileTextIcon className="size-3.5 shrink-0" /> 重命名标题
+											</button>
+											<button
+												type="button"
+												onClick={() => {
+													setMoreMenuOpen(false);
 													setStorageOpen(true);
 												}}
 												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
@@ -1772,7 +1877,8 @@ export function LibraryView() {
 								{ id: "jobs", label: `任务 (${docDetail.jobs.length})`, icon: RefreshCwIcon },
 							] as const).map((t) => {
 								const Icon = t.icon;
-								return (
+
+	return (
 									<button
 										key={t.id}
 										type="button"
@@ -1844,7 +1950,8 @@ export function LibraryView() {
 								const showCompare = canCompare && compareOpen;
 								const splitCompare = showCompare && detailWide;
 
-								return (
+
+	return (
 									<div className="space-y-4">
 										{currentChapter && (
 											<div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/30 px-3 py-2">
@@ -1920,6 +2027,14 @@ export function LibraryView() {
 											<div className="min-w-0">
 												<LibraryMarkdown
 													text={slice}
+													onAskSelection={(selectedText) => {
+														const ch = docDetail.chapters[activeChapterIdx];
+														const loc = ch
+															? `章节「${ch.title}」${ch.pageStart !== null ? `（P.${ch.pageStart}）` : ""}`
+															: "";
+														const prompt = `我在阅读教材《${docDetail.document.title}》${loc ? `的${loc}` : ""}时，对下面这段内容有疑问，请帮我深入讲解：\n\n> ${selectedText}`;
+														router.push(`/?topic=${encodeURIComponent(prompt)}`);
+													}}
 													onImageClick={(src, alt) =>
 														openLightbox({
 															src,
@@ -2046,7 +2161,8 @@ export function LibraryView() {
 														const masteredCount = chNodes.filter((n) => n.progressionState === "mastered").length;
 														const anyLearning = chNodes.some((n) => n.progressionState === "learning");
 														const allMastered = masteredCount === chNodes.length;
-														return (
+
+	return (
 															<span
 																className={cn(
 																	"shrink-0 rounded px-1.5 py-0.5 text-[10px] whitespace-nowrap",
@@ -2106,7 +2222,8 @@ export function LibraryView() {
 												? fig.relPath.slice(parsedPrefix.length)
 												: fig.relPath;
 											const src = `/api/library/documents/${encodeURIComponent(docDetail.document.id)}/assets/${relInsideParsed.split("/").map(encodeURIComponent).join("/")}`;
-											return (
+
+	return (
 												<div key={fig.id} className="flex flex-col rounded-md border border-border bg-muted/20 p-2">
 													<div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
 														<span className="uppercase">{fig.kind}</span>
@@ -2252,7 +2369,8 @@ export function LibraryView() {
 																? (docDetail.chapters.find((c) => c.id === node.chapterId)?.pageStart ?? null)
 																: null
 														);
-														return (
+
+	return (
 															<li key={`${node.pathId}:${node.nodeId}`} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 px-2.5 py-2">
 																<div className="min-w-0 flex-1">
 																	<div className="flex items-center gap-1.5">
@@ -2627,6 +2745,53 @@ export function LibraryView() {
 				onError={(msg) => setNotice({ kind: "err", text: msg })}
 				onSuccess={(msg) => setNotice({ kind: "ok", text: msg })}
 			/>
+			<CourseImportModal
+				open={courseImportOpen}
+				existingCourseNames={courses.map((c) => c.name)}
+				onClose={() => setCourseImportOpen(false)}
+				onImported={({ createdCount, skippedCount }) => {
+					void fetchLibrary();
+					setNotice({
+						kind: "ok",
+						text: skippedCount > 0
+							? `已导入 ${createdCount} 门课程，跳过 ${skippedCount} 门已存在课程。`
+							: `已成功导入 ${createdCount} 门课程。`,
+					});
+				}}
+			/>
+
+			{renamingDoc && (
+				<div
+					className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+					onClick={() => { if (!renamingBusy) setRenamingDoc(null); }}
+				>
+					<div
+						className="w-full max-w-sm rounded-xl border border-border bg-background p-5 shadow-2xl"
+						onClick={(e) => e.stopPropagation()}
+					>
+						<h3 className="text-sm font-semibold">重命名教材标题</h3>
+						<Input
+							value={renamingDoc.title}
+							onChange={(e) => setRenamingDoc((prev) => (prev ? { ...prev, title: e.target.value } : null))}
+							onKeyDown={(e) => {
+								if (e.key === "Enter") void handleRenameDoc();
+								if (e.key === "Escape" && !renamingBusy) setRenamingDoc(null);
+							}}
+							className="mt-3 h-8 text-xs"
+							autoFocus
+						/>
+						<div className="mt-4 flex justify-end gap-2">
+							<Button type="button" size="sm" variant="ghost" disabled={renamingBusy} onClick={() => setRenamingDoc(null)}>
+								取消
+							</Button>
+							<Button type="button" size="sm" disabled={renamingBusy || !renamingDoc.title.trim()} onClick={() => void handleRenameDoc()}>
+								{renamingBusy ? "保存中…" : "保存"}
+							</Button>
+						</div>
+					</div>
+				</div>
+			)}
+
 			<SyncDialog
 				open={syncOpen}
 				uploadChunked={uploadLargeFileChunked}

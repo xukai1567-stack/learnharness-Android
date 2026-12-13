@@ -156,19 +156,34 @@ function activate(ctx) {
 		return out;
 	};
 
-	const listCatalogModels = async () => {
+	const resolveCatalog = async () => {
 		try {
 			const catalog = await ctx.inference.catalog();
+			const providers = Array.isArray(catalog?.providers) ? catalog.providers : [];
+			const hasKeyPresentFlag = providers.some((p) => p && typeof p.keyPresent === "boolean");
+			const configuredProviders = hasKeyPresentFlag
+				? new Set(providers.filter((p) => p && p.keyPresent === true && typeof p.id === "string").map((p) => p.id))
+				: null;
 			const list = Array.isArray(catalog?.models) ? catalog.models : [];
-			return list
-				.filter((m) => m && typeof m.provider === "string" && typeof m.id === "string")
+			const models = list
+				.filter((m) => m && typeof m.provider === "string" && typeof m.id === "string" && (!configuredProviders || configuredProviders.has(m.provider)))
 				.map((m) => ({
 					provider: m.provider,
 					id: m.id,
 					name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : `${m.provider}/${m.id}`,
 				}));
+			const findInModels = (spec) => {
+				if (!spec || typeof spec.provider !== "string" || typeof spec.id !== "string") return null;
+				return models.find((m) => m.provider === spec.provider && m.id === spec.id) || null;
+			};
+			const defaultModel = findInModels(catalog?.slots?.cheap?.model)
+				|| findInModels(catalog?.defaults?.model)
+				|| findInModels(catalog?.slots?.strong?.model)
+				|| models[0]
+				|| null;
+			return { models, defaultModel };
 		} catch {
-			return [];
+			return { models: [], defaultModel: null };
 		}
 	};
 
@@ -176,13 +191,18 @@ function activate(ctx) {
 		const config = readConfig();
 		const entries = readCache();
 		const pluginLocales = collectPluginLocales(pluginsRootDir);
-		const models = await listCatalogModels();
+		const { models, defaultModel } = await resolveCatalog();
+		const cacheEntries = Object.entries(entries)
+			.map(([key, rec]) => ({ key, zh: rec.zh, model: rec.model || "", updatedAt: rec.updatedAt || "" }))
+			.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 		return {
 			config,
 			cache: flatCache(entries),
-			totalCached: Object.keys(entries).length,
+			cacheEntries,
+			totalCached: cacheEntries.length,
 			pluginLocales,
 			models,
+			defaultModel,
 		};
 	});
 
@@ -234,16 +254,16 @@ function activate(ctx) {
 			return { translations: fromCache, added: 0, totalCached };
 		}
 
-		const models = await listCatalogModels();
+		const { models, defaultModel } = await resolveCatalog();
 		const chosen = config.model
 			&& models.some((m) => m.provider === config.model.provider && m.id === config.model.id)
 			? config.model
-			: models[0]
-				? { provider: models[0].provider, id: models[0].id }
+			: defaultModel
+				? { provider: defaultModel.provider, id: defaultModel.id }
 				: null;
 
 		if (!chosen) {
-			throw new Error("未找到可用的已配置模型，请先在「模型 / API 密钥」中配置至少一个模型。");
+			throw new Error("未找到可用的已配置模型，请先在「设置 → 模型 / API 密钥」中配置至少一个模型。");
 		}
 
 		const systemPrompt = [
@@ -255,7 +275,7 @@ function activate(ctx) {
 
 		const result = await ctx.inference.complete({
 			model: chosen,
-			purpose: "background",
+			purpose: "user",
 			context: {
 				systemPrompt,
 				messages: [
@@ -296,6 +316,24 @@ function activate(ctx) {
 	ctx.handle("i18n.clearCache", () => {
 		writeAtomicJson(cacheFile, { version: 1, entries: {} });
 		return { ok: true, totalCached: 0 };
+	});
+
+	ctx.handle("i18n.updateCacheEntry", (input) => {
+		const body = input && typeof input === "object" ? input : {};
+		const key = typeof body.key === "string" ? body.key.trim() : "";
+		const zh = typeof body.zh === "string" ? body.zh.trim() : "";
+		if (!key || !zh || zh.length > 300) {
+			throw new Error("译文不能为空且长度不能超过 300 个字符");
+		}
+		const entries = readCache();
+		const now = new Date().toISOString();
+		entries[key] = { zh, model: "manual", updatedAt: now };
+		writeAtomicJson(cacheFile, { version: 1, entries });
+		return {
+			ok: true,
+			totalCached: Object.keys(entries).length,
+			entry: { key, ...entries[key] },
+		};
 	});
 
 	ctx.handle("i18n.deleteCacheEntry", (input) => {

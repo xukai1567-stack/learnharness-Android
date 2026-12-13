@@ -16,6 +16,8 @@ interface SyncReportClient {
 	pushed: number;
 	pulled: number;
 	skipped: number;
+	examsSynced?: number;
+	zhCacheSynced?: number;
 	errors: string[];
 	syncedAt: string;
 }
@@ -315,6 +317,8 @@ export function SyncDialog({
 						{report && (
 							<div className="rounded bg-muted/40 p-2 text-[11px] text-muted-foreground">
 								本次结果：推送 {report.pushed} 本 · 拉取 {report.pulled} 本 · 跳过 {report.skipped} 本
+								{typeof report.examsSynced === "number" ? ` · 考试 ${report.examsSynced} 场` : ""}
+								{typeof report.zhCacheSynced === "number" ? ` · 汉化缓存 ${report.zhCacheSynced} 条` : ""}
 								{report.errors.length > 0 && (
 									<div className="mt-1 text-destructive">{report.errors.join("；")}</div>
 								)}

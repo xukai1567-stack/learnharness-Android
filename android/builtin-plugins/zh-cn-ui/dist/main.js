@@ -38,6 +38,10 @@ export function activate(ctx) {
 	const tr = new Translator();
 	let backendConfig = { modelTranslateEnabled: false, model: null };
 	let availableModels = [];
+	let defaultModel = null;
+	let cacheEntries = [];
+	let cachePanelOpen = false;
+	let cacheSearch = "";
 	let totalCached = 0;
 	let modelBusy = false;
 	let modelStatusNote = "";
@@ -101,6 +105,8 @@ export function activate(ctx) {
 			if (!res || typeof res !== "object") return;
 			if (res.config) backendConfig = res.config;
 			if (Array.isArray(res.models)) availableModels = res.models;
+			defaultModel = res.defaultModel ?? null;
+			if (Array.isArray(res.cacheEntries)) cacheEntries = res.cacheEntries;
 			if (res.pluginLocales) tr.setPluginLocales(res.pluginLocales);
 			if (res.cache) tr.mergeModelCache(res.cache);
 			totalCached = typeof res.totalCached === "number" ? res.totalCached : tr.getCounts().modelCache;
@@ -272,6 +278,7 @@ export function activate(ctx) {
 					failedKeys.clear();
 					modelStatusNote = v ? L("已开启模型补齐，将自动翻译界面生词并缓存。", "Enabled; UI misses will be translated and cached.") : "";
 					if (v) {
+						if (availableModels.length === 0) await bootstrapBackend();
 						tr.rescan();
 						scheduleModelFlush();
 					}
@@ -286,7 +293,10 @@ export function activate(ctx) {
 		const modelHead = el("div", "lhzh-row-head");
 		modelHead.append(el("span", "lhzh-label", L("翻译模型", "Translation model")));
 		const modelSel = el("select", "lhzh-select");
-		const autoOpt = el("option", null, L("自动选择可用模型", "Auto-select available model"));
+		const autoLabel = defaultModel
+			? L(`自动选择（当前：${defaultModel.name || defaultModel.id}）`, `Auto (${defaultModel.name || defaultModel.id})`)
+			: L("自动选择可用模型", "Auto-select available model");
+		const autoOpt = el("option", null, autoLabel);
 		autoOpt.value = "";
 		modelSel.append(autoOpt);
 		for (const m of availableModels) {
@@ -309,7 +319,14 @@ export function activate(ctx) {
 			}
 			rerender();
 		};
-		modelHead.append(modelSel);
+		const refreshModelsBtn = button(L("刷新模型", "Refresh"), async () => {
+			await bootstrapBackend();
+			modelStatusNote = availableModels.length > 0
+				? L(`已刷新，共发现 ${availableModels.length} 个可用模型。`, `Refreshed; found ${availableModels.length} available models.`)
+				: L("未检测到已配置凭据的模型。", "No configured models found.");
+			rerender();
+		});
+		modelHead.append(modelSel, refreshModelsBtn);
 		modelRow.append(modelHead);
 		dict.append(modelRow);
 
@@ -343,6 +360,7 @@ export function activate(ctx) {
 			try {
 				await ctx.call("i18n.clearCache", {});
 				tr.clearModelCache();
+				cacheEntries = [];
 				totalCached = 0;
 				failedKeys.clear();
 				modelStatusNote = L("已清空模型翻译缓存。", "Cleared model translation cache.");
@@ -353,8 +371,28 @@ export function activate(ctx) {
 			}
 			rerender();
 		});
+		const retryFailedBtn = failedKeys.size > 0
+			? button(L(`重试失败项（${failedKeys.size}）`, `Retry failed (${failedKeys.size})`), async () => {
+				if (modelBusy) return;
+				for (const k of failedKeys) pendingQueue.add(k);
+				failedKeys.clear();
+				await flushModelQueue();
+			})
+			: null;
+		const manageCacheBtn = button(
+			cachePanelOpen ? L("收起缓存管理", "Hide cache") : L(`管理缓存词条（${totalCached}）`, `Manage cache (${totalCached})`),
+			async () => {
+				cachePanelOpen = !cachePanelOpen;
+				if (cachePanelOpen && cacheEntries.length === 0 && totalCached > 0) {
+					await bootstrapBackend();
+				}
+				rerender();
+			},
+		);
 		dictTools.append(
 			fillNow,
+			...(retryFailedBtn ? [retryFailedBtn] : []),
+			manageCacheBtn,
 			clearBtn,
 			button(L(`复制未翻译文本（${misses.length} 条）`, `Copy untranslated (${misses.length})`), async () => {
 				const text = getMisses().join("\n");
@@ -365,6 +403,76 @@ export function activate(ctx) {
 		);
 		const dnote = el("div", "lhzh-note", modelStatusNote);
 		dict.append(stats, dictTools, dnote);
+
+		if (cachePanelOpen) {
+			const cacheBox = el("div", "lhzh-row");
+			const searchInput = el("input", "lhzh-input");
+			searchInput.placeholder = L("搜索英文原文或中文译文…", "Search English key or Chinese translation…");
+			searchInput.value = cacheSearch;
+			searchInput.oninput = () => {
+				cacheSearch = searchInput.value;
+				rerender();
+			};
+			cacheBox.append(searchInput);
+
+			const q = cacheSearch.trim().toLowerCase();
+			const filtered = q
+				? cacheEntries.filter((e) => e.key.toLowerCase().includes(q) || e.zh.toLowerCase().includes(q))
+				: cacheEntries;
+			const visible = filtered.slice(0, 50);
+
+			if (visible.length === 0) {
+				cacheBox.append(el("div", "lhzh-note", L("暂无匹配的缓存词条。", "No matching cached entries.")));
+			} else {
+				for (const item of visible) {
+					const row = el("div", "lhzh-tools");
+					const keyLabel = el("span", "lhzh-note", item.key);
+					keyLabel.setAttribute("data-lhzh-skip", "");
+					keyLabel.style.flex = "1 1 160px";
+					keyLabel.style.wordBreak = "break-word";
+					const zhInput = el("input", "lhzh-input");
+					zhInput.value = item.zh;
+					zhInput.style.flex = "1 1 140px";
+					const saveEntryBtn = button(L("保存", "Save"), async () => {
+						const nextZh = zhInput.value.trim();
+						if (!nextZh) return;
+						try {
+							const res = await ctx.call("i18n.updateCacheEntry", { key: item.key, zh: nextZh });
+							item.zh = nextZh;
+							tr.mergeModelCache({ [item.key]: nextZh });
+							totalCached = typeof res?.totalCached === "number" ? res.totalCached : totalCached;
+							tr.rescan();
+							modelStatusNote = L(`已更新「${item.key}」的译文。`, `Updated "${item.key}".`);
+						} catch (err) {
+							modelStatusNote = err instanceof Error ? err.message : String(err);
+						}
+						rerender();
+					});
+					const delEntryBtn = button(L("删除", "Delete"), async () => {
+						try {
+							const res = await ctx.call("i18n.deleteCacheEntry", { key: item.key });
+							cacheEntries = cacheEntries.filter((x) => x.key !== item.key);
+							totalCached = typeof res?.totalCached === "number" ? res.totalCached : cacheEntries.length;
+							tr.clearModelCache();
+							const nextMap = {};
+							for (const e of cacheEntries) nextMap[e.key] = e.zh;
+							tr.mergeModelCache(nextMap);
+							tr.stop();
+							if (s.lang === "zh") tr.start();
+						} catch (err) {
+							modelStatusNote = err instanceof Error ? err.message : String(err);
+						}
+						rerender();
+					});
+					row.append(keyLabel, zhInput, saveEntryBtn, delEntryBtn);
+					cacheBox.append(row);
+				}
+				if (filtered.length > 50) {
+					cacheBox.append(el("div", "lhzh-note", L(`仅展示前 50 条（共 ${filtered.length} 条匹配）。`, `Showing first 50 of ${filtered.length} matches.`)));
+				}
+			}
+			dict.append(cacheBox);
+		}
 
 		if (scrollTop) requestAnimationFrame(() => { const sc = root.closest("[class*=overflow]"); if (sc) sc.scrollTop = scrollTop; });
 

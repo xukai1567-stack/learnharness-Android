@@ -12,6 +12,7 @@ import {
 	MapPinIcon,
 	PencilIcon,
 	PlusIcon,
+	SparklesIcon,
 	Trash2Icon,
 	XIcon,
 } from "lucide-react";
@@ -20,12 +21,15 @@ import {
 	daysUntilExam,
 	findActiveExamReminders,
 	findNextUpcomingExam,
+	formatExamTimeRange,
 	formatLocalDate,
 	isValidExamDate,
+	splitExamTimeRange,
 	type ExamRecord,
 	type LibraryCourse,
 } from "@/src/core";
 import { SidebarToggle } from "@/components/sidebar";
+import { ExamImportModal } from "@/components/exams/exam-import-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
@@ -47,6 +51,20 @@ function countdownBadge(daysLeft: number): { text: string; cls: string } {
 	return { text: `还有 ${daysLeft} 天`, cls: "bg-accent text-foreground" };
 }
 
+function buildExamReviewPrompt(exam: ExamRecord, daysLeft: number): string {
+	const when = daysLeft === 0 ? "今天开考" : daysLeft === 1 ? "明天开考" : `距离开考还有 ${daysLeft} 天`;
+	const parts = [
+		`请帮我制定并开始「${exam.title}」的考前复习（${exam.date}${exam.time ? ` ${exam.time}` : ""}，${when}）。`,
+	];
+	if (exam.courseName) {
+		parts.push(`关联课程为「${exam.courseName}」，请优先结合课程资料库中该课程的教材、章节与重点笔记来带我梳理。`);
+	}
+	if (exam.notes) {
+		parts.push(`复习范围与备注：${exam.notes}`);
+	}
+	return parts.join("\n");
+}
+
 export function ExamsView() {
 	const router = useRouter();
 	const today = useMemo(() => formatLocalDate(), []);
@@ -63,13 +81,15 @@ export function ExamsView() {
 	const [editingId, setEditingId] = useState<string | null>(null);
 	const [formTitle, setFormTitle] = useState("");
 	const [formDate, setFormDate] = useState(today);
-	const [formTime, setFormTime] = useState("");
+	const [formStartTime, setFormStartTime] = useState("");
+	const [formEndTime, setFormEndTime] = useState("");
 	const [formCourseId, setFormCourseId] = useState<string>("");
 	const [formReminderDays, setFormReminderDays] = useState<number>(3);
 	const [formLocation, setFormLocation] = useState("");
 	const [formNotes, setFormNotes] = useState("");
 	const [saving, setSaving] = useState(false);
 	const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+	const [importOpen, setImportOpen] = useState(false);
 
 	const loadExams = useCallback(async () => {
 		try {
@@ -146,7 +166,8 @@ export function ExamsView() {
 		setEditingId(null);
 		setFormTitle("");
 		setFormDate(date);
-		setFormTime("");
+		setFormStartTime("");
+		setFormEndTime("");
 		setFormCourseId("");
 		setFormReminderDays(3);
 		setFormLocation("");
@@ -159,7 +180,9 @@ export function ExamsView() {
 		setEditingId(exam.id);
 		setFormTitle(exam.title);
 		setFormDate(exam.date);
-		setFormTime(exam.time ?? "");
+		const parsedTime = splitExamTimeRange(exam.time);
+		setFormStartTime(parsedTime.start);
+		setFormEndTime(parsedTime.end);
 		setFormCourseId(exam.courseId ?? "");
 		setFormReminderDays(exam.reminderDays);
 		setFormLocation(exam.location ?? "");
@@ -172,13 +195,17 @@ export function ExamsView() {
 			setNotice({ kind: "err", text: "请输入考试名称" });
 			return;
 		}
+		if (formStartTime && formEndTime && formEndTime <= formStartTime) {
+			setNotice({ kind: "err", text: "结束时间必须晚于开始时间" });
+			return;
+		}
 		setSaving(true);
 		setNotice(null);
 		try {
 			const payload = {
 				title: formTitle.trim(),
 				date: formDate.trim(),
-				time: formTime.trim() || null,
+				time: formatExamTimeRange(formStartTime, formEndTime) || null,
 				courseId: formCourseId || null,
 				reminderDays: formReminderDays,
 				location: formLocation.trim() || null,
@@ -231,9 +258,14 @@ export function ExamsView() {
 						</span>
 					)}
 				</div>
-				<Button type="button" size="sm" onClick={() => openCreateForm(selectedDate)} className="h-8 text-xs">
-					<PlusIcon className="mr-1.5 size-3.5" /> 添加考试
-				</Button>
+				<div className="flex items-center gap-2">
+					<Button type="button" size="sm" variant="outline" onClick={() => setImportOpen(true)} className="h-8 text-xs">
+						<SparklesIcon className="mr-1.5 size-3.5" /> 识图导入
+					</Button>
+					<Button type="button" size="sm" onClick={() => openCreateForm(selectedDate)} className="h-8 text-xs">
+						<PlusIcon className="mr-1.5 size-3.5" /> 添加考试
+					</Button>
+				</div>
 			</header>
 
 			{notice && (
@@ -417,8 +449,17 @@ export function ExamsView() {
 														<BellRingIcon className="size-3" /> 提前 {exam.reminderDays} 天提醒
 													</span>
 												</div>
-												{exam.courseName && (
-													<div className="mt-2">
+												<div className="mt-2 flex flex-wrap items-center gap-2">
+													{dLeft >= 0 && (
+														<button
+															type="button"
+															onClick={() => router.push(`/?topic=${encodeURIComponent(buildExamReviewPrompt(exam, dLeft))}`)}
+															className="inline-flex items-center gap-1 rounded bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-primary/25"
+														>
+															<SparklesIcon className="size-3" /> 考前复习
+														</button>
+													)}
+													{exam.courseName && (
 														<button
 															type="button"
 															onClick={() => router.push(exam.courseId ? `/library?courseId=${encodeURIComponent(exam.courseId)}` : "/library")}
@@ -427,8 +468,8 @@ export function ExamsView() {
 															<BookOpenIcon className="size-3" />
 															<span data-lhzh-skip="">关联课程：{exam.courseName}</span>
 														</button>
-													</div>
-												)}
+													)}
+												</div>
 												{exam.notes && (
 													<p data-lhzh-skip="" className="mt-2 whitespace-pre-wrap rounded bg-muted/40 p-2 text-[11px] text-foreground/90">
 														{exam.notes}
@@ -508,6 +549,22 @@ export function ExamsView() {
 				</section>
 			</div>
 
+			<ExamImportModal
+				open={importOpen}
+				courses={courses}
+				existingExams={exams}
+				onClose={() => setImportOpen(false)}
+				onImported={({ createdCount, skippedCount }) => {
+					void loadExams();
+					setNotice({
+						kind: "ok",
+						text: skippedCount > 0
+							? `已导入 ${createdCount} 场考试，跳过 ${skippedCount} 场重复考试。`
+							: `已成功导入 ${createdCount} 场考试。`,
+					});
+				}}
+			/>
+
 			{/* Add / Edit Exam Modal */}
 			{formOpen && (
 				<div
@@ -536,22 +593,31 @@ export function ExamsView() {
 									autoFocus
 								/>
 							</div>
-							<div className="grid grid-cols-2 gap-2">
-								<div className="space-y-1">
-									<label className="block text-[11px] text-muted-foreground">考试日期 *</label>
-									<Input
-										type="date"
-										value={formDate}
-										onChange={(e) => setFormDate(e.target.value)}
-										className="h-8 text-xs"
-									/>
-								</div>
-								<div className="space-y-1">
-									<label className="block text-[11px] text-muted-foreground">时间（可选）</label>
+							<div className="space-y-1">
+								<label className="block text-[11px] text-muted-foreground">考试日期 *</label>
+								<Input
+									type="date"
+									value={formDate}
+									onChange={(e) => setFormDate(e.target.value)}
+									className="h-8 text-xs"
+								/>
+							</div>
+							<div className="space-y-1">
+								<label className="block text-[11px] text-muted-foreground">考试时间（可选，几点几分到几点几分）</label>
+								<div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5">
 									<Input
 										type="time"
-										value={formTime}
-										onChange={(e) => setFormTime(e.target.value)}
+										value={formStartTime}
+										onChange={(e) => setFormStartTime(e.target.value)}
+										aria-label="开始时间"
+										className="h-8 text-xs"
+									/>
+									<span className="text-muted-foreground">–</span>
+									<Input
+										type="time"
+										value={formEndTime}
+										onChange={(e) => setFormEndTime(e.target.value)}
+										aria-label="结束时间"
 										className="h-8 text-xs"
 									/>
 								</div>

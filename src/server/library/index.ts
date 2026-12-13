@@ -13,3 +13,4 @@ export * from "./webdav.ts";
 export * from "./pdf-split.ts";
 export * from "./split-merge.ts";
 export * from "./split-runner.ts";
+export * from "./course-vision.ts";
