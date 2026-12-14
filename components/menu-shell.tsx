@@ -289,7 +289,7 @@ export function MenuShell({
 			// default blue ring around it must not draw (owner, polish
 			// round). Arrow cycling moves DOM focus to the buttons, which
 			// carry their own hover/highlight; the ring is pure noise.
-			className={`${menuClass} outline-none`}
+			className={`${menuClass} lh-glass-menu outline-none`}
 		>
 			{children}
 		</div></InteractionLayerOwner.Provider>,

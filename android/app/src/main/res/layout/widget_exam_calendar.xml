@@ -1,0 +1,245 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/cal_widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:orientation="vertical"
+    android:padding="14dp">
+
+    <!-- Top header row -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/cal_month_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="考试月历"
+            android:textColor="@color/widget_text_primary"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/cal_month_count"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="本月无考试"
+            android:textColor="@color/widget_countdown_accent"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Weekday header row (Monday-first) -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:layout_marginBottom="4dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:text="一"
+            android:textColor="@color/widget_text_secondary"
+            android:textSize="11sp" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:text="二"
+            android:textColor="@color/widget_text_secondary"
+            android:textSize="11sp" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:text="三"
+            android:textColor="@color/widget_text_secondary"
+            android:textSize="11sp" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:text="四"
+            android:textColor="@color/widget_text_secondary"
+            android:textSize="11sp" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:text="五"
+            android:textColor="@color/widget_text_secondary"
+            android:textSize="11sp" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:text="六"
+            android:textColor="@color/widget_text_secondary"
+            android:textSize="11sp" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:text="日"
+            android:textColor="@color/widget_text_secondary"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- 6x7 Calendar grid (42 cells: cal_cell_0 .. cal_cell_41) -->
+    <!-- Row 0 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView android:id="@+id/cal_cell_0" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_1" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_2" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_3" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_4" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_5" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_6" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Row 1 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView android:id="@+id/cal_cell_7" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_8" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_9" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_10" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_11" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_12" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_13" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Row 2 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView android:id="@+id/cal_cell_14" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_15" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_16" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_17" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_18" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_19" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_20" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Row 3 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView android:id="@+id/cal_cell_21" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_22" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_23" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_24" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_25" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_26" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_27" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Row 4 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView android:id="@+id/cal_cell_28" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_29" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_30" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_31" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_32" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_33" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_34" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Row 5 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView android:id="@+id/cal_cell_35" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_36" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_37" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_38" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_39" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_40" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+        <TextView android:id="@+id/cal_cell_41" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginHorizontal="2dp" android:layout_weight="1" android:gravity="center" android:includeFontPadding="false" android:maxLines="1" android:minHeight="24dp" android:textColor="@color/widget_text_primary" android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Compact footer divider -->
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginTop="6dp"
+        android:layout_marginBottom="6dp"
+        android:background="@color/widget_border" />
+
+    <!-- Summary bar -->
+    <TextView
+        android:id="@+id/cal_footer_text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:includeFontPadding="false"
+        android:maxLines="1"
+        android:text="本月暂无待考 · 点击添加"
+        android:textColor="@color/widget_text_secondary"
+        android:textSize="12sp" />
+
+</LinearLayout>

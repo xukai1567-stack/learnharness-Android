@@ -1359,7 +1359,7 @@ export function QdvlStudyView() {
 						{bankMenuOpen && (
 							<div
 								role="menu"
-								className="absolute right-0 top-9 z-40 w-40 rounded-lg border border-border bg-popover p-1 text-xs text-popover-foreground shadow-lg"
+								className="lh-glass-menu absolute right-0 top-9 z-40 w-40 p-1.5 text-xs text-popover-foreground"
 							>
 								<button
 									type="button"

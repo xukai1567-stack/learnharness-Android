@@ -8,8 +8,8 @@ android {
         applicationId 'ai.learnharness.android'
         minSdk 33
         targetSdk 36
-        versionCode 23
-        versionName '0.8.0-android.22'
+        versionCode 24
+        versionName '0.8.0-android.23'
         ndk { abiFilters 'arm64-v8a' }
     }
     signingConfigs {

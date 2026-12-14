@@ -1265,7 +1265,7 @@ export function LibraryView() {
 						<Button
 							type="button"
 							size="sm"
-							variant="default"
+							variant="ghost"
 							disabled={importing}
 							aria-haspopup="menu"
 							aria-expanded={importMenuOpen}
@@ -1273,7 +1273,7 @@ export function LibraryView() {
 								setManageMenuOpen(false);
 								setImportMenuOpen((v) => !v);
 							}}
-							className="h-8 shrink-0 whitespace-nowrap px-2.5 text-xs"
+							className="lh-glass-pill h-8 shrink-0 whitespace-nowrap rounded-full px-3 text-xs font-medium text-foreground"
 						>
 							{importing ? (
 								<Loader2Icon className="mr-1 size-3.5 animate-spin" />
@@ -1286,7 +1286,7 @@ export function LibraryView() {
 						{importMenuOpen && (
 							<div
 								role="menu"
-								className="absolute right-0 top-full z-40 mt-1.5 w-48 rounded-lg border border-border bg-popover p-1 text-xs shadow-xl"
+								className="lh-glass-menu absolute right-0 top-full z-40 mt-1.5 w-48 p-1.5 text-xs text-popover-foreground"
 							>
 								<button
 									type="button"
@@ -1349,14 +1349,17 @@ export function LibraryView() {
 						<Button
 							type="button"
 							size="sm"
-							variant={batchMode ? "secondary" : "outline"}
+							variant="ghost"
 							aria-haspopup="menu"
 							aria-expanded={manageMenuOpen}
 							onClick={() => {
 								setImportMenuOpen(false);
 								setManageMenuOpen((v) => !v);
 							}}
-							className="h-8 shrink-0 whitespace-nowrap px-2.5 text-xs"
+							className={cn(
+								"lh-glass-pill h-8 shrink-0 whitespace-nowrap rounded-full px-3 text-xs font-medium text-foreground",
+								batchMode && "ring-1 ring-primary/40",
+							)}
 						>
 							<SlidersHorizontalIcon className="mr-1 size-3.5" />
 							管理
@@ -1365,7 +1368,7 @@ export function LibraryView() {
 						{manageMenuOpen && (
 							<div
 								role="menu"
-								className="absolute right-0 top-full z-40 mt-1.5 w-56 rounded-lg border border-border bg-popover p-1.5 text-xs shadow-xl"
+								className="lh-glass-menu absolute right-0 top-full z-40 mt-1.5 w-56 p-1.5 text-xs text-popover-foreground"
 							>
 								<div className="px-2 py-1.5">
 									<label
@@ -2243,7 +2246,7 @@ export function LibraryView() {
 									{moreMenuOpen && (
 										<div
 											role="menu"
-											className="absolute right-0 top-8 z-30 w-56 rounded-lg border border-border bg-popover p-1 text-xs shadow-xl"
+											className="lh-glass-menu absolute right-0 top-8 z-30 w-56 p-1.5 text-xs text-popover-foreground"
 										>
 											<button
 												type="button"
@@ -3423,7 +3426,7 @@ export function LibraryView() {
 					onClick={() => { if (!confirmBusy) setConfirmAction(null); }}
 				>
 					<div
-						className="w-full max-w-md rounded-xl border border-border bg-background p-5 shadow-2xl"
+						className="lh-glass-menu w-full max-w-md p-5"
 						onClick={(e) => e.stopPropagation()}
 					>
 						<div className="flex items-start justify-between gap-2">

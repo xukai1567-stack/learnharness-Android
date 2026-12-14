@@ -6,15 +6,61 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Bundle;
 import android.util.TypedValue;
+import android.view.View;
 import android.widget.RemoteViews;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 public class ExamWidgetProvider extends AppWidgetProvider {
     private static final String ACTION_OPEN_EXAMS = "ai.learnharness.android.WIDGET_OPEN_EXAMS";
     private static final String ACTION_OPEN_REVIEW = "ai.learnharness.android.WIDGET_OPEN_REVIEW";
     private static final int REQ_OPEN_EXAMS = 1001;
     private static final int REQ_OPEN_REVIEW = 1002;
+    private static final int DEFAULT_SECONDARY_CAPACITY = 2;
+    private static final int MAX_SECONDARY_ROWS = 4;
+
+    private static final int[] ROW_IDS = {
+        R.id.widget_row_1,
+        R.id.widget_row_2,
+        R.id.widget_row_3,
+        R.id.widget_row_4
+    };
+    private static final int[] ROW_TITLE_IDS = {
+        R.id.widget_row_1_title,
+        R.id.widget_row_2_title,
+        R.id.widget_row_3_title,
+        R.id.widget_row_4_title
+    };
+    private static final int[] ROW_META_IDS = {
+        R.id.widget_row_1_meta,
+        R.id.widget_row_2_meta,
+        R.id.widget_row_3_meta,
+        R.id.widget_row_4_meta
+    };
+    private static final int[] ROW_DAYS_IDS = {
+        R.id.widget_row_1_days,
+        R.id.widget_row_2_days,
+        R.id.widget_row_3_days,
+        R.id.widget_row_4_days
+    };
+
+    static final class SecondaryRow {
+        final String title;
+        final String meta;
+        final String countdown;
+        final boolean inProgress;
+
+        SecondaryRow(String title, String meta, String countdown, boolean inProgress) {
+            this.title = title;
+            this.meta = meta;
+            this.countdown = countdown;
+            this.inProgress = inProgress;
+        }
+    }
 
     static final class WidgetState {
         enum Kind {
@@ -32,6 +78,7 @@ public class ExamWidgetProvider extends AppWidgetProvider {
         final String details;
         final boolean inProgress;
         final String reviewPath;
+        final List<SecondaryRow> secondaryRows;
 
         WidgetState(
             Kind kind,
@@ -42,7 +89,8 @@ public class ExamWidgetProvider extends AppWidgetProvider {
             String countdownUnit,
             String details,
             boolean inProgress,
-            String reviewPath
+            String reviewPath,
+            List<SecondaryRow> secondaryRows
         ) {
             this.kind = kind;
             this.header = header;
@@ -53,6 +101,9 @@ public class ExamWidgetProvider extends AppWidgetProvider {
             this.details = details;
             this.inProgress = inProgress;
             this.reviewPath = reviewPath;
+            this.secondaryRows = secondaryRows == null
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(secondaryRows);
         }
     }
 
@@ -62,12 +113,34 @@ public class ExamWidgetProvider extends AppWidgetProvider {
             return;
         }
         ExamStoreReader.ReadResult readResult = ExamStoreReader.readExamsDetailed(context);
-        WidgetState state = resolveWidgetState(readResult, LocalDateTime.now());
+        LocalDateTime now = LocalDateTime.now();
         for (int appWidgetId : appWidgetIds) {
+            int maxSecondary = secondaryRowCapacityForOptions(appWidgetManager.getAppWidgetOptions(appWidgetId));
+            WidgetState state = resolveWidgetState(readResult, now, maxSecondary);
             RemoteViews views = buildRemoteViews(context, state);
             appWidgetManager.updateAppWidget(appWidgetId, views);
         }
         ExamReminderScheduler.syncAll(context);
+    }
+
+    @Override
+    public void onAppWidgetOptionsChanged(
+        Context context,
+        AppWidgetManager appWidgetManager,
+        int appWidgetId,
+        Bundle newOptions
+    ) {
+        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions);
+        if (context == null || appWidgetManager == null) {
+            return;
+        }
+        ExamStoreReader.ReadResult readResult = ExamStoreReader.readExamsDetailed(context);
+        int maxSecondary = secondaryRowCapacityForOptions(newOptions);
+        WidgetState state = resolveWidgetState(readResult, LocalDateTime.now(), maxSecondary);
+        if (state.kind == WidgetState.Kind.ERROR) {
+            return;
+        }
+        appWidgetManager.updateAppWidget(appWidgetId, buildRemoteViews(context, state));
     }
 
     public static void updateAllWidgets(Context context) {
@@ -79,17 +152,42 @@ public class ExamWidgetProvider extends AppWidgetProvider {
         if (ids == null || ids.length == 0) return;
 
         ExamStoreReader.ReadResult readResult = ExamStoreReader.readExamsDetailed(appContext);
-        WidgetState state = resolveWidgetState(readResult, LocalDateTime.now());
-        if (state.kind == WidgetState.Kind.ERROR) {
+        if (readResult == null
+            || readResult.status == ExamStoreReader.ReadStatus.IO_ERROR
+            || readResult.status == ExamStoreReader.ReadStatus.MALFORMED) {
             // Preserve the last successfully rendered widget instead of overwriting with an empty/error state.
             return;
         }
+        LocalDateTime now = LocalDateTime.now();
         for (int id : ids) {
+            int maxSecondary = secondaryRowCapacityForOptions(manager.getAppWidgetOptions(id));
+            WidgetState state = resolveWidgetState(readResult, now, maxSecondary);
             manager.updateAppWidget(id, buildRemoteViews(appContext, state));
         }
     }
 
+    public static int secondaryRowCapacityForHeightDp(int minHeightDp) {
+        if (minHeightDp >= 250) return 4;
+        if (minHeightDp >= 160) return 2;
+        return 0;
+    }
+
+    private static int secondaryRowCapacityForOptions(Bundle options) {
+        if (options == null) return DEFAULT_SECONDARY_CAPACITY;
+        int minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0);
+        if (minHeightDp <= 0) return DEFAULT_SECONDARY_CAPACITY;
+        return secondaryRowCapacityForHeightDp(minHeightDp);
+    }
+
     static WidgetState resolveWidgetState(ExamStoreReader.ReadResult readResult, LocalDateTime now) {
+        return resolveWidgetState(readResult, now, DEFAULT_SECONDARY_CAPACITY);
+    }
+
+    static WidgetState resolveWidgetState(
+        ExamStoreReader.ReadResult readResult,
+        LocalDateTime now,
+        int maxSecondary
+    ) {
         if (readResult == null
             || readResult.status == ExamStoreReader.ReadStatus.IO_ERROR
             || readResult.status == ExamStoreReader.ReadStatus.MALFORMED) {
@@ -102,11 +200,14 @@ public class ExamWidgetProvider extends AppWidgetProvider {
                 "同步中",
                 "暂无法读取日程，点击打开或稍后重试",
                 false,
-                "/exams?review=next"
+                "/exams?review=next",
+                Collections.emptyList()
             );
         }
-        ExamStoreReader.NextUpcomingExam next = ExamStoreReader.findNextUpcomingExam(readResult.exams, now);
-        if (next == null || next.exam == null) {
+        int clampedSecondary = Math.max(0, Math.min(MAX_SECONDARY_ROWS, maxSecondary));
+        List<ExamStoreReader.NextUpcomingExam> upcoming =
+            ExamStoreReader.listUpcomingExams(readResult.exams, now, 1 + clampedSecondary);
+        if (upcoming.isEmpty() || upcoming.get(0) == null || upcoming.get(0).exam == null) {
             return new WidgetState(
                 WidgetState.Kind.EMPTY,
                 "下一场考试",
@@ -116,19 +217,33 @@ public class ExamWidgetProvider extends AppWidgetProvider {
                 formatCountdownUnit(null),
                 "点击打开考试日程",
                 false,
-                "/exams?review=next"
+                "/exams?review=next",
+                Collections.emptyList()
             );
+        }
+        ExamStoreReader.NextUpcomingExam hero = upcoming.get(0);
+        List<SecondaryRow> rows = new ArrayList<>();
+        for (int i = 1; i < upcoming.size(); i++) {
+            ExamStoreReader.NextUpcomingExam item = upcoming.get(i);
+            if (item == null || item.exam == null) continue;
+            rows.add(new SecondaryRow(
+                item.exam.title,
+                formatSecondaryMeta(item.exam),
+                formatSecondaryCountdown(item),
+                item.inProgress
+            ));
         }
         return new WidgetState(
             WidgetState.Kind.UPCOMING,
-            next.inProgress ? "正在考试" : "下一场考试",
-            next.exam.title,
-            formatCountdownBadge(next),
-            formatCountdownNumber(next),
-            formatCountdownUnit(next),
-            formatExamDetails(next.exam),
-            next.inProgress,
-            buildReviewPath(next)
+            hero.inProgress ? "正在考试" : "下一场考试",
+            hero.exam.title,
+            formatCountdownBadge(hero),
+            formatCountdownNumber(hero),
+            formatCountdownUnit(hero),
+            formatExamDetails(hero.exam),
+            hero.inProgress,
+            buildReviewPath(hero),
+            rows
         );
     }
 
@@ -141,12 +256,12 @@ public class ExamWidgetProvider extends AppWidgetProvider {
         views.setTextViewText(R.id.widget_countdown_unit, state.countdownUnit);
         views.setTextViewText(R.id.widget_details, state.details);
 
-        float numSizeSp = 28f;
+        float numSizeSp = 26f;
         if (state.countdownNum != null) {
             if (state.countdownNum.length() >= 4) {
-                numSizeSp = 20f;
+                numSizeSp = 18f;
             } else if (state.countdownNum.length() == 3) {
-                numSizeSp = 22f;
+                numSizeSp = 20f;
             }
         }
         views.setTextViewTextSize(R.id.widget_countdown_num, TypedValue.COMPLEX_UNIT_SP, numSizeSp);
@@ -186,6 +301,28 @@ public class ExamWidgetProvider extends AppWidgetProvider {
         );
         views.setOnClickPendingIntent(R.id.widget_review_btn, reviewPi);
 
+        List<SecondaryRow> rows = state.secondaryRows;
+        boolean hasSecondary = rows != null && !rows.isEmpty();
+        views.setViewVisibility(R.id.widget_upcoming_divider, hasSecondary ? View.VISIBLE : View.GONE);
+
+        for (int i = 0; i < ROW_IDS.length; i++) {
+            if (hasSecondary && i < rows.size()) {
+                SecondaryRow row = rows.get(i);
+                views.setViewVisibility(ROW_IDS[i], View.VISIBLE);
+                views.setTextViewText(ROW_TITLE_IDS[i], row.title);
+                views.setTextViewText(ROW_META_IDS[i], row.meta);
+                views.setTextViewText(ROW_DAYS_IDS[i], row.countdown);
+                views.setColor(
+                    ROW_DAYS_IDS[i],
+                    "setTextColor",
+                    row.inProgress ? R.color.widget_countdown_live : R.color.widget_countdown_accent
+                );
+                views.setOnClickPendingIntent(ROW_IDS[i], bodyPi);
+            } else {
+                views.setViewVisibility(ROW_IDS[i], View.GONE);
+            }
+        }
+
         return views;
     }
 
@@ -209,6 +346,37 @@ public class ExamWidgetProvider extends AppWidgetProvider {
         if (next.daysLeft <= 0) return "今天";
         if (next.daysLeft == 1) return "明天";
         return "还有 " + next.daysLeft + " 天";
+    }
+
+    static String formatSecondaryCountdown(ExamStoreReader.NextUpcomingExam next) {
+        if (next == null) return "";
+        if (next.inProgress) return "进行中";
+        if (next.daysLeft <= 0) return "今天";
+        if (next.daysLeft == 1) return "明天";
+        return next.daysLeft + "天后";
+    }
+
+    static String formatSecondaryMeta(ExamStoreReader.ExamItem exam) {
+        if (exam == null) return "";
+        StringBuilder sb = new StringBuilder();
+        if (exam.date != null && !exam.date.isEmpty()) {
+            String d = exam.date.trim();
+            if (d.length() == 10 && d.charAt(4) == '-') {
+                sb.append(d.substring(5));
+            } else {
+                sb.append(d);
+            }
+        }
+        if (exam.time != null && !exam.time.isEmpty()) {
+            String t = exam.time.trim();
+            int dash = t.indexOf('-');
+            String start = dash > 0 ? t.substring(0, dash) : t;
+            if (!start.isEmpty()) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(start);
+            }
+        }
+        return sb.toString();
     }
 
     static String formatExamDetails(ExamStoreReader.ExamItem exam) {

@@ -407,7 +407,7 @@ export function SettingsDialogBody({
 			aria-modal="true"
 			aria-label="Settings"
 			data-testid="settings-dialog"
-			className="lh-settings-dialog settings-dialog-pop flex h-[86vh] md:h-[620px] max-h-[90vh] md:max-h-[85vh] w-[96vw] md:w-[920px] max-w-[96vw] md:max-w-[90vw] flex-col overflow-hidden rounded-md border border-border bg-card shadow-xl"
+			className="lh-settings-dialog lh-glass-dialog settings-dialog-pop flex h-[86vh] md:h-[620px] max-h-[90vh] md:max-h-[85vh] w-[96vw] md:w-[920px] max-w-[96vw] md:max-w-[90vw] flex-col overflow-hidden"
 			onClick={(e) => e.stopPropagation()}
 		>
 			{/* Header — the app's quiet CMU title language. */}
@@ -453,10 +453,10 @@ export function SettingsDialogBody({
 								type="button"
 								data-testid={`settings-nav-${s.id}`}
 								aria-current={selected === s.id}
-								className={`flex items-center gap-2 whitespace-nowrap md:w-full md:whitespace-normal break-words rounded-sm px-3 py-1.5 text-left font-ui text-xs md:text-sm transition-colors ${
+								className={`flex items-center gap-2 whitespace-nowrap md:w-full md:whitespace-normal break-words rounded-xl px-3 py-1.5 text-left font-ui text-xs md:text-sm transition-colors ${
 									selected === s.id
-										? "bg-accent text-foreground"
-										: "text-muted-foreground hover:bg-accent hover:text-foreground"
+										? "lh-glass-nav-active font-medium text-foreground"
+										: "border border-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground"
 								}`}
 								onClick={() => setActive(s.id)}
 							>

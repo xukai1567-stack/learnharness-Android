@@ -502,4 +502,107 @@ public class ExamReminderAndWidgetTest {
         assertEquals("3", upcomingState.countdownNum);
         assertEquals("天后", upcomingState.countdownUnit);
     }
+
+    @Test
+    public void listUpcomingExamsPreservesSameDayMultiSessionsSkipsEndedAndRespectsLimit() {
+        ExamStoreReader.ExamItem pastDay = new ExamStoreReader.ExamItem(
+            "e_past", "历史考试", "2026-12-13", "09:00-11:00", null, null, "", "", 3);
+        ExamStoreReader.ExamItem endedToday = new ExamStoreReader.ExamItem(
+            "e_ended", "早场已结束", "2026-12-14", "08:00-10:00", null, null, "", "", 3);
+        ExamStoreReader.ExamItem liveToday = new ExamStoreReader.ExamItem(
+            "e_live", "高等数学", "2026-12-14", "10:00-12:00", null, null, "教一 101", "", 3);
+        ExamStoreReader.ExamItem afternoonToday = new ExamStoreReader.ExamItem(
+            "e_aft", "线性代数", "2026-12-14", "14:00-16:00", null, null, "教二 202", "", 3);
+        ExamStoreReader.ExamItem tomorrow = new ExamStoreReader.ExamItem(
+            "e_tom", "细胞生物学", "2026-12-15", "09:00-11:00", null, null, "", "", 3);
+        ExamStoreReader.ExamItem nextWeek = new ExamStoreReader.ExamItem(
+            "e_week", "计算机网络", "2026-12-19", "09:00-11:00", null, null, "", "", 3);
+        ExamStoreReader.ExamItem dateOnlyFuture = new ExamStoreReader.ExamItem(
+            "e_future", "毕业答辩", "2026-12-25", "", null, null, "", "", 3);
+
+        List<ExamStoreReader.ExamItem> unordered = Arrays.asList(
+            dateOnlyFuture, nextWeek, afternoonToday, pastDay, tomorrow, endedToday, liveToday
+        );
+
+        // At 10:00:00 -> endedToday is ended under [start, end), liveToday is inProgress,
+        // afternoonToday (same day!) is preserved right after liveToday
+        LocalDateTime now = LocalDateTime.of(2026, 12, 14, 10, 0, 0);
+
+        List<ExamStoreReader.NextUpcomingExam> allFive = ExamStoreReader.listUpcomingExams(unordered, now, 5);
+        assertEquals(5, allFive.size());
+        assertEquals("e_live", allFive.get(0).exam.id);
+        assertEquals(0, allFive.get(0).daysLeft);
+        assertTrue(allFive.get(0).inProgress);
+
+        assertEquals("e_aft", allFive.get(1).exam.id);
+        assertEquals(0, allFive.get(1).daysLeft);
+        assertFalse(allFive.get(1).inProgress);
+
+        assertEquals("e_tom", allFive.get(2).exam.id);
+        assertEquals(1, allFive.get(2).daysLeft);
+        assertFalse(allFive.get(2).inProgress);
+
+        assertEquals("e_week", allFive.get(3).exam.id);
+        assertEquals(5, allFive.get(3).daysLeft);
+
+        assertEquals("e_future", allFive.get(4).exam.id);
+        assertEquals(11, allFive.get(4).daysLeft);
+
+        // Limit strictly respected
+        List<ExamStoreReader.NextUpcomingExam> limited = ExamStoreReader.listUpcomingExams(unordered, now, 3);
+        assertEquals(3, limited.size());
+        assertEquals("e_live", limited.get(0).exam.id);
+        assertEquals("e_aft", limited.get(1).exam.id);
+        assertEquals("e_tom", limited.get(2).exam.id);
+
+        // Zero / negative / null edge cases
+        assertTrue(ExamStoreReader.listUpcomingExams(unordered, now, 0).isEmpty());
+        assertTrue(ExamStoreReader.listUpcomingExams(unordered, now, -2).isEmpty());
+        assertTrue(ExamStoreReader.listUpcomingExams(null, now, 3).isEmpty());
+        assertTrue(ExamStoreReader.listUpcomingExams(unordered, null, 3).isEmpty());
+
+        // resolveWidgetState binds hero + secondary rows according to maxSecondary
+        ExamStoreReader.ReadResult ok = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.OK, unordered, null);
+
+        ExamWidgetProvider.WidgetState compactState = ExamWidgetProvider.resolveWidgetState(ok, now, 0);
+        assertEquals("高等数学", compactState.title);
+        assertTrue(compactState.secondaryRows.isEmpty());
+
+        ExamWidgetProvider.WidgetState mediumState = ExamWidgetProvider.resolveWidgetState(ok, now, 2);
+        assertEquals("高等数学", mediumState.title);
+        assertEquals(2, mediumState.secondaryRows.size());
+        assertEquals("线性代数", mediumState.secondaryRows.get(0).title);
+        assertEquals("12-14 14:00", mediumState.secondaryRows.get(0).meta);
+        assertEquals("今天", mediumState.secondaryRows.get(0).countdown);
+        assertEquals("细胞生物学", mediumState.secondaryRows.get(1).title);
+        assertEquals("12-15 09:00", mediumState.secondaryRows.get(1).meta);
+        assertEquals("明天", mediumState.secondaryRows.get(1).countdown);
+
+        ExamWidgetProvider.WidgetState tallState = ExamWidgetProvider.resolveWidgetState(ok, now, 4);
+        assertEquals(4, tallState.secondaryRows.size());
+        assertEquals("计算机网络", tallState.secondaryRows.get(2).title);
+        assertEquals("12-19 09:00", tallState.secondaryRows.get(2).meta);
+        assertEquals("5天后", tallState.secondaryRows.get(2).countdown);
+        assertEquals("毕业答辩", tallState.secondaryRows.get(3).title);
+        assertEquals("12-25", tallState.secondaryRows.get(3).meta);
+        assertEquals("11天后", tallState.secondaryRows.get(3).countdown);
+    }
+
+    @Test
+    public void secondaryRowCapacityAdaptsToWidgetHeightDp() {
+        // < 160 -> 0 (4x2 hero only)
+        assertEquals(0, ExamWidgetProvider.secondaryRowCapacityForHeightDp(0));
+        assertEquals(0, ExamWidgetProvider.secondaryRowCapacityForHeightDp(110));
+        assertEquals(0, ExamWidgetProvider.secondaryRowCapacityForHeightDp(159));
+
+        // 160..249 -> 2 (4x3 hero + up to 2 secondary)
+        assertEquals(2, ExamWidgetProvider.secondaryRowCapacityForHeightDp(160));
+        assertEquals(2, ExamWidgetProvider.secondaryRowCapacityForHeightDp(200));
+        assertEquals(2, ExamWidgetProvider.secondaryRowCapacityForHeightDp(249));
+
+        // >= 250 -> 4 (4x4 hero + up to 4 secondary)
+        assertEquals(4, ExamWidgetProvider.secondaryRowCapacityForHeightDp(250));
+        assertEquals(4, ExamWidgetProvider.secondaryRowCapacityForHeightDp(320));
+    }
 }

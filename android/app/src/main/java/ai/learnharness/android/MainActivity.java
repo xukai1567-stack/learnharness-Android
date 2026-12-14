@@ -6,15 +6,20 @@ import android.content.*;
 import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
+import android.graphics.drawable.LayerDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.util.Base64;
 import android.util.Log;
 import android.webkit.*;
 import android.view.*;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.*;
 import java.io.*;
 import java.net.HttpURLConnection;
@@ -219,6 +224,7 @@ public class MainActivity extends Activity {
             try {
                 ExamReminderScheduler.syncAll(appContext);
                 ExamWidgetProvider.updateAllWidgets(appContext);
+                ExamCalendarWidgetProvider.updateAllWidgets(appContext);
             } catch (Exception error) {
                 Log.w(TAG, "Exam reminder/widget sync failed", error);
             }
@@ -242,25 +248,62 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    private boolean isNightMode() {
+        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+            == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private Drawable buildOpsHandleGlassBackground(float density, int size, boolean isNight) {
+        GradientDrawable base = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            isNight
+                ? new int[]{0xCC2A303C, 0x99181C24}
+                : new int[]{0xD8FFFFFF, 0xA8F1F5F9}
+        );
+        base.setShape(GradientDrawable.OVAL);
+
+        GradientDrawable topSheen = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            isNight
+                ? new int[]{0x38FFFFFF, 0x00FFFFFF}
+                : new int[]{0x80FFFFFF, 0x00FFFFFF}
+        );
+        topSheen.setShape(GradientDrawable.OVAL);
+
+        GradientDrawable specularBorder = new GradientDrawable();
+        specularBorder.setShape(GradientDrawable.OVAL);
+        specularBorder.setColor(Color.TRANSPARENT);
+        specularBorder.setStroke(
+            Math.max(1, Math.round(density)),
+            isNight ? 0x44FFFFFF : 0xB0FFFFFF
+        );
+
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{base, topSheen, specularBorder});
+        int insetH = Math.max(1, Math.round(4 * density));
+        int insetTop = Math.max(1, Math.round(density));
+        int insetBottom = Math.max(insetTop, size / 2);
+        layers.setLayerInset(1, insetH, insetTop, insetH, insetBottom);
+        return layers;
+    }
+
     private void attachOpsHandle() {
         float density = getResources().getDisplayMetrics().density;
-        int size = Math.round(44 * density);
+        int size = Math.round(46 * density);
         int margin = Math.round(14 * density);
         int bottomMargin = Math.round(96 * density);
+        boolean isNight = isNightMode();
+
         opsHandle = new TextView(this);
         opsHandle.setText("⚙");
-        opsHandle.setTextColor(Color.argb(240, 245, 248, 255));
-        opsHandle.setTextSize(19f);
+        opsHandle.setTextColor(isNight ? Color.argb(240, 245, 248, 255) : Color.argb(230, 30, 41, 59));
+        opsHandle.setTextSize(19.5f);
         opsHandle.setGravity(Gravity.CENTER);
         opsHandle.setContentDescription("LearnHarness 运维面板");
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(Color.argb(195, 36, 40, 54));
-        bg.setStroke(Math.max(1, Math.round(1.5f * density)), Color.argb(120, 255, 255, 255));
-        opsHandle.setBackground(bg);
-        opsHandle.setAlpha(0.88f);
-        opsHandle.setElevation(16 * density);
-        opsHandle.setTranslationZ(16 * density);
+        opsHandle.setBackground(buildOpsHandleGlassBackground(density, size, isNight));
+        opsHandle.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        opsHandle.setClipToOutline(true);
+        opsHandle.setAlpha(0.92f);
+        opsHandle.setElevation(7 * density);
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size);
         lp.gravity = Gravity.END | Gravity.BOTTOM;
@@ -279,7 +322,14 @@ public class MainActivity extends Activity {
                         startX = v.getX();
                         startY = v.getY();
                         dragged = false;
-                        v.setAlpha(0.95f);
+                        v.animate().cancel();
+                        v.animate()
+                            .scaleX(0.93f)
+                            .scaleY(0.93f)
+                            .alpha(0.98f)
+                            .setDuration(90)
+                            .setInterpolator(new DecelerateInterpolator())
+                            .start();
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         float dx = event.getRawX() - downRawX;
@@ -294,14 +344,36 @@ public class MainActivity extends Activity {
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
-                        v.setAlpha(0.90f);
                         if (!dragged && event.getActionMasked() == MotionEvent.ACTION_UP) {
+                            v.animate()
+                                .scaleX(1.0f)
+                                .scaleY(1.0f)
+                                .alpha(0.92f)
+                                .setDuration(180)
+                                .setInterpolator(new OvershootInterpolator(2.0f))
+                                .start();
+                            v.performClick();
                             openOpsPanel();
                         } else if (dragged) {
                             int contentW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
                             float targetX = (v.getX() + v.getWidth() / 2f < contentW / 2f)
                                 ? margin : Math.max(margin, contentW - v.getWidth() - margin);
-                            v.animate().x(targetX).setDuration(160).start();
+                            v.animate()
+                                .x(targetX)
+                                .scaleX(1.0f)
+                                .scaleY(1.0f)
+                                .alpha(0.92f)
+                                .setDuration(180)
+                                .setInterpolator(new OvershootInterpolator(1.2f))
+                                .start();
+                        } else {
+                            v.animate()
+                                .scaleX(1.0f)
+                                .scaleY(1.0f)
+                                .alpha(0.92f)
+                                .setDuration(180)
+                                .setInterpolator(new OvershootInterpolator(2.0f))
+                                .start();
                         }
                         return true;
                     default:

@@ -64,6 +64,7 @@ public class ExamReminderReceiver extends BroadcastReceiver {
         if (ExamReminderScheduler.ACTION_EXAM_REMINDER.equals(action)) {
             postExamNotification(context, intent);
             ExamWidgetProvider.updateAllWidgets(context);
+            ExamCalendarWidgetProvider.updateAllWidgets(context);
             return;
         }
 
@@ -71,6 +72,7 @@ public class ExamReminderReceiver extends BroadcastReceiver {
             || ExamReminderScheduler.ACTION_EXAM_SYNC_RETRY.equals(action)) {
             ExamReminderScheduler.syncAll(context, false);
             ExamWidgetProvider.updateAllWidgets(context);
+            ExamCalendarWidgetProvider.updateAllWidgets(context);
             return;
         }
 
@@ -79,6 +81,7 @@ public class ExamReminderReceiver extends BroadcastReceiver {
             || Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
             ExamReminderScheduler.syncAll(context, true);
             ExamWidgetProvider.updateAllWidgets(context);
+            ExamCalendarWidgetProvider.updateAllWidgets(context);
         }
     }
 

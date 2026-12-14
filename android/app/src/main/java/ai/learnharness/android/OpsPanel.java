@@ -10,10 +10,15 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
@@ -21,6 +26,7 @@ import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.EditText;
@@ -62,6 +68,97 @@ final class OpsPanel {
         return Math.round(value * ctx.getResources().getDisplayMetrics().density);
     }
 
+    private static boolean isNightMode(Context ctx) {
+        return (ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+            == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private static final class GlassPalette {
+        final boolean night;
+        final int cardTop;
+        final int cardBottom;
+        final int cardSheenTop;
+        final int cardBorder;
+        final int tileTop;
+        final int tileBottom;
+        final int tileBorder;
+        final int tileRipple;
+        final int iconChipBg;
+        final int iconChipBorder;
+        final int closeBgTop;
+        final int closeBgBottom;
+        final int closeBorder;
+        final int textPrimary;
+        final int textSecondary;
+        final int textMuted;
+        final int accentBlue;
+        final int accentGreen;
+        final int accentAmber;
+        final int badgeOkBg;
+        final int badgeOkBorder;
+        final int badgeOkText;
+        final int badgeErrBg;
+        final int badgeErrBorder;
+        final int badgeErrText;
+
+        GlassPalette(boolean night) {
+            this.night = night;
+            if (night) {
+                cardTop = 0xEA222732;
+                cardBottom = 0xE61B1F27;
+                cardSheenTop = 0x2EFFFFFF;
+                cardBorder = 0x42FFFFFF;
+                tileTop = 0x24FFFFFF;
+                tileBottom = 0x12FFFFFF;
+                tileBorder = 0x32FFFFFF;
+                tileRipple = 0x30FFFFFF;
+                iconChipBg = 0x22FFFFFF;
+                iconChipBorder = 0x36FFFFFF;
+                closeBgTop = 0x2BFFFFFF;
+                closeBgBottom = 0x19FFFFFF;
+                closeBorder = 0x42FFFFFF;
+                textPrimary = Color.rgb(245, 248, 255);
+                textSecondary = Color.argb(190, 212, 220, 238);
+                textMuted = Color.argb(155, 186, 198, 222);
+                accentBlue = Color.rgb(147, 197, 253);
+                accentGreen = Color.rgb(110, 231, 183);
+                accentAmber = Color.rgb(253, 224, 71);
+                badgeOkBg = Color.argb(46, 16, 185, 129);
+                badgeOkBorder = Color.argb(96, 52, 211, 153);
+                badgeOkText = Color.rgb(110, 231, 183);
+                badgeErrBg = Color.argb(46, 239, 68, 68);
+                badgeErrBorder = Color.argb(96, 248, 113, 113);
+                badgeErrText = Color.rgb(252, 165, 165);
+            } else {
+                cardTop = 0xF0FFFFFF;
+                cardBottom = 0xEBF1F5F9;
+                cardSheenTop = 0x85FFFFFF;
+                cardBorder = 0xC8FFFFFF;
+                tileTop = 0xC2FFFFFF;
+                tileBottom = 0x8CE8EEF6;
+                tileBorder = 0xB8FFFFFF;
+                tileRipple = 0x1F0F172A;
+                iconChipBg = 0xD8FFFFFF;
+                iconChipBorder = 0x240F172A;
+                closeBgTop = 0xD4FFFFFF;
+                closeBgBottom = 0xA8E2E8F0;
+                closeBorder = 0xC8FFFFFF;
+                textPrimary = Color.rgb(15, 23, 42);
+                textSecondary = Color.argb(210, 51, 65, 85);
+                textMuted = Color.argb(180, 100, 116, 139);
+                accentBlue = Color.rgb(37, 99, 235);
+                accentGreen = Color.rgb(5, 150, 105);
+                accentAmber = Color.rgb(217, 119, 6);
+                badgeOkBg = Color.argb(30, 16, 185, 129);
+                badgeOkBorder = Color.argb(85, 16, 185, 129);
+                badgeOkText = Color.rgb(4, 120, 87);
+                badgeErrBg = Color.argb(28, 239, 68, 68);
+                badgeErrBorder = Color.argb(80, 239, 68, 68);
+                badgeErrText = Color.rgb(185, 28, 28);
+            }
+        }
+    }
+
     private static GradientDrawable glassDrawable(Context ctx, int fillColor, int strokeColor, int radiusDp) {
         GradientDrawable d = new GradientDrawable();
         d.setShape(GradientDrawable.RECTANGLE);
@@ -71,38 +168,177 @@ final class OpsPanel {
         return d;
     }
 
-    private static LinearLayout actionTile(Context ctx, String icon, String title, String subtitle, Runnable onClick) {
+    private static Drawable liquidGlassSurface(
+        Context ctx,
+        int topColor,
+        int bottomColor,
+        int sheenTopColor,
+        int borderColor,
+        int radiusDp
+    ) {
+        float radius = dp(ctx, radiusDp);
+        GradientDrawable base = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{topColor, bottomColor}
+        );
+        base.setShape(GradientDrawable.RECTANGLE);
+        base.setCornerRadius(radius);
+
+        GradientDrawable sheen = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{sheenTopColor, 0x00FFFFFF}
+        );
+        sheen.setShape(GradientDrawable.RECTANGLE);
+        sheen.setCornerRadii(new float[]{radius, radius, radius, radius, 0f, 0f, 0f, 0f});
+
+        GradientDrawable border = new GradientDrawable();
+        border.setShape(GradientDrawable.RECTANGLE);
+        border.setCornerRadius(radius);
+        border.setColor(Color.TRANSPARENT);
+        border.setStroke(Math.max(1, dp(ctx, 1)), borderColor);
+
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{base, sheen, border});
+        int inset = Math.max(1, dp(ctx, 1));
+        layers.setLayerInset(1, inset, inset, inset, dp(ctx, 28));
+        return layers;
+    }
+
+    private static Drawable interactiveGlassButton(
+        Context ctx,
+        int topColor,
+        int bottomColor,
+        int borderColor,
+        int rippleColor,
+        int radiusDp
+    ) {
+        float radius = dp(ctx, radiusDp);
+        GradientDrawable content = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{topColor, bottomColor}
+        );
+        content.setShape(GradientDrawable.RECTANGLE);
+        content.setCornerRadius(radius);
+        content.setStroke(Math.max(1, dp(ctx, 1)), borderColor);
+
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.RECTANGLE);
+        mask.setCornerRadius(radius);
+        mask.setColor(Color.WHITE);
+
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
+    }
+
+    private static TextView iconBadge(Context ctx, GlassPalette palette, String icon, int tintColor) {
+        int chipSize = dp(ctx, 32);
+        TextView badge = new TextView(ctx);
+        badge.setText(icon);
+        badge.setTextSize(15.5f);
+        badge.setTextColor(tintColor);
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(glassDrawable(ctx, palette.iconChipBg, palette.iconChipBorder, 99));
+        badge.setLayoutParams(new LinearLayout.LayoutParams(chipSize, chipSize));
+        return badge;
+    }
+
+    private static LinearLayout actionTile(
+        Context ctx,
+        GlassPalette palette,
+        String icon,
+        String title,
+        String subtitle,
+        Runnable onClick
+    ) {
         LinearLayout tile = new LinearLayout(ctx);
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setPadding(dp(ctx, 14), dp(ctx, 13), dp(ctx, 14), dp(ctx, 13));
-        tile.setBackground(glassDrawable(ctx, Color.argb(34, 255, 255, 255), Color.argb(42, 255, 255, 255), 16));
+        tile.setMinimumHeight(dp(ctx, 84));
+        tile.setBackground(interactiveGlassButton(
+            ctx,
+            palette.tileTop,
+            palette.tileBottom,
+            palette.tileBorder,
+            palette.tileRipple,
+            18
+        ));
         tile.setClickable(true);
         tile.setFocusable(true);
         tile.setOnClickListener(v -> onClick.run());
 
-        TextView iconView = new TextView(ctx);
-        iconView.setText(icon);
-        iconView.setTextSize(18f);
-        iconView.setTextColor(Color.rgb(236, 240, 250));
-        tile.addView(iconView);
+        tile.addView(iconBadge(ctx, palette, icon, palette.textPrimary));
 
         TextView titleView = new TextView(ctx);
         titleView.setText(title);
         titleView.setTextSize(14f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleView.setTextColor(Color.rgb(245, 247, 252));
+        titleView.setTextColor(palette.textPrimary);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
-        tlp.topMargin = dp(ctx, 6);
+        tlp.topMargin = dp(ctx, 8);
         tile.addView(titleView, tlp);
 
         TextView subView = new TextView(ctx);
         subView.setText(subtitle);
         subView.setTextSize(11.5f);
-        subView.setTextColor(Color.argb(175, 220, 226, 240));
+        subView.setTextColor(palette.textSecondary);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
         slp.topMargin = dp(ctx, 2);
         tile.addView(subView, slp);
         return tile;
+    }
+
+    private static LinearLayout actionRow(
+        Context ctx,
+        GlassPalette palette,
+        String icon,
+        int iconColor,
+        String title,
+        String subtitle,
+        Runnable onClick
+    ) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(ctx, 54));
+        row.setPadding(dp(ctx, 14), dp(ctx, 11), dp(ctx, 14), dp(ctx, 11));
+        row.setBackground(interactiveGlassButton(
+            ctx,
+            palette.tileTop,
+            palette.tileBottom,
+            palette.tileBorder,
+            palette.tileRipple,
+            18
+        ));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setOnClickListener(v -> onClick.run());
+
+        TextView badge = iconBadge(ctx, palette, icon, iconColor);
+        LinearLayout.LayoutParams iconLp = (LinearLayout.LayoutParams) badge.getLayoutParams();
+        iconLp.rightMargin = dp(ctx, 11);
+        row.addView(badge, iconLp);
+
+        LinearLayout textBox = new LinearLayout(ctx);
+        textBox.setOrientation(LinearLayout.VERTICAL);
+        TextView titleView = new TextView(ctx);
+        titleView.setText(title);
+        titleView.setTextSize(13.5f);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setTextColor(palette.textPrimary);
+        textBox.addView(titleView);
+
+        TextView subView = new TextView(ctx);
+        subView.setText(subtitle);
+        subView.setTextSize(11f);
+        subView.setTextColor(palette.textSecondary);
+        textBox.addView(subView);
+        row.addView(textBox, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView chevron = new TextView(ctx);
+        chevron.setText("›");
+        chevron.setTextSize(18f);
+        chevron.setTextColor(palette.textMuted);
+        chevron.setPadding(dp(ctx, 8), 0, 0, 0);
+        row.addView(chevron);
+        return row;
     }
 
     static void show(Activity activity, Actions actions) {
@@ -110,6 +346,7 @@ final class OpsPanel {
         Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
 
+        GlassPalette palette = new GlassPalette(isNightMode(activity));
         File profile = new File(activity.getFilesDir(), "profile");
         long importsBytes = dirSize(new File(profile, "imports"));
         long workspaceBytes = dirSize(new File(profile, "workspace"));
@@ -119,7 +356,17 @@ final class OpsPanel {
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(activity, 20), dp(activity, 20), dp(activity, 20), dp(activity, 18));
-        card.setBackground(glassDrawable(activity, Color.argb(206, 24, 26, 34), Color.argb(56, 255, 255, 255), 24));
+        card.setBackground(liquidGlassSurface(
+            activity,
+            palette.cardTop,
+            palette.cardBottom,
+            palette.cardSheenTop,
+            palette.cardBorder,
+            24
+        ));
+        card.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        card.setClipToOutline(true);
+        card.setElevation(dp(activity, 12));
 
         // Header row: Title + Status pill
         LinearLayout header = new LinearLayout(activity);
@@ -132,13 +379,13 @@ final class OpsPanel {
         title.setText("LearnHarness 运维");
         title.setTextSize(18f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(Color.WHITE);
+        title.setTextColor(palette.textPrimary);
         titleBox.addView(title);
 
         TextView ver = new TextView(activity);
         ver.setText("v" + version + " · 127.0.0.1:43871");
         ver.setTextSize(11.5f);
-        ver.setTextColor(Color.argb(165, 210, 218, 235));
+        ver.setTextColor(palette.textMuted);
         titleBox.addView(ver);
         header.addView(titleBox, new LinearLayout.LayoutParams(0, -2, 1f));
 
@@ -146,12 +393,13 @@ final class OpsPanel {
         boolean ok = RuntimeService.ready;
         badge.setText(ok ? "● 运行中" : (RuntimeService.failure != null ? "● 异常" : "● 启动中"));
         badge.setTextSize(11.5f);
-        badge.setTextColor(ok ? Color.rgb(110, 231, 183) : Color.rgb(252, 165, 165));
-        badge.setPadding(dp(activity, 10), dp(activity, 4), dp(activity, 10), dp(activity, 4));
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setTextColor(ok ? palette.badgeOkText : palette.badgeErrText);
+        badge.setPadding(dp(activity, 10), dp(activity, 5), dp(activity, 10), dp(activity, 5));
         badge.setBackground(glassDrawable(
             activity,
-            ok ? Color.argb(45, 16, 185, 129) : Color.argb(45, 239, 68, 68),
-            ok ? Color.argb(90, 52, 211, 153) : Color.argb(90, 248, 113, 113),
+            ok ? palette.badgeOkBg : palette.badgeErrBg,
+            ok ? palette.badgeOkBorder : palette.badgeErrBorder,
             99
         ));
         header.addView(badge);
@@ -163,7 +411,7 @@ final class OpsPanel {
         LinearLayout.LayoutParams r1lp = new LinearLayout.LayoutParams(-1, -2);
         r1lp.topMargin = dp(activity, 16);
 
-        LinearLayout restartTile = actionTile(activity, "↻", "重启本地服务", "恢复卡顿或断连", () -> {
+        LinearLayout restartTile = actionTile(activity, palette, "↻", "重启本地服务", "恢复卡顿或断连", () -> {
             dialog.dismiss();
             actions.onRestartRuntime();
         });
@@ -171,7 +419,7 @@ final class OpsPanel {
         leftTileLp.rightMargin = dp(activity, 5);
         row1.addView(restartTile, leftTileLp);
 
-        LinearLayout logTile = actionTile(activity, "≡", "运行日志", "查看 / 复制日志", () -> {
+        LinearLayout logTile = actionTile(activity, palette, "≡", "运行日志", "查看 / 复制日志", () -> {
             dialog.dismiss();
             showRuntimeLog(activity);
         });
@@ -185,13 +433,13 @@ final class OpsPanel {
         LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(-1, -2);
         r2lp.topMargin = dp(activity, 10);
 
-        LinearLayout importsTile = actionTile(activity, "⌫", "清理附件缓存", "imports · " + formatBytes(importsBytes), () -> {
+        LinearLayout importsTile = actionTile(activity, palette, "⌫", "清理附件缓存", "imports · " + formatBytes(importsBytes), () -> {
             dialog.dismiss();
             confirmClearDir(activity, new File(profile, "imports"), "会话附件缓存 (imports)");
         });
         row2.addView(importsTile, leftTileLp);
 
-        LinearLayout workspaceTile = actionTile(activity, "▤", "清理导入目录", "workspace · " + formatBytes(workspaceBytes), () -> {
+        LinearLayout workspaceTile = actionTile(activity, palette, "▤", "清理导入目录", "workspace · " + formatBytes(workspaceBytes), () -> {
             dialog.dismiss();
             confirmClearDir(activity, new File(profile, "workspace"), "导入文件夹 (workspace)");
         });
@@ -199,33 +447,18 @@ final class OpsPanel {
         card.addView(row2, r2lp);
 
         // Full-width Update check row
-        LinearLayout updateRow = actionTile(activity, "↑", "检查 GitHub 新版本", "xukai1567-stack/learnharness-Android", () -> {
-            dialog.dismiss();
-            checkForUpdates(activity, version);
-        });
-        updateRow.setOrientation(LinearLayout.HORIZONTAL);
-        updateRow.setGravity(Gravity.CENTER_VERTICAL);
-        updateRow.removeAllViews();
-        TextView upIcon = new TextView(activity);
-        upIcon.setText("↑");
-        upIcon.setTextSize(16f);
-        upIcon.setTextColor(Color.rgb(147, 197, 253));
-        upIcon.setPadding(0, 0, dp(activity, 10), 0);
-        updateRow.addView(upIcon);
-        LinearLayout upText = new LinearLayout(activity);
-        upText.setOrientation(LinearLayout.VERTICAL);
-        TextView upTitle = new TextView(activity);
-        upTitle.setText("检查 GitHub 新版本");
-        upTitle.setTextSize(13.5f);
-        upTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        upTitle.setTextColor(Color.rgb(245, 247, 252));
-        upText.addView(upTitle);
-        TextView upSub = new TextView(activity);
-        upSub.setText("当前 v" + version + " · 正式签名版可直接覆盖升级");
-        upSub.setTextSize(11f);
-        upSub.setTextColor(Color.argb(170, 210, 218, 235));
-        upText.addView(upSub);
-        updateRow.addView(upText, new LinearLayout.LayoutParams(0, -2, 1f));
+        LinearLayout updateRow = actionRow(
+            activity,
+            palette,
+            "↑",
+            palette.accentBlue,
+            "检查 GitHub 新版本",
+            "当前 v" + version + " · 正式签名版可直接覆盖升级",
+            () -> {
+                dialog.dismiss();
+                checkForUpdates(activity, version);
+            }
+        );
         LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-1, -2);
         ulp.topMargin = dp(activity, 10);
         card.addView(updateRow, ulp);
@@ -233,37 +466,18 @@ final class OpsPanel {
         // Battery optimization / background keep-alive row
         PowerManager pm = activity.getSystemService(PowerManager.class);
         boolean ignoringBattery = pm != null && pm.isIgnoringBatteryOptimizations(activity.getPackageName());
-        LinearLayout batteryRow = new LinearLayout(activity);
-        batteryRow.setOrientation(LinearLayout.HORIZONTAL);
-        batteryRow.setGravity(Gravity.CENTER_VERTICAL);
-        batteryRow.setPadding(dp(activity, 14), dp(activity, 11), dp(activity, 14), dp(activity, 11));
-        batteryRow.setBackground(glassDrawable(activity, Color.argb(30, 255, 255, 255), Color.argb(38, 255, 255, 255), 16));
-        batteryRow.setClickable(true);
-        batteryRow.setFocusable(true);
-        batteryRow.setOnClickListener(v -> {
-            dialog.dismiss();
-            openBatterySettings(activity);
-        });
-        TextView batIcon = new TextView(activity);
-        batIcon.setText(ignoringBattery ? "✓" : "⚡");
-        batIcon.setTextSize(15f);
-        batIcon.setTextColor(ignoringBattery ? Color.rgb(110, 231, 183) : Color.rgb(253, 224, 71));
-        batIcon.setPadding(0, 0, dp(activity, 10), 0);
-        batteryRow.addView(batIcon);
-        LinearLayout batText = new LinearLayout(activity);
-        batText.setOrientation(LinearLayout.VERTICAL);
-        TextView batTitle = new TextView(activity);
-        batTitle.setText(ignoringBattery ? "后台保活已开启（无限制）" : "后台保活 / 电池优化设置");
-        batTitle.setTextSize(13.5f);
-        batTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        batTitle.setTextColor(Color.rgb(245, 247, 252));
-        batText.addView(batTitle);
-        TextView batSub = new TextView(activity);
-        batSub.setText(ignoringBattery ? "锁屏与切后台时 MinerU 解析不易被系统回收" : "防止 HyperOS / ColorOS 切后台中断解析与对话流");
-        batSub.setTextSize(11f);
-        batSub.setTextColor(Color.argb(170, 210, 218, 235));
-        batText.addView(batSub);
-        batteryRow.addView(batText, new LinearLayout.LayoutParams(0, -2, 1f));
+        LinearLayout batteryRow = actionRow(
+            activity,
+            palette,
+            ignoringBattery ? "✓" : "⚡",
+            ignoringBattery ? palette.accentGreen : palette.accentAmber,
+            ignoringBattery ? "后台保活已开启（无限制）" : "后台保活 / 电池优化设置",
+            ignoringBattery ? "锁屏与切后台时 MinerU 解析不易被系统回收" : "防止 HyperOS / ColorOS 切后台中断解析与对话流",
+            () -> {
+                dialog.dismiss();
+                openBatterySettings(activity);
+            }
+        );
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
         blp.topMargin = dp(activity, 10);
         card.addView(batteryRow, blp);
@@ -272,25 +486,27 @@ final class OpsPanel {
         LinearLayout fabRow = new LinearLayout(activity);
         fabRow.setOrientation(LinearLayout.HORIZONTAL);
         fabRow.setGravity(Gravity.CENTER_VERTICAL);
+        fabRow.setMinimumHeight(dp(activity, 54));
         fabRow.setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 12), dp(activity, 10));
-        fabRow.setBackground(glassDrawable(activity, Color.argb(30, 255, 255, 255), Color.argb(35, 255, 255, 255), 16));
+        fabRow.setBackground(glassDrawable(activity, palette.tileBottom, palette.tileBorder, 18));
         LinearLayout fabText = new LinearLayout(activity);
         fabText.setOrientation(LinearLayout.VERTICAL);
         TextView fabTitle = new TextView(activity);
         fabTitle.setText("显示悬浮球");
         fabTitle.setTextSize(13.5f);
         fabTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        fabTitle.setTextColor(Color.rgb(245, 247, 252));
+        fabTitle.setTextColor(palette.textPrimary);
         fabText.addView(fabTitle);
         TextView fabHint = new TextView(activity);
         fabHint.setText("关闭后可从「设置 → 通用」、通知栏或长按桌面图标打开");
         fabHint.setTextSize(10.5f);
-        fabHint.setTextColor(Color.argb(165, 210, 218, 235));
+        fabHint.setTextColor(palette.textMuted);
         fabText.addView(fabHint);
         fabRow.addView(fabText, new LinearLayout.LayoutParams(0, -2, 1f));
 
         Switch fabSwitch = new Switch(activity);
         fabSwitch.setChecked(fabVisible);
+        fabSwitch.setMinimumHeight(dp(activity, 44));
         fabSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(PREF_SHOW_FAB, isChecked).apply();
             actions.onToggleFloatingHandle(isChecked);
@@ -301,17 +517,28 @@ final class OpsPanel {
         flp.topMargin = dp(activity, 10);
         card.addView(fabRow, flp);
 
-        // Close button
+        // Close pill button (>= 46dp touch target)
         TextView closeBtn = new TextView(activity);
         closeBtn.setText("关闭");
-        closeBtn.setTextSize(13.5f);
-        closeBtn.setTextColor(Color.argb(215, 230, 236, 248));
+        closeBtn.setTextSize(14f);
+        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setTextColor(palette.textPrimary);
         closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setPadding(0, dp(activity, 11), 0, dp(activity, 11));
-        closeBtn.setBackground(glassDrawable(activity, Color.argb(26, 255, 255, 255), Color.argb(38, 255, 255, 255), 14));
+        closeBtn.setMinimumHeight(dp(activity, 46));
+        closeBtn.setPadding(0, dp(activity, 12), 0, dp(activity, 12));
+        closeBtn.setBackground(interactiveGlassButton(
+            activity,
+            palette.closeBgTop,
+            palette.closeBgBottom,
+            palette.closeBorder,
+            palette.tileRipple,
+            99
+        ));
+        closeBtn.setClickable(true);
+        closeBtn.setFocusable(true);
         closeBtn.setOnClickListener(v -> dialog.dismiss());
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
-        clp.topMargin = dp(activity, 12);
+        clp.topMargin = dp(activity, 14);
         card.addView(closeBtn, clp);
 
         dialog.setContentView(card);
@@ -323,11 +550,24 @@ final class OpsPanel {
             int screenW = activity.getResources().getDisplayMetrics().widthPixels;
             wlp.width = Math.min(dp(activity, 400), screenW - dp(activity, 32));
             wlp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-            wlp.dimAmount = 0.42f;
-            if (Build.VERSION.SDK_INT >= 31) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                wlp.setBlurBehindRadius(42);
+
+            boolean blurEnabled = false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                WindowManager wm = activity.getSystemService(WindowManager.class);
+                if (wm != null && wm.isCrossWindowBlurEnabled()) {
+                    try {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
+                        wlp.setBlurBehindRadius(36);
+                        window.setBackgroundBlurRadius(36);
+                        blurEnabled = true;
+                    } catch (Throwable ignored) {
+                        blurEnabled = false;
+                    }
+                }
             }
+            wlp.dimAmount = blurEnabled
+                ? (palette.night ? 0.36f : 0.24f)
+                : (palette.night ? 0.52f : 0.38f);
             window.setAttributes(wlp);
         }
         dialog.show();

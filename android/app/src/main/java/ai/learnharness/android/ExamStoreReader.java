@@ -246,10 +246,17 @@ public final class ExamStoreReader {
         return false;
     }
 
-    public static NextUpcomingExam findNextUpcomingExam(List<ExamItem> exams, LocalDateTime now) {
-        if (exams == null || exams.isEmpty() || now == null) return null;
+    public static List<NextUpcomingExam> listUpcomingExams(
+        List<ExamItem> exams,
+        LocalDateTime now,
+        int limit
+    ) {
+        if (exams == null || exams.isEmpty() || now == null || limit <= 0) {
+            return Collections.emptyList();
+        }
         LocalDate today = now.toLocalDate();
         LocalTime nowTime = now.toLocalTime();
+        List<NextUpcomingExam> out = new ArrayList<>(Math.min(limit, exams.size()));
 
         for (ExamItem exam : sortChronologically(exams)) {
             LocalDate examDate = parseLocalDate(exam.date);
@@ -257,6 +264,7 @@ public final class ExamStoreReader {
             long daysLeft = ChronoUnit.DAYS.between(today, examDate);
             if (daysLeft < 0) continue;
 
+            boolean inProgress = false;
             if (daysLeft == 0) {
                 LocalTime[] range = parseTimeRange(exam.time);
                 LocalTime start = range[0];
@@ -264,13 +272,21 @@ public final class ExamStoreReader {
                 if (start != null && end != null) {
                     if (!nowTime.isBefore(end)) continue;
                     if (!nowTime.isBefore(start) && nowTime.isBefore(end)) {
-                        return new NextUpcomingExam(exam, 0, true);
+                        inProgress = true;
                     }
                 }
             }
-            return new NextUpcomingExam(exam, daysLeft, false);
+            out.add(new NextUpcomingExam(exam, daysLeft, inProgress));
+            if (out.size() >= limit) {
+                break;
+            }
         }
-        return null;
+        return out;
+    }
+
+    public static NextUpcomingExam findNextUpcomingExam(List<ExamItem> exams, LocalDateTime now) {
+        List<NextUpcomingExam> upcoming = listUpcomingExams(exams, now, 1);
+        return upcoming.isEmpty() ? null : upcoming.get(0);
     }
 
     public static List<ReminderTrigger> computeReminderTriggers(ExamItem exam, LocalDateTime now) {
