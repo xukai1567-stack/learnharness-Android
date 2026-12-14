@@ -403,8 +403,8 @@ export function buildArchitectAutoPlanPrompt(
 	sourceName: string,
 ): string {
 	return [
-		`请立即读取已导入的教材大纲包「${sourceName}」${sourceId ? `（sourceId: ${sourceId}）` : ""}，直接为《${doc.title}》生成并保存一条完整、可立即开始学习的 Learning Path。`,
-		`不要停下来反问确认，先基于大纲生成第一版完整路径（后续我再按需微调）。`,
+		`请立即使用 read_uploaded_source_chunk 工具读取已导入的教材大纲包「${sourceName}」${sourceId ? `（sourceId: ${sourceId}）` : ""}，然后直接调用 save_learning_path 工具为《${doc.title}》生成并保存一条完整、可立即开始学习的 Learning Path。`,
+		`不要停下来反问确认，请直接完成读取并调用 save_learning_path 保存第一版完整路径（后续我再按需微调）。`,
 		`请务必在每个知识节点的 sourceAnchor.reference 中保留「${doc.title} (${doc.id})」，并准确填写对应章节（chapter）与页码（pages）。`,
 	].join("\n");
 }

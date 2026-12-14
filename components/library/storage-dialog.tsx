@@ -28,6 +28,8 @@ interface StorageStats {
 	totals: StorageTotals;
 	freeBytes: number | null;
 	documents: DocumentStorageItem[];
+	parsedOriginalCount: number;
+	parsedOriginalBytes: number;
 }
 
 export interface StorageDialogProps {
@@ -49,6 +51,7 @@ export function StorageDialog({ open, onClose, onChanged, onError, onSuccess }: 
 	const [stats, setStats] = useState<StorageStats | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [busyKey, setBusyKey] = useState<string | null>(null);
+	const [confirmPurgeAll, setConfirmPurgeAll] = useState(false);
 
 	const loadStats = useCallback(async () => {
 		setLoading(true);
@@ -69,12 +72,22 @@ export function StorageDialog({ open, onClose, onChanged, onError, onSuccess }: 
 	}, [onError]);
 
 	useEffect(() => {
-		if (open) void loadStats();
+		if (open) {
+			setConfirmPurgeAll(false);
+			void loadStats();
+		}
 	}, [open, loadStats]);
 
 	if (!open) return null;
 
-	const runCleanup = async (payload: { action: "temp" } | { action: "parsed" | "original"; docId: string }, key: string, label: string) => {
+	const runCleanup = async (
+		payload:
+			| { action: "temp" }
+			| { action: "purge_parsed_originals"; docId?: string }
+			| { action: "parsed" | "original"; docId: string },
+		key: string,
+		label: string,
+	) => {
 		setBusyKey(key);
 		try {
 			const res = await fetch("/api/library/storage/cleanup", {
@@ -85,14 +98,23 @@ export function StorageDialog({ open, onClose, onChanged, onError, onSuccess }: 
 			const data = (await res.json().catch(() => ({}))) as {
 				error?: string;
 				freedBytes?: number;
+				purgedCount?: number;
+				summary?: StorageStats;
 				storage?: StorageStats;
 			};
 			if (!res.ok) {
 				onError(data.error || `${label}失败 (HTTP ${res.status})`);
 				return;
 			}
-			if (data.storage) setStats(data.storage);
-			onSuccess(`${label}完成，释放 ${formatBytes(data.freedBytes ?? 0)}`);
+			const nextStorage = data.summary ?? data.storage;
+			if (nextStorage) setStats(nextStorage);
+			if (payload.action === "purge_parsed_originals" && !payload.docId) {
+				const count = data.purgedCount ?? 0;
+				onSuccess(`已清理 ${count} 本教材原 PDF，释放 ${formatBytes(data.freedBytes ?? 0)}`);
+				setConfirmPurgeAll(false);
+			} else {
+				onSuccess(`${label}完成，释放 ${formatBytes(data.freedBytes ?? 0)}`);
+			}
 			onChanged();
 		} catch (e) {
 			onError(e instanceof Error ? e.message : `${label}失败`);
@@ -145,6 +167,76 @@ export function StorageDialog({ open, onClose, onChanged, onError, onSuccess }: 
 									<div className="text-[10px] text-muted-foreground">设备剩余空间</div>
 									<div className="font-mono text-foreground">
 										{stats.freeBytes !== null ? formatBytes(stats.freeBytes) : "未知"}
+									</div>
+								</div>
+							</div>
+
+							<div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+								<div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+									<div className="min-w-0 space-y-1">
+										<div className="font-semibold text-foreground">清理已解析教材的原 PDF</div>
+										<p className="text-[11px] leading-relaxed text-muted-foreground">
+											{stats.parsedOriginalCount > 0 ? (
+												<>
+													<span className="font-medium text-foreground">{stats.parsedOriginalCount} 本教材</span>
+													，预计可释放{" "}
+													<span className="font-mono font-medium text-foreground">
+														{formatBytes(stats.parsedOriginalBytes)}
+													</span>
+													（保留 Markdown、章节、图表与全文索引）
+												</>
+											) : (
+												<>暂无可清理的已解析原 PDF（保留 Markdown、章节、图表与全文索引）</>
+											)}
+										</p>
+									</div>
+									<div className="flex shrink-0 items-center gap-1.5">
+										{confirmPurgeAll ? (
+											<>
+												<Button
+													type="button"
+													size="sm"
+													variant="destructive"
+													disabled={busyKey !== null || stats.parsedOriginalCount === 0}
+													onClick={() =>
+														void runCleanup(
+															{ action: "purge_parsed_originals" },
+															"purge_parsed_originals",
+															"清理已解析教材原 PDF",
+														)
+													}
+													className="h-7 whitespace-nowrap px-2.5 text-[11px]"
+												>
+													{busyKey === "purge_parsed_originals" ? (
+														<Loader2Icon className="mr-1 size-3 animate-spin" />
+													) : (
+														<Trash2Icon className="mr-1 size-3" />
+													)}
+													确认清理
+												</Button>
+												<Button
+													type="button"
+													size="sm"
+													variant="outline"
+													disabled={busyKey !== null}
+													onClick={() => setConfirmPurgeAll(false)}
+													className="h-7 whitespace-nowrap px-2.5 text-[11px]"
+												>
+													取消
+												</Button>
+											</>
+										) : (
+											<Button
+												type="button"
+												size="sm"
+												variant="outline"
+												disabled={busyKey !== null || stats.parsedOriginalCount === 0}
+												onClick={() => setConfirmPurgeAll(true)}
+												className="h-7 whitespace-nowrap border-amber-500/50 px-2.5 text-[11px] text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
+											>
+												<Trash2Icon className="mr-1 size-3" /> 一键清理原 PDF
+											</Button>
+										)}
 									</div>
 								</div>
 							</div>

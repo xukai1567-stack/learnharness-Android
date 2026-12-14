@@ -88,36 +88,68 @@ public final class ExamStoreReader {
         }
     }
 
+    public enum ReadStatus {
+        OK,
+        NOT_FOUND,
+        IO_ERROR,
+        MALFORMED
+    }
+
+    public static final class ReadResult {
+        public final ReadStatus status;
+        public final List<ExamItem> exams;
+        public final String error;
+
+        public ReadResult(ReadStatus status, List<ExamItem> exams, String error) {
+            this.status = status;
+            this.exams = exams == null ? Collections.emptyList() : Collections.unmodifiableList(exams);
+            this.error = error;
+        }
+    }
+
     public static File getExamsFile(Context context) {
         File profile = new File(context.getFilesDir(), "profile");
         File dataDir = new File(profile, "data");
         return new File(dataDir, "exams.json");
     }
 
-    public static List<ExamItem> readExams(Context context) {
-        if (context == null) return Collections.emptyList();
-        return readExamsFromFile(getExamsFile(context));
+    public static ReadResult readExamsDetailed(Context context) {
+        if (context == null) {
+            return new ReadResult(ReadStatus.IO_ERROR, Collections.emptyList(), "Context is null");
+        }
+        return readExamsFromFileDetailed(getExamsFile(context));
     }
 
-    public static List<ExamItem> readExamsFromFile(File file) {
-        if (file == null || !file.isFile()) return Collections.emptyList();
+    public static ReadResult readExamsFromFileDetailed(File file) {
+        if (file == null || !file.exists()) {
+            return new ReadResult(ReadStatus.NOT_FOUND, Collections.emptyList(), null);
+        }
+        if (!file.isFile()) {
+            return new ReadResult(ReadStatus.IO_ERROR, Collections.emptyList(), "Exams path is not a regular file");
+        }
         try {
             String raw = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
-            return parseExamsJson(raw);
-        } catch (IOException ignored) {
-            return Collections.emptyList();
+            return parseExamsJsonDetailed(raw);
+        } catch (IOException e) {
+            return new ReadResult(ReadStatus.IO_ERROR, Collections.emptyList(), e.getMessage());
         }
     }
 
     @SuppressWarnings("unchecked")
-    public static List<ExamItem> parseExamsJson(String json) {
-        if (json == null || json.trim().isEmpty()) return Collections.emptyList();
+    public static ReadResult parseExamsJsonDetailed(String json) {
+        if (json == null || json.trim().isEmpty()) {
+            return new ReadResult(ReadStatus.MALFORMED, Collections.emptyList(), "Empty exams JSON");
+        }
         try {
             Object parsed = new SimpleJsonParser(json).parse();
-            if (!(parsed instanceof Map)) return Collections.emptyList();
+            if (!(parsed instanceof Map)) {
+                return new ReadResult(ReadStatus.MALFORMED, Collections.emptyList(), "Root JSON value is not an object");
+            }
             Map<String, Object> root = (Map<String, Object>) parsed;
             Object examsObj = root.get("exams");
-            if (!(examsObj instanceof List)) return Collections.emptyList();
+            if (!(examsObj instanceof List)) {
+                return new ReadResult(ReadStatus.MALFORMED, Collections.emptyList(), "Missing or non-array exams field");
+            }
             List<Object> list = (List<Object>) examsObj;
             List<ExamItem> out = new ArrayList<>();
             for (Object itemObj : list) {
@@ -138,10 +170,25 @@ public final class ExamStoreReader {
                 int reminderDays = optInt(rec, "reminderDays", DEFAULT_REMINDER_DAYS);
                 out.add(new ExamItem(id, title, date, time, courseId, courseName, location, notes, reminderDays));
             }
-            return out;
-        } catch (IllegalArgumentException ignored) {
-            return Collections.emptyList();
+            return new ReadResult(ReadStatus.OK, out, null);
+        } catch (IllegalArgumentException e) {
+            return new ReadResult(ReadStatus.MALFORMED, Collections.emptyList(), e.getMessage());
         }
+    }
+
+    public static List<ExamItem> readExams(Context context) {
+        ReadResult result = readExamsDetailed(context);
+        return result.status == ReadStatus.OK ? result.exams : Collections.emptyList();
+    }
+
+    public static List<ExamItem> readExamsFromFile(File file) {
+        ReadResult result = readExamsFromFileDetailed(file);
+        return result.status == ReadStatus.OK ? result.exams : Collections.emptyList();
+    }
+
+    public static List<ExamItem> parseExamsJson(String json) {
+        ReadResult result = parseExamsJsonDetailed(json);
+        return result.status == ReadStatus.OK ? result.exams : Collections.emptyList();
     }
 
     public static LocalDate parseLocalDate(String date) {
@@ -179,6 +226,26 @@ public final class ExamStoreReader {
         return sorted;
     }
 
+    /**
+     * Returns true if the exam has already ended at {@code now} under the half-open [start, end)
+     * boundary. Date-only and start-only exams remain active until the end of their local calendar day.
+     */
+    public static boolean isExamEnded(ExamItem exam, LocalDateTime now) {
+        if (exam == null || now == null) return true;
+        LocalDate examDate = parseLocalDate(exam.date);
+        if (examDate == null) return true;
+        long daysLeft = ChronoUnit.DAYS.between(now.toLocalDate(), examDate);
+        if (daysLeft < 0) return true;
+        if (daysLeft > 0) return false;
+        LocalTime[] range = parseTimeRange(exam.time);
+        LocalTime start = range[0];
+        LocalTime end = range[1];
+        if (start != null && end != null) {
+            return !now.toLocalTime().isBefore(end);
+        }
+        return false;
+    }
+
     public static NextUpcomingExam findNextUpcomingExam(List<ExamItem> exams, LocalDateTime now) {
         if (exams == null || exams.isEmpty() || now == null) return null;
         LocalDate today = now.toLocalDate();
@@ -195,8 +262,8 @@ public final class ExamStoreReader {
                 LocalTime start = range[0];
                 LocalTime end = range[1];
                 if (start != null && end != null) {
-                    if (nowTime.isAfter(end)) continue;
-                    if (!nowTime.isBefore(start)) {
+                    if (!nowTime.isBefore(end)) continue;
+                    if (!nowTime.isBefore(start) && nowTime.isBefore(end)) {
                         return new NextUpcomingExam(exam, 0, true);
                     }
                 }
@@ -257,9 +324,9 @@ public final class ExamStoreReader {
                 }
             }
             if (range[1] != null) {
-                LocalDateTime afterEndDt = today.atTime(range[1]).plusMinutes(1);
-                if (afterEndDt.isAfter(now) && afterEndDt.isBefore(earliest)) {
-                    earliest = afterEndDt;
+                LocalDateTime endDt = today.atTime(range[1]);
+                if (endDt.isAfter(now) && endDt.isBefore(earliest)) {
+                    earliest = endDt;
                 }
             }
         }

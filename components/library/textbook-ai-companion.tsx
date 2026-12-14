@@ -8,12 +8,15 @@ import {
 	ChevronDownIcon,
 	ChevronUpIcon,
 	ExternalLinkIcon,
+	ImageIcon,
 	Loader2Icon,
 	MessageSquarePlusIcon,
+	RotateCcwIcon,
 	SparklesIcon,
 	WrenchIcon,
 	XIcon,
 } from "lucide-react";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { MarkdownDisplayOnlyContext } from "@/components/md-blocks";
 import { SessionModel } from "@/components/session-core";
@@ -46,6 +49,220 @@ export interface TextbookAiCompanionProps {
 }
 
 export const MAX_COMPANION_SELECTION_CHARS = 800;
+export const MAX_COMPANION_IMAGE_BYTES = 10 * 1024 * 1024;
+
+const SUPPORTED_COMPANION_IMAGE_MIME_TYPES = new Set([
+	"image/png",
+	"image/jpeg",
+	"image/webp",
+	"image/gif",
+]);
+
+export interface PrepareCompanionImageOptions {
+	fetchImpl?: typeof globalThis.fetch;
+	signal?: AbortSignal;
+	maxBytes?: number;
+}
+
+function createAbortError(): Error {
+	if (typeof DOMException !== "undefined") {
+		return new DOMException("Aborted", "AbortError");
+	}
+	const err = new Error("Aborted");
+	err.name = "AbortError";
+	return err;
+}
+
+function isAbortError(err: unknown): boolean {
+	return err instanceof Error && err.name === "AbortError";
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+	const CHUNK = 0x8000;
+	let binary = "";
+	for (let i = 0; i < bytes.length; i += CHUNK) {
+		const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+		binary += String.fromCharCode(...slice);
+	}
+	return btoa(binary);
+}
+
+function normalizeCompanionImageMimeType(contentType: string | null): string | null {
+	if (!contentType) return null;
+	const base = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+	const normalized = base === "image/jpg" ? "image/jpeg" : base;
+	if (!normalized.startsWith("image/")) return null;
+	return SUPPORTED_COMPANION_IMAGE_MIME_TYPES.has(normalized) ? normalized : null;
+}
+
+export function isAllowedTextbookImageUrl(url: string, docId: string): boolean {
+	const trimmedUrl = url.trim();
+	const trimmedDocId = docId.trim();
+	if (!trimmedUrl || !trimmedDocId) return false;
+	if (!trimmedUrl.startsWith("/") || trimmedUrl.startsWith("//")) return false;
+	if (trimmedUrl.includes("\\") || /[\u0000-\u001f\u007f]/.test(trimmedUrl)) return false;
+
+	const pathOnly = trimmedUrl.split(/[?#]/, 1)[0] ?? "";
+	const segments = pathOnly.split("/");
+	// Expected: /api/library/documents/<docId>/(assets|pages)/<...non-empty>
+	if (segments.length < 7) return false;
+	if (
+		segments[0] !== "" ||
+		segments[1] !== "api" ||
+		segments[2] !== "library" ||
+		segments[3] !== "documents"
+	) {
+		return false;
+	}
+
+	const rawDocSegment = segments[4] ?? "";
+	let decodedDocId: string;
+	try {
+		decodedDocId = decodeURIComponent(rawDocSegment);
+	} catch {
+		return false;
+	}
+	if (!decodedDocId || decodedDocId !== trimmedDocId) return false;
+
+	const bucket = segments[5];
+	if (bucket !== "assets" && bucket !== "pages") return false;
+
+	const rest = segments.slice(6);
+	if (rest.length === 0) return false;
+	for (const seg of rest) {
+		if (!seg || seg === "." || seg === "..") return false;
+		let decoded: string;
+		try {
+			decoded = decodeURIComponent(seg);
+		} catch {
+			return false;
+		}
+		if (
+			!decoded ||
+			decoded === "." ||
+			decoded === ".." ||
+			decoded.includes("/") ||
+			decoded.includes("\\") ||
+			/[\u0000-\u001f\u007f]/.test(decoded)
+		) {
+			return false;
+		}
+	}
+
+	try {
+		const parsed = new URL(trimmedUrl, "http://localhost");
+		if (parsed.origin !== "http://localhost" || parsed.username || parsed.password) return false;
+	} catch {
+		return false;
+	}
+
+	return true;
+}
+
+async function readResponseBytesWithLimit(
+	res: Response,
+	maxBytes: number,
+	signal?: AbortSignal,
+): Promise<Uint8Array> {
+	const maxMb = Math.max(1, Math.floor(maxBytes / (1024 * 1024)));
+	const declaredLength = res.headers.get("content-length");
+	if (declaredLength !== null) {
+		const parsedLen = Number(declaredLength);
+		if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+			await res.body?.cancel().catch(() => {});
+			throw new Error(`插图体积超过限制（最大 ${maxMb} MB）。`);
+		}
+	}
+
+	if (res.body && typeof res.body.getReader === "function") {
+		const reader = res.body.getReader();
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		try {
+			for (;;) {
+				if (signal?.aborted) {
+					await reader.cancel().catch(() => {});
+					throw createAbortError();
+				}
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (!value || value.byteLength === 0) continue;
+				total += value.byteLength;
+				if (total > maxBytes) {
+					await reader.cancel().catch(() => {});
+					throw new Error(`插图体积超过限制（最大 ${maxMb} MB）。`);
+				}
+				chunks.push(value);
+			}
+		} finally {
+			reader.releaseLock();
+		}
+		const merged = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			merged.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return merged;
+	}
+
+	const buf = await res.arrayBuffer();
+	if (signal?.aborted) throw createAbortError();
+	if (buf.byteLength > maxBytes) {
+		throw new Error(`插图体积超过限制（最大 ${maxMb} MB）。`);
+	}
+	return new Uint8Array(buf);
+}
+
+export async function prepareCompanionImageAttachment(
+	imageUrl: string,
+	docId: string,
+	options?: PrepareCompanionImageOptions | typeof globalThis.fetch,
+): Promise<ImageContent> {
+	const resolvedOpts: PrepareCompanionImageOptions =
+		typeof options === "function" ? { fetchImpl: options } : (options ?? {});
+	const fetchFn = resolvedOpts.fetchImpl ?? ((...args: Parameters<typeof globalThis.fetch>) => globalThis.fetch(...args));
+	const maxBytes = resolvedOpts.maxBytes ?? MAX_COMPANION_IMAGE_BYTES;
+	const signal = resolvedOpts.signal;
+
+	if (!isAllowedTextbookImageUrl(imageUrl, docId)) {
+		throw new Error("仅支持附加当前教材的本地插图。");
+	}
+	if (signal?.aborted) {
+		throw createAbortError();
+	}
+
+	const res = await fetchFn(imageUrl.trim(), {
+		cache: "no-store",
+		signal,
+	});
+	if (signal?.aborted) {
+		throw createAbortError();
+	}
+	if (!res.ok) {
+		throw new Error(`加载教材插图失败 (${res.status})`);
+	}
+
+	const mimeType = normalizeCompanionImageMimeType(res.headers.get("content-type"));
+	if (!mimeType) {
+		await res.body?.cancel().catch(() => {});
+		throw new Error("不支持的图片格式，仅支持 PNG、JPEG、WebP 或 GIF。");
+	}
+
+	const bytes = await readResponseBytesWithLimit(res, maxBytes, signal);
+	if (signal?.aborted) {
+		throw createAbortError();
+	}
+	if (bytes.byteLength === 0) {
+		throw new Error("插图内容为空。");
+	}
+
+	return {
+		type: "image",
+		mimeType,
+		data: bytesToBase64(bytes),
+	};
+}
 
 export function companionStorageKey(docId: string): string {
 	return `lh:library:companion-chat:${docId}`;
@@ -77,10 +294,10 @@ export function buildCompanionContextMessage(
 		lines.push(`> 摘录：${excerpt}`);
 	}
 
-	const imageUrl = ctx.imageUrl?.trim();
-	if (imageUrl) {
-		const alt = ctx.imageAlt?.trim();
-		lines.push(alt ? `参考插图：${alt} (${imageUrl})` : `参考插图：${imageUrl}`);
+	const imageAlt = ctx.imageAlt?.trim();
+	const hasImage = Boolean(ctx.imageUrl?.trim() || imageAlt);
+	if (hasImage) {
+		lines.push(imageAlt ? `参考插图：${imageAlt}` : "参考插图：已附带教材插图");
 	}
 
 	const header = lines.join("\n");
@@ -159,11 +376,28 @@ function CompanionMessageItem({
 			.map((p) => p.text)
 			.join("\n")
 			.trim();
-		if (!text) return null;
+		const images = message.parts.filter(
+			(p): p is { type: "image"; data: string; mimeType: string } =>
+				p.type === "image" && typeof p.data === "string" && typeof p.mimeType === "string",
+		);
+		if (!text && images.length === 0) return null;
 		return (
 			<div className="flex justify-end">
-				<div className="max-w-[88%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-primary px-3.5 py-2.5 text-sm leading-relaxed text-primary-foreground shadow-xs">
-					{text}
+				<div className="flex max-w-[88%] flex-col gap-2 rounded-2xl rounded-br-sm bg-primary px-3.5 py-2.5 text-sm leading-relaxed text-primary-foreground shadow-xs">
+					{images.length > 0 && (
+						<div className="flex flex-wrap gap-1.5">
+							{images.map((img, idx) => (
+								// eslint-disable-next-line @next/next/no-img-element
+								<img
+									key={idx}
+									src={`data:${img.mimeType};base64,${img.data}`}
+									alt="附带教材插图"
+									className="max-h-36 max-w-full rounded-lg border border-primary-foreground/20 bg-background/10 object-contain"
+								/>
+							))}
+						</div>
+					)}
+					{text && <div className="whitespace-pre-wrap break-words">{text}</div>}
 				</div>
 			</div>
 		);
@@ -223,6 +457,20 @@ function CompanionMessageItem({
 	);
 }
 
+interface CompanionImageDraft {
+	imageUrl: string;
+	imageAlt?: string;
+}
+
+interface FailedImagePrompt {
+	text: string;
+	imageUrl: string;
+	imageAlt?: string;
+	ctxOverride?: TextbookCompanionContext;
+	forceContextHeader?: boolean;
+	reason: string;
+}
+
 export function TextbookAiCompanion({
 	open,
 	onClose,
@@ -232,8 +480,11 @@ export function TextbookAiCompanion({
 	const [chatId, setChatId] = useState<string | null>(() => readStoredChatId(context.docId));
 	const [loadingHistory, setLoadingHistory] = useState(false);
 	const [creatingChat, setCreatingChat] = useState(false);
+	const [preparingImage, setPreparingImage] = useState(false);
 	const [localError, setLocalError] = useState<string | null>(null);
 	const [input, setInput] = useState("");
+	const [attachedImage, setAttachedImage] = useState<CompanionImageDraft | null>(null);
+	const [failedImagePrompt, setFailedImagePrompt] = useState<FailedImagePrompt | null>(null);
 	const [expanded, setExpanded] = useState(false);
 	const [, bumpModelVersion] = useReducer((n: number) => n + 1, 0);
 
@@ -241,6 +492,7 @@ export function TextbookAiCompanion({
 	const loadedChatIdRef = useRef<string | null>(null);
 	const lastDocIdRef = useRef<string>(context.docId);
 	const lastHandledPromptIdRef = useRef<number | null>(null);
+	const imageAbortRef = useRef<AbortController | null>(null);
 	const scrollRef = useRef<HTMLDivElement | null>(null);
 	const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -248,24 +500,34 @@ export function TextbookAiCompanion({
 	useEffect(() => {
 		if (lastDocIdRef.current === context.docId) return;
 		lastDocIdRef.current = context.docId;
+		imageAbortRef.current?.abort();
+		imageAbortRef.current = null;
 		modelRef.current?.stop();
 		modelRef.current = null;
 		loadedChatIdRef.current = null;
+		setPreparingImage(false);
+		setAttachedImage(null);
+		setFailedImagePrompt(null);
 		setLocalError(null);
 		setChatId(readStoredChatId(context.docId));
 		bumpModelVersion();
 	}, [context.docId]);
 
-	// Release active SSE stream when drawer closes (Connection Diet A).
+	// Release active SSE stream and in-flight image fetch when drawer closes (Connection Diet A).
 	useEffect(() => {
 		if (open) return;
+		imageAbortRef.current?.abort();
+		imageAbortRef.current = null;
+		setPreparingImage(false);
 		modelRef.current?.stop();
 		loadedChatIdRef.current = null;
 	}, [open]);
 
-	// Cleanup stream on unmount.
+	// Cleanup stream and in-flight image fetch on unmount.
 	useEffect(() => {
 		return () => {
+			imageAbortRef.current?.abort();
+			imageAbortRef.current = null;
 			modelRef.current?.stop();
 		};
 	}, []);
@@ -331,32 +593,79 @@ export function TextbookAiCompanion({
 	const sessionState = modelRef.current?.getState() ?? null;
 	const messages: LhViewMessage[] = sessionState?.messages ?? [];
 	const status = sessionState?.status ?? "ready";
-	const busy = creatingChat || status === "submitted" || status === "streaming";
+	const busy = creatingChat || preparingImage || status === "submitted" || status === "streaming";
 	const errorText = localError ?? (sessionState?.error ? formatCompanionError(sessionState.error.message) : null);
 
 	const sendMessage = useCallback(
 		async (
 			rawText: string,
-			opts?: { ctxOverride?: TextbookCompanionContext; forceContextHeader?: boolean },
+			opts?: {
+				ctxOverride?: TextbookCompanionContext;
+				forceContextHeader?: boolean;
+				imageUrl?: string;
+				imageAlt?: string;
+				skipImage?: boolean;
+			},
 		) => {
 			const trimmed = rawText.trim();
-			if (!trimmed || creatingChat) return;
+			if (!trimmed || creatingChat || preparingImage) return;
 
 			const currentModel = modelRef.current;
 			const currentStatus = currentModel?.getState().status ?? "ready";
 			if (currentStatus === "submitted" || currentStatus === "streaming") return;
 
 			setLocalError(null);
+			setFailedImagePrompt(null);
+
+			const baseCtx = opts?.ctxOverride ?? context;
+			const activeDocId = baseCtx.docId;
+			const effectiveImageUrl = opts?.skipImage
+				? undefined
+				: (opts?.imageUrl ?? opts?.ctxOverride?.imageUrl)?.trim() || undefined;
+			const effectiveImageAlt = opts?.skipImage
+				? undefined
+				: (opts?.imageAlt ?? opts?.ctxOverride?.imageAlt)?.trim() || undefined;
+
+			let preparedImage: ImageContent | undefined;
+			if (effectiveImageUrl) {
+				imageAbortRef.current?.abort();
+				const controller = new AbortController();
+				imageAbortRef.current = controller;
+				setPreparingImage(true);
+				try {
+					preparedImage = await prepareCompanionImageAttachment(effectiveImageUrl, activeDocId, {
+						signal: controller.signal,
+					});
+				} catch (err) {
+					if (controller.signal.aborted || isAbortError(err)) return;
+					setFailedImagePrompt({
+						text: trimmed,
+						imageUrl: effectiveImageUrl,
+						imageAlt: effectiveImageAlt,
+						ctxOverride: opts?.ctxOverride,
+						forceContextHeader: opts?.forceContextHeader,
+						reason: err instanceof Error ? err.message : "加载教材插图失败",
+					});
+					return;
+				} finally {
+					if (imageAbortRef.current === controller) {
+						imageAbortRef.current = null;
+					}
+					setPreparingImage(false);
+				}
+				if (lastDocIdRef.current !== activeDocId) return;
+			}
 
 			let activeChatId = chatId;
-			let activeModel = currentModel;
+			let activeModel = modelRef.current;
 			const existingCount = activeModel ? activeModel.getState().messages.length : 0;
-			const includeHeader = opts?.forceContextHeader ?? existingCount === 0;
-			const payload = buildCompanionContextMessage(
-				trimmed,
-				opts?.ctxOverride ?? context,
-				includeHeader,
-			);
+			const includeHeader = opts?.forceContextHeader ?? (existingCount === 0 || Boolean(preparedImage));
+			const cleanCtx: TextbookCompanionContext = {
+				...baseCtx,
+				imageUrl: preparedImage ? effectiveImageUrl : undefined,
+				imageAlt: preparedImage ? effectiveImageAlt : undefined,
+			};
+			const payload = buildCompanionContextMessage(trimmed, cleanCtx, includeHeader);
 
 			if (!activeChatId) {
 				setCreatingChat(true);
@@ -399,9 +708,13 @@ export function TextbookAiCompanion({
 				bumpModelVersion();
 			}
 
-			void activeModel.send({ type: "text", text: payload });
+			void activeModel.send({
+				type: "text",
+				text: payload,
+				...(preparedImage ? { images: [preparedImage] } : {}),
+			});
 		},
-		[chatId, context, creatingChat],
+		[chatId, context, creatingChat, preparingImage],
 	);
 
 	// Auto-send pendingPrompt whenever its id changes (after any pending history load finishes).
@@ -411,8 +724,13 @@ export function TextbookAiCompanion({
 		if (lastHandledPromptIdRef.current === pendingPrompt.id) return;
 		lastHandledPromptIdRef.current = pendingPrompt.id;
 
-		if (status === "submitted" || status === "streaming") {
+		if (status === "submitted" || status === "streaming" || preparingImage) {
 			setInput(pendingPrompt.text);
+			setAttachedImage(
+				pendingPrompt.imageUrl
+					? { imageUrl: pendingPrompt.imageUrl, imageAlt: pendingPrompt.imageAlt }
+					: null,
+			);
 			return;
 		}
 
@@ -423,9 +741,11 @@ export function TextbookAiCompanion({
 		};
 		void sendMessage(pendingPrompt.text, {
 			ctxOverride: mergedCtx,
+			imageUrl: pendingPrompt.imageUrl,
+			imageAlt: pendingPrompt.imageAlt,
 			forceContextHeader: true,
 		});
-	}, [open, pendingPrompt, loadingHistory, creatingChat, chatId, status, context, sendMessage]);
+	}, [open, pendingPrompt, loadingHistory, creatingChat, preparingImage, chatId, status, context, sendMessage]);
 
 	// Auto-scroll to bottom on new messages / streaming updates.
 	useEffect(() => {
@@ -436,12 +756,17 @@ export function TextbookAiCompanion({
 	}, [open, messages.length, status, sessionState?.activeMarkdownPartId]);
 
 	const handleNewChat = useCallback(() => {
+		imageAbortRef.current?.abort();
+		imageAbortRef.current = null;
+		setPreparingImage(false);
 		modelRef.current?.stop();
 		modelRef.current = null;
 		loadedChatIdRef.current = null;
 		clearStoredChatId(context.docId);
 		setChatId(null);
 		setLocalError(null);
+		setFailedImagePrompt(null);
+		setAttachedImage(null);
 		setInput("");
 		bumpModelVersion();
 		inputRef.current?.focus();
@@ -452,10 +777,21 @@ export function TextbookAiCompanion({
 			e?.preventDefault();
 			const trimmed = input.trim();
 			if (!trimmed || busy) return;
+			const queuedImage = attachedImage;
 			setInput("");
-			void sendMessage(trimmed);
+			setAttachedImage(null);
+			void sendMessage(
+				trimmed,
+				queuedImage
+					? {
+						imageUrl: queuedImage.imageUrl,
+						imageAlt: queuedImage.imageAlt,
+						forceContextHeader: true,
+					}
+					: undefined,
+			);
 		},
-		[input, busy, sendMessage],
+		[input, busy, attachedImage, sendMessage],
 	);
 
 	if (!open) return null;
@@ -608,15 +944,77 @@ export function TextbookAiCompanion({
 									chatId={chatId}
 								/>
 							))}
-							{(creatingChat || status === "submitted") && (
+							{(creatingChat || preparingImage || status === "submitted") && (
 								<div className="inline-flex items-center gap-1.5 rounded-xl bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
 									<Loader2Icon className="size-3.5 animate-spin" />
-									<span>{creatingChat ? "正在创建伴读会话…" : "AI 正在思考…"}</span>
+									<span>
+										{preparingImage
+											? "正在准备教材插图…"
+											: creatingChat
+												? "正在创建伴读会话…"
+												: "AI 正在思考…"}
+									</span>
 								</div>
 							)}
 						</>
 					)}
 				</div>
+
+				{/* Image attachment failure banner with retry / text-only fallback */}
+				{failedImagePrompt && (
+					<div className="mx-3 mb-2 space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
+						<div className="flex items-start justify-between gap-2">
+							<span className="break-words">插图加载失败：{failedImagePrompt.reason}</span>
+							<button
+								type="button"
+								onClick={() => setFailedImagePrompt(null)}
+								aria-label="关闭插图错误提示"
+								className="shrink-0 rounded p-0.5 hover:bg-destructive/15"
+							>
+								<XIcon className="size-3.5" />
+							</button>
+						</div>
+						<div className="flex flex-wrap items-center gap-1.5">
+							<Button
+								type="button"
+								size="sm"
+								variant="destructive"
+								disabled={busy}
+								onClick={() => {
+									const target = failedImagePrompt;
+									void sendMessage(target.text, {
+										ctxOverride: target.ctxOverride,
+										forceContextHeader: target.forceContextHeader,
+										imageUrl: target.imageUrl,
+										imageAlt: target.imageAlt,
+									});
+								}}
+								className="h-7 px-2.5 text-xs"
+							>
+								<RotateCcwIcon className="mr-1 size-3" />
+								重试带图提问
+							</Button>
+							<Button
+								type="button"
+								size="sm"
+								variant="outline"
+								disabled={busy}
+								onClick={() => {
+									const target = failedImagePrompt;
+									setFailedImagePrompt(null);
+									void sendMessage(target.text, {
+										ctxOverride: target.ctxOverride,
+										forceContextHeader: target.forceContextHeader,
+										skipImage: true,
+									});
+								}}
+								className="h-7 border-destructive/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent"
+							>
+								仅文字提问
+							</Button>
+						</div>
+					</div>
+				)}
 
 				{/* Error banner */}
 				{errorText && (
@@ -641,6 +1039,33 @@ export function TextbookAiCompanion({
 					onSubmit={handleSubmit}
 					className="border-t border-border/60 bg-background px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
 				>
+					{attachedImage && (
+						<div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs">
+							<div className="flex min-w-0 items-center gap-2">
+								{isAllowedTextbookImageUrl(attachedImage.imageUrl, context.docId) ? (
+									// eslint-disable-next-line @next/next/no-img-element
+									<img
+										src={attachedImage.imageUrl}
+										alt={attachedImage.imageAlt || "待发送插图"}
+										className="size-7 shrink-0 rounded border border-border/60 object-cover"
+									/>
+								) : (
+									<ImageIcon className="size-4 shrink-0 text-muted-foreground" />
+								)}
+								<span className="truncate text-foreground">
+									{attachedImage.imageAlt?.trim() || "已附带教材插图"}
+								</span>
+							</div>
+							<button
+								type="button"
+								onClick={() => setAttachedImage(null)}
+								aria-label="移除附带插图"
+								className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+							>
+								<XIcon className="size-3.5" />
+							</button>
+						</div>
+					)}
 					<div className="flex items-end gap-2 rounded-xl border border-border/70 bg-muted/30 px-2.5 py-1.5 focus-within:border-primary/60 focus-within:bg-background">
 						<textarea
 							ref={inputRef}

@@ -83,3 +83,4 @@ export {
 	type ExamReviewTarget,
 	type ExamReviewTargetDeps,
 } from "./exams/review-target.ts";
+export * from "./qdvl.ts";

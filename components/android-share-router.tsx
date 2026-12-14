@@ -11,6 +11,7 @@ import {
 	ImageIcon,
 	Loader2Icon,
 	PlusIcon,
+	RotateCcwIcon,
 	SparklesIcon,
 	Trash2Icon,
 	XIcon,
@@ -61,6 +62,132 @@ function formatFileSize(bytes: number): string {
 
 const DEFAULT_IMAGE_TUTOR_PROMPT = "请帮我分析我分享的这几张图片并解答其中的问题。";
 
+export type ShareUploadValidationResult =
+	| { ok: true; paths: string[] }
+	| { ok: false; error: string };
+
+export function validateUploadedSharePaths(
+	expectedCount: number,
+	returnedPaths: unknown,
+): ShareUploadValidationResult {
+	if (!Number.isInteger(expectedCount) || expectedCount <= 0) {
+		return { ok: false, error: "没有可上传的分享图片。" };
+	}
+	if (!Array.isArray(returnedPaths)) {
+		return { ok: false, error: "图片上传失败：服务端未返回有效的附件路径，原分享图片已保留，请重试。" };
+	}
+	const validPaths = returnedPaths
+		.filter((p): p is string => typeof p === "string")
+		.map((p) => p.trim())
+		.filter((p) => p.length > 0);
+	if (validPaths.length === 0) {
+		return { ok: false, error: "图片上传失败：未收到任何有效附件路径，原分享图片已保留，请重试。" };
+	}
+	if (validPaths.length < expectedCount) {
+		return {
+			ok: false,
+			error: `部分图片上传未完成（仅成功 ${validPaths.length}/${expectedCount} 张），原分享图片已保留，请重试。`,
+		};
+	}
+	if (validPaths.length > expectedCount) {
+		return {
+			ok: false,
+			error: `上传返回数量异常（返回 ${validPaths.length} 项，预期 ${expectedCount} 张），原分享图片已保留，请重试。`,
+		};
+	}
+	return { ok: true, paths: validPaths };
+}
+
+export type ShareAskAiUploadResult =
+	| { ok: true; paths: string[]; prompt: string }
+	| { ok: false; error: string };
+
+export async function uploadShareImagesForAi(
+	currentBatch: Pick<ShareBatch, "id" | "files">,
+	deps: {
+		fetchImpl?: typeof globalThis.fetch;
+		buildFormData?: (batch: Pick<ShareBatch, "id" | "files">) => Promise<FormData>;
+	} = {},
+): Promise<ShareAskAiUploadResult> {
+	const fetchFn = deps.fetchImpl ?? ((...args: Parameters<typeof globalThis.fetch>) => globalThis.fetch(...args));
+	const expectedCount = currentBatch.files.length;
+	if (expectedCount <= 0) {
+		return { ok: false, error: "没有可上传的分享图片。" };
+	}
+
+	try {
+		let form: FormData;
+		if (deps.buildFormData) {
+			form = await deps.buildFormData(currentBatch);
+		} else {
+			form = new FormData();
+			for (let i = 0; i < expectedCount; i++) {
+				const entry = currentBatch.files[i]!;
+				const res = await fetchFn(
+					`/api/android/share/${encodeURIComponent(currentBatch.id)}/file/${i}`,
+					{ cache: "no-store" },
+				);
+				if (!res.ok) {
+					return { ok: false, error: `读取分享文件「${entry.name}」失败，原分享图片已保留，请重试。` };
+				}
+				const blob = await res.blob();
+				const file = new File([blob], entry.name || `shared-${i}`, {
+					type: entry.mimeType || blob.type || "application/octet-stream",
+				});
+				form.append("files", file);
+			}
+		}
+
+		const uploadRes = await fetchFn("/api/android/attachments", {
+			method: "POST",
+			body: form,
+		});
+		const uploadData = (await uploadRes.json().catch(() => ({}))) as {
+			paths?: unknown;
+			error?: string;
+		};
+		if (!uploadRes.ok) {
+			return {
+				ok: false,
+				error: uploadData.error || `上传分享图片失败 (${uploadRes.status})，原分享图片已保留，请重试。`,
+			};
+		}
+
+		const validation = validateUploadedSharePaths(expectedCount, uploadData.paths);
+		if (!validation.ok) {
+			return validation;
+		}
+
+		const quoted = validation.paths
+			.map((p) => {
+				try {
+					return quoteFilePath(p);
+				} catch {
+					return "";
+				}
+			})
+			.filter(Boolean);
+		if (quoted.length !== expectedCount) {
+			return {
+				ok: false,
+				error: "部分上传图片路径格式无效，原分享图片已保留，请重试。",
+			};
+		}
+
+		const prompt = `${quoted.join(" ")}\n${DEFAULT_IMAGE_TUTOR_PROMPT}`;
+		await fetchFn(`/api/android/share/${encodeURIComponent(currentBatch.id)}`, {
+			method: "DELETE",
+		}).catch(() => {});
+
+		return { ok: true, paths: validation.paths, prompt };
+	} catch (err) {
+		return {
+			ok: false,
+			error: err instanceof Error ? err.message : "上传分享图片失败，原分享图片已保留，请重试。",
+		};
+	}
+}
+
 export function AndroidShareRouter({ initialShareId }: { initialShareId: string }) {
 	const router = useRouter();
 	const [shareId, setShareId] = useState(initialShareId);
@@ -72,6 +199,7 @@ export function AndroidShareRouter({ initialShareId }: { initialShareId: string 
 	const [selectedCourseId, setSelectedCourseId] = useState<string>("");
 	const [busyAction, setBusyAction] = useState<string | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
+	const [askAiFailed, setAskAiFailed] = useState(false);
 
 	// Image review modes
 	const [reviewMode, setReviewMode] = useState<"none" | "exams" | "courses">("none");
@@ -230,50 +358,22 @@ export function AndroidShareRouter({ initialShareId }: { initialShareId: string 
 		if (!batch) return;
 		setBusyAction("ask-ai");
 		setActionError(null);
-		try {
-			let attachedPaths: string[] = [];
-			try {
-				const form = await fetchStagedFilesAsFormData(batch, "files", 5);
-				const uploadRes = await fetch("/api/android/attachments", {
-					method: "POST",
-					body: form,
-				});
-				if (uploadRes.ok) {
-					const uploadData = (await uploadRes.json().catch(() => ({}))) as { paths?: unknown };
-					if (Array.isArray(uploadData.paths)) {
-						attachedPaths = uploadData.paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0);
-					}
-				}
-			} catch {
-				// Fallback to navigating with the prompt even if attachment staging fails.
-			}
-
-			const quoted = attachedPaths
-				.map((p) => {
-					try {
-						return quoteFilePath(p);
-					} catch {
-						return "";
-					}
-				})
-				.filter(Boolean);
-
-			const prompt = quoted.length > 0
-				? `${quoted.join(" ")}\n${DEFAULT_IMAGE_TUTOR_PROMPT}`
-				: DEFAULT_IMAGE_TUTOR_PROMPT;
-
-			void fetch(`/api/android/share/${encodeURIComponent(batch.id)}`, { method: "DELETE" }).catch(() => {});
-			router.replace(`/?topic=${encodeURIComponent(prompt)}`);
-		} catch (e) {
-			setActionError(e instanceof Error ? e.message : "发送图片给 AI 导师失败");
+		setAskAiFailed(false);
+		const result = await uploadShareImagesForAi(batch);
+		if (!result.ok) {
+			setActionError(result.error);
+			setAskAiFailed(true);
 			setBusyAction(null);
+			return;
 		}
-	}, [batch, fetchStagedFilesAsFormData, router]);
+		router.replace(`/?topic=${encodeURIComponent(result.prompt)}`);
+	}, [batch, router]);
 
 	const handleExtractExams = useCallback(async () => {
 		if (!batch) return;
 		setBusyAction("extract-exams");
 		setActionError(null);
+		setAskAiFailed(false);
 		try {
 			const form = await fetchStagedFilesAsFormData(batch, "images", 5);
 			const res = await fetch("/api/exams/extract-from-image", {
@@ -365,6 +465,7 @@ export function AndroidShareRouter({ initialShareId }: { initialShareId: string 
 		if (!batch) return;
 		setBusyAction("extract-courses");
 		setActionError(null);
+		setAskAiFailed(false);
 		try {
 			const form = await fetchStagedFilesAsFormData(batch, "images", 5);
 			const res = await fetch("/api/library/courses/extract-from-image", {
@@ -651,8 +752,21 @@ export function AndroidShareRouter({ initialShareId }: { initialShareId: string 
 							</div>
 
 							{actionError && (
-								<div className="mt-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-									{actionError}
+								<div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+									<span className="min-w-0 flex-1 break-words">{actionError}</span>
+									{askAiFailed && (
+										<Button
+											type="button"
+											size="sm"
+											variant="destructive"
+											disabled={Boolean(busyAction)}
+											onClick={() => void handleAskAiWithImages()}
+											className="h-7 shrink-0 px-2.5 text-xs"
+										>
+											<RotateCcwIcon className="mr-1 size-3" />
+											重试
+										</Button>
+									)}
 								</div>
 							)}
 						</section>

@@ -9,6 +9,10 @@ import {
 	readAndroidShareBatch,
 	resolveAndroidShareFile,
 } from "../src/server/android-share.ts";
+import {
+	uploadShareImagesForAi,
+	validateUploadedSharePaths,
+} from "../components/android-share-router.tsx";
 
 let tmpDataDir = "";
 
@@ -214,5 +218,198 @@ describe("android-share server utilities", () => {
 		assert.equal(fs.existsSync(dropDir), false);
 		assert.equal(fs.existsSync(keepDir), true);
 		assert.equal(readAndroidShareBatch("share_drop_001", tmpDataDir), null);
+	});
+});
+
+describe("android share image upload validation & batch preservation", () => {
+	it("rejects partial upload (5 shared, 4 returned) and empty upload in validateUploadedSharePaths", () => {
+		const partial = validateUploadedSharePaths(5, [
+			"/imports/a.png",
+			"/imports/b.png",
+			"/imports/c.png",
+			"/imports/d.png",
+		]);
+		assert.equal(partial.ok, false);
+		assert.ok(partial.error.includes("4/5"));
+
+		const empty = validateUploadedSharePaths(5, []);
+		assert.equal(empty.ok, false);
+
+		const blankEntries = validateUploadedSharePaths(2, ["/imports/a.png", "   "]);
+		assert.equal(blankEntries.ok, false);
+
+		const invalidShape = validateUploadedSharePaths(1, null);
+		assert.equal(invalidShape.ok, false);
+
+		const full = validateUploadedSharePaths(5, [
+			"/imports/1.png",
+			"/imports/2.png",
+			"/imports/3.png",
+			"/imports/4.png",
+			"/imports/5.png",
+		]);
+		assert.equal(full.ok, true);
+		assert.equal(full.paths.length, 5);
+	});
+
+	it("preserves share batch without DELETE on partial upload (5 shared, 4 returned)", async () => {
+		const files = Array.from({ length: 5 }, (_, i) => ({
+			name: `photo-${i + 1}.png`,
+			mimeType: "image/png",
+			size: 16,
+			relPath: `files/${i}.png`,
+		}));
+		const deleteCalls: string[] = [];
+
+		const mockFetch: typeof globalThis.fetch = async (input, init) => {
+			const url = String(input);
+			const method = (init?.method ?? "GET").toUpperCase();
+			if (method === "DELETE") {
+				deleteCalls.push(url);
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.includes("/file/")) {
+				return new Response(new Uint8Array([137, 80, 78, 71]), {
+					status: 200,
+					headers: { "Content-Type": "image/png" },
+				});
+			}
+			if (url === "/api/android/attachments" && method === "POST") {
+				return new Response(
+					JSON.stringify({
+						paths: ["/imports/1.png", "/imports/2.png", "/imports/3.png", "/imports/4.png"],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const result = await uploadShareImagesForAi(
+			{ id: "share_partial_5", files },
+			{ fetchImpl: mockFetch },
+		);
+		assert.equal(result.ok, false);
+		assert.equal(deleteCalls.length, 0, "share batch must NOT be deleted on partial upload");
+	});
+
+	it("preserves share batch without DELETE on empty upload or HTTP error", async () => {
+		const files = Array.from({ length: 5 }, (_, i) => ({
+			name: `photo-${i + 1}.png`,
+			mimeType: "image/png",
+			size: 16,
+			relPath: `files/${i}.png`,
+		}));
+		const deleteCalls: string[] = [];
+
+		const emptyFetch: typeof globalThis.fetch = async (input, init) => {
+			const url = String(input);
+			const method = (init?.method ?? "GET").toUpperCase();
+			if (method === "DELETE") {
+				deleteCalls.push(url);
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.includes("/file/")) {
+				return new Response(new Uint8Array([137, 80, 78, 71]), {
+					status: 200,
+					headers: { "Content-Type": "image/png" },
+				});
+			}
+			if (url === "/api/android/attachments" && method === "POST") {
+				return new Response(JSON.stringify({ paths: [] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const emptyResult = await uploadShareImagesForAi(
+			{ id: "share_empty_5", files },
+			{ fetchImpl: emptyFetch },
+		);
+		assert.equal(emptyResult.ok, false);
+		assert.equal(deleteCalls.length, 0, "share batch must NOT be deleted on empty upload");
+
+		const failedFetch: typeof globalThis.fetch = async (input, init) => {
+			const url = String(input);
+			const method = (init?.method ?? "GET").toUpperCase();
+			if (method === "DELETE") {
+				deleteCalls.push(url);
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.includes("/file/")) {
+				return new Response(new Uint8Array([137, 80, 78, 71]), {
+					status: 200,
+					headers: { "Content-Type": "image/png" },
+				});
+			}
+			return new Response(JSON.stringify({ error: "disk full" }), {
+				status: 500,
+				headers: { "Content-Type": "application/json" },
+			});
+		};
+
+		const failedResult = await uploadShareImagesForAi(
+			{ id: "share_err_5", files },
+			{ fetchImpl: failedFetch },
+		);
+		assert.equal(failedResult.ok, false);
+		assert.equal(deleteCalls.length, 0, "share batch must NOT be deleted on upload error");
+	});
+
+	it("deletes share batch only after confirming all 5 uploaded paths", async () => {
+		const files = Array.from({ length: 5 }, (_, i) => ({
+			name: `photo-${i + 1}.png`,
+			mimeType: "image/png",
+			size: 16,
+			relPath: `files/${i}.png`,
+		}));
+		const events: string[] = [];
+
+		const okFetch: typeof globalThis.fetch = async (input, init) => {
+			const url = String(input);
+			const method = (init?.method ?? "GET").toUpperCase();
+			if (method === "DELETE") {
+				events.push(`DELETE:${url}`);
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.includes("/file/")) {
+				return new Response(new Uint8Array([137, 80, 78, 71]), {
+					status: 200,
+					headers: { "Content-Type": "image/png" },
+				});
+			}
+			if (url === "/api/android/attachments" && method === "POST") {
+				events.push("POST:/api/android/attachments");
+				return new Response(
+					JSON.stringify({
+						paths: [
+							"/imports/1.png",
+							"/imports/2.png",
+							"/imports/3.png",
+							"/imports/4.png",
+							"/imports/5.png",
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const okResult = await uploadShareImagesForAi(
+			{ id: "share_ok_5", files },
+			{ fetchImpl: okFetch },
+		);
+		assert.equal(okResult.ok, true);
+		assert.equal(okResult.paths.length, 5);
+		assert.deepEqual(events, [
+			"POST:/api/android/attachments",
+			"DELETE:/api/android/share/share_ok_5",
+		]);
+		for (const p of okResult.paths) {
+			assert.ok(okResult.prompt.includes(p));
+		}
 	});
 });

@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
-import { computeLibraryStorage, getLibraryManager } from "@/src/server";
+import { getLibraryManager } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
 	try {
 		const mgr = getLibraryManager();
-		const storage = await computeLibraryStorage(mgr);
+		const storage = await mgr.getStorageSummary();
 		return NextResponse.json({ storage }, { headers: { "Cache-Control": "no-store" } });
 	} catch (error) {
 		return NextResponse.json(

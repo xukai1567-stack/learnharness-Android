@@ -5,8 +5,11 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import static org.junit.Assert.*;
 
 public class ExamReminderAndWidgetTest {
@@ -182,5 +185,321 @@ public class ExamReminderAndWidgetTest {
         assertNull(MainActivity.sanitizeInitialPath("/exams\nfoo"));
         assertNull(MainActivity.sanitizeInitialPath(""));
         assertNull(MainActivity.sanitizeInitialPath(null));
+    }
+
+    @Test
+    public void readExamsDetailedDistinguishesOkEmptyNotFoundIoErrorAndMalformed() throws Exception {
+        // Valid empty list -> OK
+        ExamStoreReader.ReadResult emptyOk = ExamStoreReader.parseExamsJsonDetailed("{\"version\":1,\"exams\":[]}");
+        assertEquals(ExamStoreReader.ReadStatus.OK, emptyOk.status);
+        assertTrue(emptyOk.exams.isEmpty());
+        assertNull(emptyOk.error);
+
+        // Malformed JSON / empty string / non-object root / non-array exams -> MALFORMED
+        assertEquals(ExamStoreReader.ReadStatus.MALFORMED, ExamStoreReader.parseExamsJsonDetailed("").status);
+        assertEquals(ExamStoreReader.ReadStatus.MALFORMED, ExamStoreReader.parseExamsJsonDetailed("{not valid").status);
+        assertEquals(ExamStoreReader.ReadStatus.MALFORMED, ExamStoreReader.parseExamsJsonDetailed("[]").status);
+        assertEquals(ExamStoreReader.ReadStatus.MALFORMED, ExamStoreReader.parseExamsJsonDetailed("{\"exams\":{}}").status);
+        assertEquals(ExamStoreReader.ReadStatus.MALFORMED, ExamStoreReader.parseExamsJsonDetailed("{\"version\":1}").status);
+
+        // Non-existent file -> NOT_FOUND
+        File missing = new File(System.getProperty("java.io.tmpdir"), "lh-nonexistent-exams-" + System.nanoTime() + ".json");
+        ExamStoreReader.ReadResult notFound = ExamStoreReader.readExamsFromFileDetailed(missing);
+        assertEquals(ExamStoreReader.ReadStatus.NOT_FOUND, notFound.status);
+        assertTrue(notFound.exams.isEmpty());
+
+        // Directory instead of regular file -> IO_ERROR
+        File dir = Files.createTempDirectory("lh-exams-dir-").toFile();
+        try {
+            ExamStoreReader.ReadResult ioErr = ExamStoreReader.readExamsFromFileDetailed(dir);
+            assertEquals(ExamStoreReader.ReadStatus.IO_ERROR, ioErr.status);
+            assertTrue(ioErr.exams.isEmpty());
+            assertNotNull(ioErr.error);
+        } finally {
+            dir.delete();
+        }
+    }
+
+    @Test
+    public void halfOpenBoundaryHandlesAdjacentExamsWidgetRefreshAndMidnightRollover() {
+        ExamStoreReader.ExamItem slot1 = new ExamStoreReader.ExamItem(
+            "e_slot1", "第一场", "2026-06-15", "09:00-10:00", null, null, "", "", 3);
+        ExamStoreReader.ExamItem slot2 = new ExamStoreReader.ExamItem(
+            "e_slot2", "第二场", "2026-06-15", "10:00-11:00", null, null, "", "", 3);
+        ExamStoreReader.ExamItem nextDay = new ExamStoreReader.ExamItem(
+            "e_next", "次日考试", "2026-06-16", "08:00-10:00", null, null, "", "", 3);
+        List<ExamStoreReader.ExamItem> exams = Arrays.asList(slot2, nextDay, slot1);
+
+        // At 09:59:59 -> slot1 still inProgress
+        ExamStoreReader.NextUpcomingExam beforeBoundary = ExamStoreReader.findNextUpcomingExam(
+            exams, LocalDateTime.of(2026, 6, 15, 9, 59, 59));
+        assertNotNull(beforeBoundary);
+        assertEquals("e_slot1", beforeBoundary.exam.id);
+        assertTrue(beforeBoundary.inProgress);
+        assertFalse(ExamStoreReader.isExamEnded(slot1, LocalDateTime.of(2026, 6, 15, 9, 59, 59)));
+
+        // At exact 10:00:00 -> slot1 ended, slot2 is inProgress
+        ExamStoreReader.NextUpcomingExam atBoundary = ExamStoreReader.findNextUpcomingExam(
+            exams, LocalDateTime.of(2026, 6, 15, 10, 0, 0));
+        assertNotNull(atBoundary);
+        assertEquals("e_slot2", atBoundary.exam.id);
+        assertEquals(0, atBoundary.daysLeft);
+        assertTrue(atBoundary.inProgress);
+        assertTrue(ExamStoreReader.isExamEnded(slot1, LocalDateTime.of(2026, 6, 15, 10, 0, 0)));
+        assertFalse(ExamStoreReader.isExamEnded(slot2, LocalDateTime.of(2026, 6, 15, 10, 0, 0)));
+
+        // Widget refresh boundary during slot1 (09:30) is exact 10:00 (not 10:01)
+        assertEquals(
+            LocalDateTime.of(2026, 6, 15, 10, 0),
+            ExamStoreReader.computeNextWidgetRefreshTime(exams, LocalDateTime.of(2026, 6, 15, 9, 30))
+        );
+        // Widget refresh boundary during slot2 (10:00) is exact 11:00 (not 11:01)
+        assertEquals(
+            LocalDateTime.of(2026, 6, 15, 11, 0),
+            ExamStoreReader.computeNextWidgetRefreshTime(exams, LocalDateTime.of(2026, 6, 15, 10, 0))
+        );
+        // After slot2 ends at 11:00 -> next refresh is midnight rollover (next day 00:01)
+        assertEquals(
+            LocalDateTime.of(2026, 6, 16, 0, 1),
+            ExamStoreReader.computeNextWidgetRefreshTime(exams, LocalDateTime.of(2026, 6, 15, 11, 0))
+        );
+
+        // Midnight rollover at 00:00:00 on 2026-06-16 -> nextDay has daysLeft == 0
+        ExamStoreReader.NextUpcomingExam atMidnight = ExamStoreReader.findNextUpcomingExam(
+            exams, LocalDateTime.of(2026, 6, 16, 0, 0, 0));
+        assertNotNull(atMidnight);
+        assertEquals("e_next", atMidnight.exam.id);
+        assertEquals(0, atMidnight.daysLeft);
+        assertFalse(atMidnight.inProgress);
+    }
+
+    @Test
+    public void delayedNotificationBodyComputesDynamicTextFromActualTime() {
+        // On-time delivery (08:00 for 09:00 exam, 60 min before start)
+        String onTime = ExamReminderReceiver.buildNotificationBody(
+            "2026-06-20", "09:00-11:00", "教三 201",
+            ExamStoreReader.KIND_BEFORE_START, 3,
+            LocalDateTime.of(2026, 6, 20, 8, 0)
+        );
+        assertTrue(onTime.contains("1 小时后开考（09:00）"));
+        assertTrue(onTime.contains("教三 201"));
+
+        // Delayed delivery (08:45 for 09:00 exam, 15 min before start) -> must NOT say "1 小时后开考"
+        String late = ExamReminderReceiver.buildNotificationBody(
+            "2026-06-20", "09:00-11:00", "教三 201",
+            ExamStoreReader.KIND_BEFORE_START, 3,
+            LocalDateTime.of(2026, 6, 20, 8, 45)
+        );
+        assertFalse(late.contains("1 小时后开考"));
+        assertTrue(late.contains("即将开考（09:00 开始）"));
+
+        // Delivered after exam started (09:10 for 09:00-11:00 exam)
+        String afterStart = ExamReminderReceiver.buildNotificationBody(
+            "2026-06-20", "09:00-11:00", "教三 201",
+            ExamStoreReader.KIND_BEFORE_START, 3,
+            LocalDateTime.of(2026, 6, 20, 9, 10)
+        );
+        assertFalse(afterStart.contains("1 小时后开考"));
+        assertTrue(afterStart.contains("考试已于 09:00 开始"));
+
+        // Early delivery on same day (06:00 for 09:00 exam)
+        String early = ExamReminderReceiver.buildNotificationBody(
+            "2026-06-20", "09:00-11:00", "",
+            ExamStoreReader.KIND_BEFORE_START, 3,
+            LocalDateTime.of(2026, 6, 20, 6, 0)
+        );
+        assertTrue(early.contains("今日 09:00 开考"));
+    }
+
+    @Test
+    public void receiverRevalidationSuppressesDeletedRescheduledEndedAndDisabledExams() {
+        ExamStoreReader.ExamItem live = new ExamStoreReader.ExamItem(
+            "e1", "高等数学（更新）", "2026-06-20", "09:00-11:00", null, null, "新教室 302", "", 3);
+        ExamStoreReader.ReadResult okWithLive = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.OK, Collections.singletonList(live), null);
+
+        // Matching, not ended -> deliver using refreshed live metadata
+        ExamReminderReceiver.DeliveryDecision valid = ExamReminderReceiver.evaluateReminderDelivery(
+            okWithLive, "e1", "2026-06-20", "09:00-11:00", "旧标题", "旧教室", 3,
+            LocalDateTime.of(2026, 6, 20, 8, 15));
+        assertTrue(valid.shouldDeliver);
+        assertFalse(valid.shouldResync);
+        assertEquals("高等数学（更新）", valid.title);
+        assertEquals("新教室 302", valid.location);
+
+        // Deleted exam -> skip and resync
+        ExamStoreReader.ReadResult okEmpty = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.OK, Collections.emptyList(), null);
+        ExamReminderReceiver.DeliveryDecision deleted = ExamReminderReceiver.evaluateReminderDelivery(
+            okEmpty, "e1", "2026-06-20", "09:00-11:00", "高等数学", "", 3,
+            LocalDateTime.of(2026, 6, 20, 8, 15));
+        assertFalse(deleted.shouldDeliver);
+        assertTrue(deleted.shouldResync);
+
+        // Rescheduled time -> skip and resync
+        ExamReminderReceiver.DeliveryDecision rescheduled = ExamReminderReceiver.evaluateReminderDelivery(
+            okWithLive, "e1", "2026-06-20", "14:00-16:00", "高等数学", "", 3,
+            LocalDateTime.of(2026, 6, 20, 8, 15));
+        assertFalse(rescheduled.shouldDeliver);
+        assertTrue(rescheduled.shouldResync);
+
+        // Already ended at exact end time 11:00 -> skip and resync
+        ExamReminderReceiver.DeliveryDecision ended = ExamReminderReceiver.evaluateReminderDelivery(
+            okWithLive, "e1", "2026-06-20", "09:00-11:00", "高等数学", "", 3,
+            LocalDateTime.of(2026, 6, 20, 11, 0));
+        assertFalse(ended.shouldDeliver);
+        assertTrue(ended.shouldResync);
+
+        // Transient IO_ERROR: deliver if scheduled exam not ended, suppress if already ended
+        ExamStoreReader.ReadResult ioErr = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.IO_ERROR, Collections.emptyList(), "disk busy");
+        assertTrue(ExamReminderReceiver.evaluateReminderDelivery(
+            ioErr, "e1", "2026-06-20", "09:00-11:00", "高等数学", "", 3,
+            LocalDateTime.of(2026, 6, 20, 8, 30)).shouldDeliver);
+        assertFalse(ExamReminderReceiver.evaluateReminderDelivery(
+            ioErr, "e1", "2026-06-20", "09:00-11:00", "高等数学", "", 3,
+            LocalDateTime.of(2026, 6, 20, 11, 0)).shouldDeliver);
+    }
+
+    @Test
+    public void schedulerPlanSyncPreservesOnReadErrorAndDiffsAndForcesOnBoot() {
+        ZoneId zone = ZoneId.of("Asia/Shanghai");
+        LocalDateTime now = LocalDateTime.of(2026, 6, 15, 10, 0);
+        ExamStoreReader.ExamItem e1 = new ExamStoreReader.ExamItem(
+            "e1", "高等数学", "2026-06-20", "09:00-11:00", null, null, "教三 201", "", 3);
+        ExamStoreReader.ExamItem e2 = new ExamStoreReader.ExamItem(
+            "e2", "线性代数", "2026-06-25", "14:00-16:00", null, null, "教二 101", "", 2);
+
+        // Initial sync schedules 4 triggers (2 per exam)
+        ExamStoreReader.ReadResult okBoth = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.OK, Arrays.asList(e1, e2), null);
+        ExamReminderScheduler.SyncPlan initial = ExamReminderScheduler.planSync(
+            okBoth, Collections.emptyMap(), 0, now, zone, false);
+        assertFalse(initial.preserveExisting);
+        assertTrue(initial.diff.toCancel.isEmpty());
+        assertEquals(4, initial.diff.toSchedule.size());
+        assertEquals(4, initial.nextSignatures.size());
+
+        // Repeated sync with unchanged exams schedules 0 and cancels 0
+        ExamReminderScheduler.SyncPlan unchanged = ExamReminderScheduler.planSync(
+            okBoth, initial.nextSignatures, 0, now, zone, false);
+        assertFalse(unchanged.preserveExisting);
+        assertTrue(unchanged.diff.toCancel.isEmpty());
+        assertTrue(unchanged.diff.toSchedule.isEmpty());
+
+        // BOOT_COMPLETED (forceReschedule = true) unconditionally reschedules all 4 alarms
+        ExamReminderScheduler.SyncPlan bootPlan = ExamReminderScheduler.planSync(
+            okBoth, initial.nextSignatures, 0, now, zone, true);
+        assertFalse(bootPlan.preserveExisting);
+        assertTrue(bootPlan.diff.toCancel.isEmpty());
+        assertEquals(4, bootPlan.diff.toSchedule.size());
+
+        // MALFORMED / IO_ERROR preserves all existing signatures and schedules bounded retries
+        ExamStoreReader.ReadResult malformed = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.MALFORMED, Collections.emptyList(), "truncated json");
+        ExamReminderScheduler.SyncPlan retry1 = ExamReminderScheduler.planSync(
+            malformed, initial.nextSignatures, 0, now, zone, false);
+        assertTrue(retry1.preserveExisting);
+        assertTrue(retry1.diff.toCancel.isEmpty());
+        assertTrue(retry1.diff.toSchedule.isEmpty());
+        assertEquals(initial.nextSignatures, retry1.nextSignatures);
+        assertEquals(ExamReminderScheduler.RETRY_BACKOFF_MS[0], retry1.retryDelayMs);
+        assertEquals(1, retry1.nextRetryCount);
+
+        // Exhausted retries (retryCount == MAX_SYNC_RETRIES) stops scheduling retries
+        ExamReminderScheduler.SyncPlan exhausted = ExamReminderScheduler.planSync(
+            malformed, initial.nextSignatures, ExamReminderScheduler.MAX_SYNC_RETRIES, now, zone, false);
+        assertTrue(exhausted.preserveExisting);
+        assertEquals(-1L, exhausted.retryDelayMs);
+
+        // Updating e1 time + deleting e2 -> cancels only e2's 2 codes, reschedules only e1's changed trigger(s)
+        ExamStoreReader.ExamItem e1Moved = new ExamStoreReader.ExamItem(
+            "e1", "高等数学", "2026-06-20", "10:00-12:00", null, null, "教三 201", "", 3);
+        ExamStoreReader.ReadResult okUpdated = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.OK, Collections.singletonList(e1Moved), null);
+        ExamReminderScheduler.SyncPlan diffPlan = ExamReminderScheduler.planSync(
+            okUpdated, initial.nextSignatures, 2, now, zone, false);
+        assertFalse(diffPlan.preserveExisting);
+        assertEquals(0, diffPlan.nextRetryCount);
+        assertEquals(2, diffPlan.diff.toCancel.size());
+        assertTrue(diffPlan.diff.toCancel.contains(ExamReminderScheduler.requestCodeFor("e2", ExamStoreReader.KIND_ADVANCE)));
+        assertTrue(diffPlan.diff.toCancel.contains(ExamReminderScheduler.requestCodeFor("e2", ExamStoreReader.KIND_BEFORE_START)));
+        assertEquals(2, diffPlan.diff.toSchedule.size()); // e1's signature includes time, so both e1 triggers update
+
+        // Valid empty list (user deleted all exams) -> cancels all remaining alarms cleanly
+        ExamStoreReader.ReadResult okEmpty = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.OK, Collections.emptyList(), null);
+        ExamReminderScheduler.SyncPlan wiped = ExamReminderScheduler.planSync(
+            okEmpty, diffPlan.nextSignatures, 0, now, zone, false);
+        assertFalse(wiped.preserveExisting);
+        assertEquals(2, wiped.diff.toCancel.size());
+        assertTrue(wiped.diff.toSchedule.isEmpty());
+        assertTrue(wiped.nextSignatures.isEmpty());
+    }
+
+    @Test
+    public void widgetStateAvoidsEmptyMessageOnReadErrors() {
+        LocalDateTime now = LocalDateTime.of(2026, 6, 15, 10, 0);
+        ExamStoreReader.ReadResult ioErr = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.IO_ERROR, Collections.emptyList(), "read failed");
+        ExamWidgetProvider.WidgetState errState = ExamWidgetProvider.resolveWidgetState(ioErr, now);
+        assertEquals(ExamWidgetProvider.WidgetState.Kind.ERROR, errState.kind);
+        assertFalse(errState.title.contains("暂无待考"));
+
+        ExamStoreReader.ReadResult emptyOk = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.OK, Collections.emptyList(), null);
+        ExamWidgetProvider.WidgetState emptyState = ExamWidgetProvider.resolveWidgetState(emptyOk, now);
+        assertEquals(ExamWidgetProvider.WidgetState.Kind.EMPTY, emptyState.kind);
+        assertTrue(emptyState.title.contains("暂无待考"));
+        assertEquals("—", emptyState.countdownNum);
+        assertEquals("无待考", emptyState.countdownUnit);
+    }
+
+    @Test
+    public void widgetCountdownTileHelpersAndHeadersCoverAllStates() {
+        ExamStoreReader.ExamItem exam = new ExamStoreReader.ExamItem(
+            "exam_tile", "编译原理", "2026-06-20", "09:00-11:00", null, null, "教二 202", "", 3);
+
+        // In progress (daysLeft == 0 && inProgress)
+        ExamStoreReader.NextUpcomingExam live = new ExamStoreReader.NextUpcomingExam(exam, 0, true);
+        assertEquals("LIVE", ExamWidgetProvider.formatCountdownNumber(live));
+        assertEquals("进行中", ExamWidgetProvider.formatCountdownUnit(live));
+
+        // Today (daysLeft == 0 && !inProgress)
+        ExamStoreReader.NextUpcomingExam today = new ExamStoreReader.NextUpcomingExam(exam, 0, false);
+        assertEquals("今", ExamWidgetProvider.formatCountdownNumber(today));
+        assertEquals("今天", ExamWidgetProvider.formatCountdownUnit(today));
+
+        // Tomorrow (daysLeft == 1)
+        ExamStoreReader.NextUpcomingExam tomorrow = new ExamStoreReader.NextUpcomingExam(exam, 1, false);
+        assertEquals("1", ExamWidgetProvider.formatCountdownNumber(tomorrow));
+        assertEquals("天后", ExamWidgetProvider.formatCountdownUnit(tomorrow));
+
+        // Multiple days left (daysLeft > 1)
+        ExamStoreReader.NextUpcomingExam multiDay = new ExamStoreReader.NextUpcomingExam(exam, 7, false);
+        assertEquals("7", ExamWidgetProvider.formatCountdownNumber(multiDay));
+        assertEquals("天后", ExamWidgetProvider.formatCountdownUnit(multiDay));
+
+        // Empty (null)
+        assertEquals("—", ExamWidgetProvider.formatCountdownNumber(null));
+        assertEquals("无待考", ExamWidgetProvider.formatCountdownUnit(null));
+
+        // resolveWidgetState populates header, countdownNum, countdownUnit accurately
+        ExamStoreReader.ReadResult ok = new ExamStoreReader.ReadResult(
+            ExamStoreReader.ReadStatus.OK, Collections.singletonList(exam), null);
+
+        ExamWidgetProvider.WidgetState inProgressState = ExamWidgetProvider.resolveWidgetState(
+            ok, LocalDateTime.of(2026, 6, 20, 9, 30));
+        assertEquals(ExamWidgetProvider.WidgetState.Kind.UPCOMING, inProgressState.kind);
+        assertEquals("正在考试", inProgressState.header);
+        assertEquals("LIVE", inProgressState.countdownNum);
+        assertEquals("进行中", inProgressState.countdownUnit);
+
+        ExamWidgetProvider.WidgetState upcomingState = ExamWidgetProvider.resolveWidgetState(
+            ok, LocalDateTime.of(2026, 6, 17, 9, 30));
+        assertEquals(ExamWidgetProvider.WidgetState.Kind.UPCOMING, upcomingState.kind);
+        assertEquals("下一场考试", upcomingState.header);
+        assertEquals("3", upcomingState.countdownNum);
+        assertEquals("天后", upcomingState.countdownUnit);
     }
 }

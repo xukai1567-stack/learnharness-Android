@@ -8,6 +8,7 @@ import {
 	exportDocumentBundle,
 	importDocumentBundle,
 	LibraryManager,
+	readWebDavSyncSettings,
 	syncLibraryWithWebDav,
 } from "../src/server/library/index.ts";
 import { authStore, readWebDavAuth, writeWebDavAuth } from "../src/store/auth.ts";
@@ -426,6 +427,441 @@ describe("Library v15: .lhdoc.zip bundles & WebDAV incremental sync", () => {
 			mgrB.store.close();
 			await fsp.rm(dirA, { recursive: true, force: true });
 			await fsp.rm(dirB, { recursive: true, force: true });
+		}
+	});
+
+	it("aborts main write on backup 507 and backup network error without fake warning or updating lastSyncAt", async () => {
+		const { createExam, readExams } = await import("../src/store/exams.ts");
+		for (const failMode of ["507", "network"] as const) {
+			const dir = await fsp.mkdtemp(path.join(os.tmpdir(), `lh-v15-bak-${failMode}-`));
+			const mgr = new LibraryManager({ rootDir: path.join(dir, "lib") });
+			const examsUrl = "https://dav.example.com/dav/LH/meta/exams.json";
+			const cacheUrl = "https://dav.example.com/dav/LH/meta/zh-cn-ui-cache.json";
+			const putUrls: string[] = [];
+
+			const mockFetch: typeof fetch = async (input, init) => {
+				const url = typeof input === "string" ? input : input.toString();
+				const method = (init?.method || "GET").toUpperCase();
+				if (method === "MKCOL") return new Response("", { status: 201 });
+				if (method === "GET") {
+					if (url === examsUrl) return new Response('{"version":1,"exams":[]}', { status: 200 });
+					if (url === cacheUrl) return new Response('{"version":1,"entries":{}}', { status: 200 });
+					return new Response("Not Found", { status: 404 });
+				}
+				if (method === "PUT") {
+					putUrls.push(url);
+					if (url.includes(".backup-")) {
+						if (failMode === "507") return new Response("Insufficient Storage", { status: 507 });
+						throw new Error("ECONNRESET");
+					}
+					return new Response("", { status: 201 });
+				}
+				return new Response("Method Not Allowed", { status: 405 });
+			};
+
+			try {
+				createExam({ title: "解剖学", date: "2027-02-01" }, dir);
+				const cacheFile = path.join(dir, "plugins", "zh-cn-ui", "data", "model-cache.json");
+				await fsp.mkdir(path.dirname(cacheFile), { recursive: true });
+				await fsp.writeFile(cacheFile, JSON.stringify({
+					version: 1,
+					entries: { Cancel: { zh: "取消", model: "mock", updatedAt: "2026-12-14T00:00:00.000Z" } },
+				}));
+
+				const report = await syncLibraryWithWebDav(mgr, {
+					direction: "both",
+					settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+					authOverride: { username: "u", password: "secret-password" },
+					fetchImpl: mockFetch,
+					dataDir: dir,
+				});
+
+				assert.equal(report.errors.length, 2);
+				assert.equal(putUrls.includes(examsUrl), false);
+				assert.equal(putUrls.includes(cacheUrl), false);
+				assert.equal(putUrls.filter((u) => u.includes(".backup-")).length, 2);
+				assert.doesNotMatch((report.warnings ?? []).join(" "), /已先创建备份|备份成功/);
+				assert.equal(readExams(dir).length, 1);
+				assert.equal(readWebDavSyncSettings(mgr.rootDir).lastSyncAt, null);
+				assert.doesNotMatch(report.errors.join(" "), /Authorization|secret-password|Insufficient Storage/);
+			} finally {
+				mgr.store.close();
+				await fsp.rm(dir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("treats weak ETag as non-strong and backs up exact raw HTTP response text", async () => {
+		const { createExam } = await import("../src/store/exams.ts");
+		const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-v15-weak-etag-"));
+		const mgr = new LibraryManager({ rootDir: path.join(dir, "lib") });
+		const examsUrl = "https://dav.example.com/dav/LH/meta/exams.json";
+		// Intentionally non-pretty raw JSON with custom spacing/key order
+		const rawRemoteText = '{"exams":[],"version":1,   "extra":true}';
+		let backupBody: string | null = null;
+		let mainPutIfMatch: string | null = null;
+		let mainPutSeen = false;
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method || "GET").toUpperCase();
+			if (method === "MKCOL") return new Response("", { status: 201 });
+			if (method === "GET") {
+				if (url === examsUrl) {
+					return new Response(rawRemoteText, { status: 200, headers: { ETag: 'W/"weak-v1"' } });
+				}
+				return new Response("Not Found", { status: 404 });
+			}
+			if (method === "PUT") {
+				if (url.includes(".backup-")) {
+					backupBody = String(init?.body ?? "");
+					return new Response("", { status: 201 });
+				}
+				if (url === examsUrl) {
+					mainPutSeen = true;
+					mainPutIfMatch = new Headers(init?.headers).get("If-Match");
+					return new Response("", { status: 201 });
+				}
+				return new Response("", { status: 201 });
+			}
+			return new Response("Method Not Allowed", { status: 405 });
+		};
+
+		try {
+			createExam({ title: "免疫学", date: "2027-03-01" }, dir);
+			const report = await syncLibraryWithWebDav(mgr, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dir,
+			});
+
+			assert.deepEqual(report.errors, []);
+			assert.equal(backupBody, rawRemoteText);
+			assert.equal(mainPutSeen, true);
+			assert.equal(mainPutIfMatch, null);
+			assert.match((report.warnings ?? []).join(" "), /已先创建备份/);
+		} finally {
+			mgr.store.close();
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("aborts without overwriting when remote changes before pre-write re-GET check without ETag", async () => {
+		const { createExam } = await import("../src/store/exams.ts");
+		const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-v15-prewrite-"));
+		const mgr = new LibraryManager({ rootDir: path.join(dir, "lib") });
+		const examsUrl = "https://dav.example.com/dav/LH/meta/exams.json";
+		let getCount = 0;
+		let mainPutCalled = false;
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method || "GET").toUpperCase();
+			if (method === "MKCOL") return new Response("", { status: 201 });
+			if (method === "GET") {
+				if (url === examsUrl) {
+					getCount++;
+					if (getCount === 1) {
+						return new Response('{"version":1,"exams":[]}', { status: 200 });
+					}
+					// Simulate concurrent remote change before main PUT
+					return new Response(
+						JSON.stringify({
+							version: 1,
+							exams: [{
+								id: "remote_concurrent",
+								title: "并发考试",
+								date: "2027-04-01",
+								reminderDays: 3,
+								createdAt: "2026-12-14T00:00:00.000Z",
+								updatedAt: "2026-12-14T00:00:00.000Z",
+							}],
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response("Not Found", { status: 404 });
+			}
+			if (method === "PUT") {
+				if (url === examsUrl) mainPutCalled = true;
+				return new Response("", { status: 201 });
+			}
+			return new Response("Method Not Allowed", { status: 405 });
+		};
+
+		try {
+			createExam({ title: "本地考试", date: "2027-04-02" }, dir);
+			const report = await syncLibraryWithWebDav(mgr, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dir,
+			});
+
+			assert.equal(getCount, 2);
+			assert.equal(mainPutCalled, false);
+			assert.equal(report.errors.length, 1);
+			assert.equal(readWebDavSyncSettings(mgr.rootDir).lastSyncAt, null);
+		} finally {
+			mgr.store.close();
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("merges concurrent index.json updates on 412 preserving both books without re-uploading bundle", async () => {
+		const dirA = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-v15-concA-"));
+		const dirB = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-v15-concB-"));
+		const mgrA = new LibraryManager({ rootDir: path.join(dirA, "lib") });
+		const mgrB = new LibraryManager({ rootDir: path.join(dirB, "lib") });
+		const indexUrl = "https://dav.example.com/dav/LH/index.json";
+
+		const remoteFiles = new Map<string, { buf: Buffer; etag: string }>();
+		let version = 1;
+		let clientBBundlePuts = 0;
+		let clientBIndexPuts = 0;
+
+		const createMockFetch = (opts?: { onClientBFirstIndexPut?: () => Promise<void> }): typeof fetch => async (input, init) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method || "GET").toUpperCase();
+			if (method === "MKCOL") return new Response("", { status: 201 });
+			if (method === "GET") {
+				const found = remoteFiles.get(url);
+				if (!found) return new Response("Not Found", { status: 404 });
+				return new Response(new Uint8Array(found.buf), { status: 200, headers: { ETag: found.etag } });
+			}
+			if (method === "PUT") {
+				if (opts?.onClientBFirstIndexPut) {
+					if (url.includes("/bundles/")) clientBBundlePuts++;
+					if (url === indexUrl) {
+						clientBIndexPuts++;
+						if (clientBIndexPuts === 1) {
+							// Interleave Client A completing its sync before Client B's index PUT lands
+							await opts.onClientBFirstIndexPut();
+						}
+					}
+				}
+				const reqHeaders = new Headers(init?.headers);
+				const existing = remoteFiles.get(url);
+				if (reqHeaders.get("If-None-Match") === "*" && existing) {
+					return new Response("Precondition Failed", { status: 412 });
+				}
+				const ifMatch = reqHeaders.get("If-Match");
+				if (ifMatch && (!existing || existing.etag !== ifMatch)) {
+					return new Response("Precondition Failed", { status: 412 });
+				}
+				const body = init?.body;
+				const buf = Buffer.isBuffer(body)
+					? body
+					: typeof body === "string"
+						? Buffer.from(body, "utf8")
+						: Buffer.from(await new Response(body as BodyInit).arrayBuffer());
+				version++;
+				const nextEtag = `"v${version}"`;
+				remoteFiles.set(url, { buf, etag: nextEtag });
+				return new Response("", { status: 201, headers: { ETag: nextEtag } });
+			}
+			return new Response("Method Not Allowed", { status: 405 });
+		};
+
+		try {
+			const fileA = path.join(dirA, "book-a.md");
+			await fsp.writeFile(fileA, "# Book A\n\nContent A.\n", "utf8");
+			const { document: docA } = await mgrA.importFileFromPath({ sourcePath: fileA, title: "教材 A" });
+
+			const fileB = path.join(dirB, "book-b.md");
+			await fsp.writeFile(fileB, "# Book B\n\nContent B.\n", "utf8");
+			const { document: docB } = await mgrB.importFileFromPath({ sourcePath: fileB, title: "教材 B" });
+
+			// Seed initial empty index with ETag "v1" so both clients start from "v1"
+			remoteFiles.set(indexUrl, {
+				buf: Buffer.from(JSON.stringify({ schemaVersion: 1, items: {}, updatedAt: "2026-12-14T00:00:00.000Z" }), "utf8"),
+				etag: '"v1"',
+			});
+
+			const reportB = await syncLibraryWithWebDav(mgrB, {
+				direction: "push",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: createMockFetch({
+					onClientBFirstIndexPut: async () => {
+						const reportA = await syncLibraryWithWebDav(mgrA, {
+							direction: "push",
+							settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+							authOverride: { username: "u", password: "p" },
+							fetchImpl: createMockFetch(),
+							dataDir: dirA,
+						});
+						assert.deepEqual(reportA.errors, []);
+					},
+				}),
+				dataDir: dirB,
+			});
+
+			assert.deepEqual(reportB.errors, []);
+			assert.equal(clientBBundlePuts, 1);
+			assert.equal(clientBIndexPuts, 2);
+			const finalIndex = JSON.parse(remoteFiles.get(indexUrl)!.buf.toString("utf8")) as {
+				items: Record<string, { title: string }>;
+			};
+			assert.equal(finalIndex.items[docA.sha256]?.title, "教材 A");
+			assert.equal(finalIndex.items[docB.sha256]?.title, "教材 B");
+		} finally {
+			mgrA.store.close();
+			mgrB.store.close();
+			await fsp.rm(dirA, { recursive: true, force: true });
+			await fsp.rm(dirB, { recursive: true, force: true });
+		}
+	});
+
+	it("forbids overwriting malformed index with local pending book while still pulling independent metadata", async () => {
+		const { readExams } = await import("../src/store/exams.ts");
+		const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-v15-bad-idx-"));
+		const mgr = new LibraryManager({ rootDir: path.join(dir, "lib") });
+		const indexUrl = "https://dav.example.com/dav/LH/index.json";
+		const examsUrl = "https://dav.example.com/dav/LH/meta/exams.json";
+		const putUrls: string[] = [];
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method || "GET").toUpperCase();
+			if (method === "MKCOL") return new Response("", { status: 201 });
+			if (method === "GET") {
+				if (url === indexUrl) return new Response("{corrupted-json", { status: 200 });
+				if (url === examsUrl) {
+					return Response.json({
+						version: 1,
+						exams: [{
+							id: "exam_from_remote",
+							title: "远端独立考试",
+							date: "2027-05-01",
+							reminderDays: 3,
+							createdAt: "2026-12-14T00:00:00.000Z",
+							updatedAt: "2026-12-14T00:00:00.000Z",
+						}],
+					});
+				}
+				return new Response("Not Found", { status: 404 });
+			}
+			if (method === "PUT") {
+				putUrls.push(url);
+				return new Response("", { status: 201 });
+			}
+			return new Response("Method Not Allowed", { status: 405 });
+		};
+
+		try {
+			const localFile = path.join(dir, "pending.md");
+			await fsp.writeFile(localFile, "# Pending Book\n\nLocal content.\n", "utf8");
+			await mgr.importFileFromPath({ sourcePath: localFile, title: "本地待推送教材" });
+
+			const report = await syncLibraryWithWebDav(mgr, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dir,
+			});
+
+			assert.ok(report.errors.length > 0);
+			assert.equal(putUrls.includes(indexUrl), false);
+			assert.equal(report.pushed, 0);
+			// Independent metadata (exams) still pulled cleanly
+			assert.equal(readExams(dir).some((e) => e.title === "远端独立考试"), true);
+			assert.equal(readWebDavSyncSettings(mgr.rootDir).lastSyncAt, null);
+		} finally {
+			mgr.store.close();
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("read-only pull sends zero write HTTP methods even when remote is 404 and local has pending data", async () => {
+		const { createExam } = await import("../src/store/exams.ts");
+		const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-v15-pull-ro-"));
+		const mgr = new LibraryManager({ rootDir: path.join(dir, "lib") });
+		const seenMethods: string[] = [];
+
+		const mockFetch: typeof fetch = async (_input, init) => {
+			const method = (init?.method || "GET").toUpperCase();
+			seenMethods.push(method);
+			if (method !== "GET") {
+				return new Response("Forbidden", { status: 403 });
+			}
+			return new Response("Not Found", { status: 404 });
+		};
+
+		try {
+			const localFile = path.join(dir, "local.md");
+			await fsp.writeFile(localFile, "# Local Book\n", "utf8");
+			await mgr.importFileFromPath({ sourcePath: localFile, title: "本地书" });
+			createExam({ title: "本地考试", date: "2027-06-01" }, dir);
+
+			const report = await syncLibraryWithWebDav(mgr, {
+				direction: "pull",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dir,
+			});
+
+			assert.deepEqual(report.errors, []);
+			const writeMethods = seenMethods.filter((m) => /^(MKCOL|PUT|DELETE|MOVE|COPY|PATCH|POST)$/.test(m));
+			assert.deepEqual(writeMethods, []);
+		} finally {
+			mgr.store.close();
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("stops and reports error on double 412 without unconditional overwrite", async () => {
+		const { createExam } = await import("../src/store/exams.ts");
+		const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-v15-double-412-"));
+		const mgr = new LibraryManager({ rootDir: path.join(dir, "lib") });
+		const examsUrl = "https://dav.example.com/dav/LH/meta/exams.json";
+		let putCount = 0;
+		const ifMatchHeaders: Array<string | null> = [];
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method || "GET").toUpperCase();
+			if (method === "MKCOL") return new Response("", { status: 201 });
+			if (method === "GET") {
+				if (url === examsUrl) {
+					return new Response('{"version":1,"exams":[]}', {
+						status: 200,
+						headers: { ETag: `"v${putCount + 1}"` },
+					});
+				}
+				return new Response("Not Found", { status: 404 });
+			}
+			if (method === "PUT" && url === examsUrl) {
+				putCount++;
+				ifMatchHeaders.push(new Headers(init?.headers).get("If-Match"));
+				return new Response("Precondition Failed", { status: 412 });
+			}
+			return new Response("", { status: 201 });
+		};
+
+		try {
+			createExam({ title: "冲突考试", date: "2027-07-01" }, dir);
+			const report = await syncLibraryWithWebDav(mgr, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dir,
+			});
+
+			assert.equal(putCount, 2);
+			assert.deepEqual(ifMatchHeaders, ['"v1"', '"v2"']);
+			assert.equal(report.errors.length, 1);
+			assert.match(report.errors[0]!, /412/);
+			assert.equal(readWebDavSyncSettings(mgr.rootDir).lastSyncAt, null);
+		} finally {
+			mgr.store.close();
+			await fsp.rm(dir, { recursive: true, force: true });
 		}
 	});
 });

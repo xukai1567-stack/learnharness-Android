@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CloudIcon, Loader2Icon, RefreshCwIcon, UploadIcon, XIcon } from "lucide-react";
+import { AlertTriangleIcon, CheckCircle2Icon, CloudIcon, Loader2Icon, RefreshCwIcon, UploadIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -249,7 +249,7 @@ export function SyncDialog({
 							<span className="font-medium text-foreground">2. WebDAV 增量同步（坚果云 / Alist / Nextcloud）</span>
 							{lastSyncAt && (
 								<span className="text-[10px] text-muted-foreground">
-									上次同步：{new Date(lastSyncAt).toLocaleString()}
+									上次成功同步：{new Date(lastSyncAt).toLocaleString()}
 								</span>
 							)}
 						</div>
@@ -319,19 +319,90 @@ export function SyncDialog({
 							</Button>
 						</div>
 
-						{report && (
-							<div className="rounded bg-muted/40 p-2 text-[11px] text-muted-foreground">
-								本次结果：推送 {report.pushed} 本 · 拉取 {report.pulled} 本 · 跳过 {report.skipped} 本
-								{typeof report.examsSynced === "number" ? ` · 考试 ${report.examsSynced} 场` : ""}
-								{typeof report.zhCacheSynced === "number" ? ` · 汉化缓存 ${report.zhCacheSynced} 条` : ""}
-								{report.warnings && report.warnings.length > 0 && (
-									<div className="mt-1 text-amber-600 dark:text-amber-400">警告：{report.warnings.join("；")}</div>
-								)}
-								{report.errors.length > 0 && (
-									<div className="mt-1 text-destructive">错误：{report.errors.join("；")}</div>
-								)}
-							</div>
-						)}
+						{report && (() => {
+							const hasErrors = report.errors.length > 0;
+							const hasPartialProgress =
+								report.pushed > 0 ||
+								report.pulled > 0 ||
+								(report.examsSynced ?? 0) > 0 ||
+								(report.zhCacheSynced ?? 0) > 0;
+							return (
+								<div
+									className={`rounded border p-2.5 text-[11px] ${
+										hasErrors
+											? "border-destructive/40 bg-destructive/5 text-foreground"
+											: "border-border bg-muted/40 text-muted-foreground"
+									}`}
+								>
+									<div className="flex items-center justify-between gap-2">
+										<div
+											className={`flex items-center gap-1.5 font-medium ${
+												hasErrors ? "text-destructive" : "text-emerald-600 dark:text-emerald-400"
+											}`}
+										>
+											{hasErrors ? (
+												<AlertTriangleIcon className="size-3.5 shrink-0" />
+											) : (
+												<CheckCircle2Icon className="size-3.5 shrink-0" />
+											)}
+											<span>
+												{hasErrors
+													? `${hasPartialProgress ? "同步部分失败" : "同步失败"}（${report.errors.length} 项错误）`
+													: "同步完成"}
+											</span>
+										</div>
+										<span className="text-[10px] text-muted-foreground">
+											{hasErrors ? "本次尝试：" : "完成时间："}
+											{new Date(report.syncedAt).toLocaleString()}
+										</span>
+									</div>
+									<div className="mt-1 text-muted-foreground">
+										推送 {report.pushed} 本 · 拉取 {report.pulled} 本 · 跳过 {report.skipped} 本
+										{typeof report.examsSynced === "number" ? ` · 考试 ${report.examsSynced} 场` : ""}
+										{typeof report.zhCacheSynced === "number" ? ` · 汉化缓存 ${report.zhCacheSynced} 条` : ""}
+									</div>
+									{report.warnings && report.warnings.length > 0 && (
+										<div className="mt-1.5 space-y-0.5 text-amber-600 dark:text-amber-400">
+											<div className="font-medium">警告（{report.warnings.length}）：</div>
+											<ul className="list-disc space-y-0.5 pl-4">
+												{report.warnings.map((w, idx) => (
+													<li key={idx}>{w}</li>
+												))}
+											</ul>
+										</div>
+									)}
+									{hasErrors && (
+										<>
+											<div className="mt-1.5 space-y-0.5 text-destructive">
+												<div className="font-medium">错误详情（{report.errors.length}）：</div>
+												<ul className="list-disc space-y-0.5 pl-4">
+													{report.errors.map((err, idx) => (
+														<li key={idx}>{err}</li>
+													))}
+												</ul>
+											</div>
+											<div className="mt-2">
+												<Button
+													type="button"
+													size="sm"
+													variant="outline"
+													disabled={busy !== null}
+													onClick={() => void handleSync()}
+													className="h-7 text-[11px]"
+												>
+													{busy === "sync" ? (
+														<Loader2Icon className="mr-1.5 size-3 animate-spin" />
+													) : (
+														<RefreshCwIcon className="mr-1.5 size-3" />
+													)}
+													重试同步
+												</Button>
+											</div>
+										</>
+									)}
+								</div>
+							);
+						})()}
 					</section>
 				</div>
 			</div>

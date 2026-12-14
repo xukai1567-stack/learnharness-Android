@@ -304,6 +304,211 @@ export async function testWebDavConnection(opts: {
 	return { ok: true, message: "WebDAV 连接与目录权限校验成功" };
 }
 
+function safeErrorMessage(err: unknown): string {
+	const msg = err instanceof Error ? err.message : String(err);
+	return msg.replace(/Authorization\s*:\s*[^\s,;]+(\s+[^\s,;]+)?/gi, "Authorization: [redacted]").slice(0, 300);
+}
+
+export function isStrongEtag(etag: string | null | undefined): boolean {
+	if (typeof etag !== "string") return false;
+	const trimmed = etag.trim();
+	if (!trimmed) return false;
+	if (/^w\//i.test(trimmed)) return false;
+	return true;
+}
+
+function getResponseEtag(res: Response): string | null {
+	return res.headers?.get?.("etag") || res.headers?.get?.("ETag") || null;
+}
+
+export function parseWebDavRemoteIndex(rawText: string): WebDavRemoteIndex {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(rawText);
+	} catch {
+		throw new Error("远端索引 JSON 解析失败");
+	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error("远端索引根节点必须为对象");
+	}
+	const obj = raw as Record<string, unknown>;
+	if (obj.schemaVersion !== 1) {
+		throw new Error(`不支持的远端索引版本: ${String(obj.schemaVersion)}`);
+	}
+	if (!obj.items || typeof obj.items !== "object" || Array.isArray(obj.items)) {
+		throw new Error("远端索引 items 字段无效");
+	}
+	const validatedItems: Record<string, WebDavRemoteItem> = {};
+	for (const [key, val] of Object.entries(obj.items as Record<string, unknown>)) {
+		if (!val || typeof val !== "object" || Array.isArray(val)) {
+			throw new Error(`远端索引条目 ${key} 格式无效`);
+		}
+		const rec = val as Record<string, unknown>;
+		if (typeof rec.sha256 !== "string" || !rec.sha256.trim()) {
+			throw new Error(`远端索引条目 ${key} 缺少有效 sha256`);
+		}
+		if (typeof rec.title !== "string" || !rec.title.trim()) {
+			throw new Error(`远端索引条目 ${key} 缺少有效 title`);
+		}
+		if (typeof rec.bundlePath !== "string" || !rec.bundlePath.trim() || rec.bundlePath.includes("..")) {
+			throw new Error(`远端索引条目 ${key} 缺少有效 bundlePath`);
+		}
+		const parseStatus: DocumentParseStatus =
+			rec.parseStatus === "parsed" ||
+			rec.parseStatus === "parsing" ||
+			rec.parseStatus === "failed" ||
+			rec.parseStatus === "unparsed"
+				? rec.parseStatus
+				: "unparsed";
+		validatedItems[key] = {
+			sha256: rec.sha256,
+			title: rec.title,
+			parseStatus,
+			bundlePath: rec.bundlePath,
+			updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : "",
+		};
+	}
+	return {
+		schemaVersion: 1,
+		items: validatedItems,
+		updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
+	};
+}
+
+interface ConditionalRemoteState {
+	remoteFound: boolean;
+	etag: string | null;
+	rawText: string | null;
+}
+
+async function conditionalPutJson<TState extends ConditionalRemoteState>(opts: {
+	url: string;
+	baseUrl: string;
+	remotePath: string;
+	backupRelPrefix: string;
+	resourceLabel: string;
+	headers: Record<string, string>;
+	fetchImpl: typeof fetch;
+	initialState: TState;
+	initialBody: string;
+	onConflictRefetch: () => Promise<{ state: TState; body: string }>;
+	warnings: string[];
+	errors: string[];
+}): Promise<boolean> {
+	const {
+		url,
+		baseUrl,
+		remotePath,
+		backupRelPrefix,
+		resourceLabel,
+		headers,
+		fetchImpl,
+		onConflictRefetch,
+		warnings,
+		errors,
+	} = opts;
+
+	let state = opts.initialState;
+	let body = opts.initialBody;
+
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const putHeaders: Record<string, string> = { ...headers, "Content-Type": "application/json" };
+
+		if (!state.remoteFound) {
+			putHeaders["If-None-Match"] = "*";
+		} else if (isStrongEtag(state.etag)) {
+			putHeaders["If-Match"] = state.etag!.trim();
+		} else {
+			// Update without strong ETag: must back up exact rawText first, then verify unchanged before PUT.
+			if (state.rawText === null) {
+				errors.push(`写入${resourceLabel}失败: 缺少远端原始快照，已中止覆盖`);
+				return false;
+			}
+			const ts = new Date().toISOString().replace(/[:.]/g, "-");
+			const backupRel = `${backupRelPrefix}.backup-${ts}.json`;
+			const backupUrl = joinWebDavUrl(baseUrl, remotePath, backupRel);
+			let backupRes: Response;
+			try {
+				backupRes = await fetchImpl(backupUrl, {
+					method: "PUT",
+					headers: { ...headers, "Content-Type": "application/json" },
+					body: state.rawText,
+				});
+			} catch (err) {
+				errors.push(`备份${resourceLabel}失败，已中止覆盖: ${safeErrorMessage(err)}`);
+				return false;
+			}
+			if (!backupRes.ok) {
+				errors.push(`备份${resourceLabel}失败 (HTTP ${backupRes.status})，已中止覆盖`);
+				return false;
+			}
+
+			warnings.push(`${resourceLabel}远程缺少强 ETag，已先创建备份 ${backupRel}`);
+
+			// Pre-write re-GET check to detect concurrent modification
+			let checkRes: Response;
+			try {
+				checkRes = await fetchImpl(url, { method: "GET", headers });
+			} catch (err) {
+				errors.push(`写入${resourceLabel}前校验远端状态失败，已中止覆盖: ${safeErrorMessage(err)}`);
+				return false;
+			}
+			if (!checkRes.ok) {
+				errors.push(`写入${resourceLabel}前校验远端状态失败 (HTTP ${checkRes.status})，已中止覆盖`);
+				return false;
+			}
+			let latestRawText: string;
+			try {
+				latestRawText = await checkRes.text();
+			} catch (err) {
+				errors.push(`写入${resourceLabel}前读取远端内容失败，已中止覆盖: ${safeErrorMessage(err)}`);
+				return false;
+			}
+			if (latestRawText !== state.rawText) {
+				errors.push(`写入${resourceLabel}前检测到远端内容已变更，已中止覆盖以避免数据丢失`);
+				return false;
+			}
+		}
+
+		let putRes: Response;
+		try {
+			putRes = await fetchImpl(url, {
+				method: "PUT",
+				headers: putHeaders,
+				body,
+			});
+		} catch (err) {
+			errors.push(`写入${resourceLabel}失败: ${safeErrorMessage(err)}`);
+			return false;
+		}
+
+		if (putRes.ok) {
+			return true;
+		}
+
+		if (putRes.status === 412 && attempt === 0) {
+			try {
+				const refetched = await onConflictRefetch();
+				state = refetched.state;
+				body = refetched.body;
+				continue;
+			} catch (err) {
+				errors.push(`同步${resourceLabel}冲突重试失败: ${safeErrorMessage(err)}`);
+				return false;
+			}
+		}
+
+		if (putRes.status === 412) {
+			errors.push(`同步${resourceLabel}冲突 (HTTP 412)，重试后仍失败，已中止覆盖`);
+		} else {
+			errors.push(`同步${resourceLabel}失败: HTTP ${putRes.status}`);
+		}
+		return false;
+	}
+
+	return false;
+}
+
 export async function syncLibraryWithWebDav(
 	mgr: LibraryManager,
 	opts?: {
@@ -326,129 +531,206 @@ export async function syncLibraryWithWebDav(
 	const headers = buildAuthHeader(username, password);
 	const fetchImpl = opts?.fetchImpl ?? fetch;
 	const direction = opts?.direction ?? "both";
-
-	await ensureWebDavDir(baseUrl, remotePath, headers, fetchImpl);
-	await ensureWebDavDir(baseUrl, `${remotePath}/bundles`, headers, fetchImpl);
-
-	const indexUrl = joinWebDavUrl(baseUrl, remotePath, "index.json");
-	let remoteIndex: WebDavRemoteIndex = {
-		schemaVersion: 1,
-		items: {},
-		updatedAt: new Date().toISOString(),
-	};
-
-	const idxRes = await fetchImpl(indexUrl, { method: "GET", headers });
-	if (idxRes.ok) {
-		try {
-			const parsed = (await idxRes.json()) as Partial<WebDavRemoteIndex>;
-			if (parsed && parsed.items && typeof parsed.items === "object") {
-				remoteIndex.items = parsed.items;
-			}
-		} catch {
-			// Start with empty index if remote index is malformed.
-		}
-	} else if (idxRes.status !== 404) {
-		throw new Error(`读取远端索引失败: HTTP ${idxRes.status}`);
-	}
+	const canPush = direction === "both" || direction === "push";
+	const canPull = direction === "both" || direction === "pull";
 
 	let pushed = 0;
 	let pulled = 0;
 	let skipped = 0;
 	const errors: string[] = [];
+	const warnings: string[] = [];
 
-	// 1. Push local docs
-	if (direction === "both" || direction === "push") {
-		const localDocs = mgr.store.listDocuments();
-		for (const doc of localDocs) {
-			const remoteItem = remoteIndex.items[doc.sha256];
-			const shouldPush = !remoteItem || (doc.parseStatus === "parsed" && remoteItem.parseStatus !== "parsed");
-			if (!shouldPush) {
-				skipped++;
-				continue;
-			}
-			const tmpZip = path.join(mgr.rootDir, "tmp", `webdav-push-${doc.id}-${Date.now()}.lhdoc.zip`);
-			try {
-				await exportDocumentBundle(mgr, doc.id, tmpZip);
-				const buf = await fsp.readFile(tmpZip);
-				const bundleRel = `bundles/${doc.sha256}.lhdoc.zip`;
-				const putRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, bundleRel), {
-					method: "PUT",
-					headers: { ...headers, "Content-Type": "application/zip" },
-					body: buf,
-				});
-				if (!putRes.ok) {
-					throw new Error(`HTTP ${putRes.status}`);
+	if (canPush) {
+		await ensureWebDavDir(baseUrl, remotePath, headers, fetchImpl);
+		await ensureWebDavDir(baseUrl, `${remotePath}/bundles`, headers, fetchImpl);
+	}
+
+	const indexUrl = joinWebDavUrl(baseUrl, remotePath, "index.json");
+
+	interface RemoteIndexState extends ConditionalRemoteState {
+		index: WebDavRemoteIndex;
+	}
+
+	const fetchRemoteIndex = async (): Promise<RemoteIndexState> => {
+		const idxRes = await fetchImpl(indexUrl, { method: "GET", headers });
+		if (idxRes.status === 404) {
+			return {
+				remoteFound: false,
+				etag: null,
+				rawText: null,
+				index: {
+					schemaVersion: 1,
+					items: {},
+					updatedAt: new Date().toISOString(),
+				},
+			};
+		}
+		if (!idxRes.ok) {
+			throw new Error(`读取远端索引失败: HTTP ${idxRes.status}`);
+		}
+		const etag = getResponseEtag(idxRes);
+		const rawText = await idxRes.text();
+		const parsed = parseWebDavRemoteIndex(rawText);
+		return {
+			remoteFound: true,
+			etag,
+			rawText,
+			index: parsed,
+		};
+	};
+
+	let indexValid = false;
+	let remoteIndexState: RemoteIndexState = {
+		remoteFound: false,
+		etag: null,
+		rawText: null,
+		index: {
+			schemaVersion: 1,
+			items: {},
+			updatedAt: new Date().toISOString(),
+		},
+	};
+
+	try {
+		remoteIndexState = await fetchRemoteIndex();
+		indexValid = true;
+	} catch (err) {
+		errors.push(`读取远端索引失败: ${safeErrorMessage(err)}`);
+		indexValid = false;
+	}
+
+	const pushedItems: Record<string, WebDavRemoteItem> = {};
+
+	if (indexValid) {
+		// 1. Push local docs
+		if (canPush) {
+			const localDocs = mgr.store.listDocuments();
+			for (const doc of localDocs) {
+				const remoteItem = remoteIndexState.index.items[doc.sha256];
+				const shouldPush = !remoteItem || (doc.parseStatus === "parsed" && remoteItem.parseStatus !== "parsed");
+				if (!shouldPush) {
+					skipped++;
+					continue;
 				}
-				remoteIndex.items[doc.sha256] = {
-					sha256: doc.sha256,
-					title: doc.title,
-					parseStatus: doc.parseStatus,
-					bundlePath: bundleRel,
+				const tmpZip = path.join(mgr.rootDir, "tmp", `webdav-push-${doc.id}-${Date.now()}.lhdoc.zip`);
+				try {
+					await exportDocumentBundle(mgr, doc.id, tmpZip);
+					const buf = await fsp.readFile(tmpZip);
+					const bundleRel = `bundles/${doc.sha256}.lhdoc.zip`;
+					const putRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, bundleRel), {
+						method: "PUT",
+						headers: { ...headers, "Content-Type": "application/zip" },
+						body: buf,
+					});
+					if (!putRes.ok) {
+						throw new Error(`HTTP ${putRes.status}`);
+					}
+					const newItem: WebDavRemoteItem = {
+						sha256: doc.sha256,
+						title: doc.title,
+						parseStatus: doc.parseStatus,
+						bundlePath: bundleRel,
+						updatedAt: new Date().toISOString(),
+					};
+					remoteIndexState.index.items[doc.sha256] = newItem;
+					pushedItems[doc.sha256] = newItem;
+					pushed++;
+				} catch (err) {
+					errors.push(`推送《${doc.title}》失败: ${safeErrorMessage(err)}`);
+				} finally {
+					await fsp.rm(tmpZip, { force: true }).catch(() => {});
+				}
+			}
+		}
+
+		// 2. Pull remote docs
+		if (canPull) {
+			for (const item of Object.values(remoteIndexState.index.items)) {
+				const localDoc = mgr.store.findDocumentBySha256(item.sha256);
+				const shouldPull = !localDoc || (item.parseStatus === "parsed" && localDoc.parseStatus !== "parsed");
+				if (!shouldPull) {
+					skipped++;
+					continue;
+				}
+				const tmpZip = path.join(mgr.rootDir, "tmp", `webdav-pull-${item.sha256.slice(0, 12)}-${Date.now()}.lhdoc.zip`);
+				try {
+					const getRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, item.bundlePath), {
+						method: "GET",
+						headers,
+					});
+					if (!getRes.ok) {
+						throw new Error(`HTTP ${getRes.status}`);
+					}
+					const buf = Buffer.from(await getRes.arrayBuffer());
+					await fsp.mkdir(path.dirname(tmpZip), { recursive: true });
+					await fsp.writeFile(tmpZip, buf);
+					const imported = await importDocumentBundle(mgr, tmpZip, { ensureCourseByName: true });
+					if (imported.status === "skipped") skipped++;
+					else pulled++;
+				} catch (err) {
+					errors.push(`拉取《${item.title}》失败: ${safeErrorMessage(err)}`);
+				} finally {
+					await fsp.rm(tmpZip, { force: true }).catch(() => {});
+				}
+			}
+		}
+
+		// Only write index.json when push is allowed, index is valid, and we actually pushed content.
+		if (canPush && pushed > 0) {
+			const buildIndexBody = (baseIndex: WebDavRemoteIndex): string => {
+				const mergedItems: Record<string, WebDavRemoteItem> = { ...baseIndex.items };
+				for (const [sha, pushedItem] of Object.entries(pushedItems)) {
+					const existing = mergedItems[sha];
+					if (
+						!existing ||
+						(pushedItem.parseStatus === "parsed" && existing.parseStatus !== "parsed") ||
+						pushedItem.updatedAt >= existing.updatedAt
+					) {
+						mergedItems[sha] = pushedItem;
+					}
+				}
+				const nextIndex: WebDavRemoteIndex = {
+					schemaVersion: 1,
+					items: mergedItems,
 					updatedAt: new Date().toISOString(),
 				};
-				pushed++;
-			} catch (err) {
-				errors.push(`推送《${doc.title}》失败: ${err instanceof Error ? err.message : String(err)}`);
-			} finally {
-				await fsp.rm(tmpZip, { force: true }).catch(() => {});
-			}
-		}
-	}
+				return JSON.stringify(nextIndex, null, 2);
+			};
 
-	// 2. Pull remote docs
-	if (direction === "both" || direction === "pull") {
-		for (const item of Object.values(remoteIndex.items)) {
-			const localDoc = mgr.store.findDocumentBySha256(item.sha256);
-			const shouldPull = !localDoc || (item.parseStatus === "parsed" && localDoc.parseStatus !== "parsed");
-			if (!shouldPull) {
-				skipped++;
-				continue;
-			}
-			const tmpZip = path.join(mgr.rootDir, "tmp", `webdav-pull-${item.sha256.slice(0, 12)}-${Date.now()}.lhdoc.zip`);
-			try {
-				const getRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, item.bundlePath), {
-					method: "GET",
-					headers,
-				});
-				if (!getRes.ok) {
-					throw new Error(`HTTP ${getRes.status}`);
-				}
-				const buf = Buffer.from(await getRes.arrayBuffer());
-				await fsp.mkdir(path.dirname(tmpZip), { recursive: true });
-				await fsp.writeFile(tmpZip, buf);
-				const imported = await importDocumentBundle(mgr, tmpZip, { ensureCourseByName: true });
-				if (imported.status === "skipped") skipped++;
-				else pulled++;
-			} catch (err) {
-				errors.push(`拉取《${item.title}》失败: ${err instanceof Error ? err.message : String(err)}`);
-			} finally {
-				await fsp.rm(tmpZip, { force: true }).catch(() => {});
-			}
-		}
-	}
-
-	if (pushed > 0 || !idxRes.ok) {
-		remoteIndex.updatedAt = new Date().toISOString();
-		const putIdx = await fetchImpl(indexUrl, {
-			method: "PUT",
-			headers: { ...headers, "Content-Type": "application/json" },
-			body: JSON.stringify(remoteIndex, null, 2),
-		});
-		if (!putIdx.ok) {
-			errors.push(`更新远端索引失败: HTTP ${putIdx.status}`);
+			await conditionalPutJson({
+				url: indexUrl,
+				baseUrl,
+				remotePath,
+				backupRelPrefix: "index",
+				resourceLabel: "远端索引",
+				headers,
+				fetchImpl,
+				initialState: remoteIndexState,
+				initialBody: buildIndexBody(remoteIndexState.index),
+				onConflictRefetch: async () => {
+					const latest = await fetchRemoteIndex();
+					return {
+						state: latest,
+						body: buildIndexBody(latest.index),
+					};
+				},
+				warnings,
+				errors,
+			});
 		}
 	}
 
 	const syncedAt = new Date().toISOString();
 	let examsSynced: number | undefined;
 	let zhCacheSynced: number | undefined;
-	const warnings: string[] = [];
 
 	// 3. Sync Exams & zh-cn-ui model cache under <remotePath>/meta/
-	try {
-		await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta"), { method: "MKCOL", headers });
-	} catch {
-		// Ignore MKCOL errors; individual PUTs will report if server blocks writes.
+	if (canPush) {
+		try {
+			await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta"), { method: "MKCOL", headers });
+		} catch {
+			// Ignore MKCOL errors; individual PUTs will report if server blocks writes.
+		}
 	}
 
 	// 3a. Exams
@@ -468,8 +750,14 @@ export async function syncLibraryWithWebDav(
 			if (!exRes.ok) {
 				throw new Error(`读取远程考试日程失败: HTTP ${exRes.status}`);
 			}
-			const etag = exRes.headers?.get?.("etag") || exRes.headers?.get?.("ETag") || null;
-			const raw = (await exRes.json()) as unknown;
+			const etag = getResponseEtag(exRes);
+			const rawText = await exRes.text();
+			let raw: unknown;
+			try {
+				raw = JSON.parse(rawText);
+			} catch {
+				throw new Error("远程考试日程 JSON 解析失败");
+			}
 			const parsed = parseExamsFile(raw);
 			const remoteTombstones = parseRemoteTombstones(raw);
 			return {
@@ -477,7 +765,7 @@ export async function syncLibraryWithWebDav(
 				remoteExams: parsed.exams,
 				remoteTombstones,
 				etag,
-				rawText: JSON.stringify(raw, null, 2),
+				rawText,
 			};
 		};
 
@@ -503,62 +791,56 @@ export async function syncLibraryWithWebDav(
 			writeExamTombstones(mergedTombstones, dataDir);
 		};
 
-		if (mergeRes.changedLocal && (direction === "both" || direction === "pull")) {
+		if (mergeRes.changedLocal && canPull) {
 			await writeLocalExamsAndTombstones(mergeRes.merged, mergeRes.mergedTombstones);
 		}
 
-		const hasExamPayload = mergeRes.merged.length > 0 || Object.keys(mergeRes.mergedTombstones).length > 0;
-		if ((direction === "both" || direction === "push") && hasExamPayload && (!remoteState.remoteFound || mergeRes.changedRemote)) {
-			const putExamsWithCondition = async (state: typeof remoteState, bodyObj: unknown) => {
-				const putHeaders: Record<string, string> = { ...headers, "Content-Type": "application/json" };
-				if (!state.remoteFound) {
-					putHeaders["If-None-Match"] = "*";
-				} else if (state.etag) {
-					putHeaders["If-Match"] = state.etag;
-				} else if (state.rawText !== null) {
-					const ts = new Date().toISOString().replace(/[:.]/g, "-");
-					const backupUrl = joinWebDavUrl(baseUrl, remotePath, `meta/exams.backup-${ts}.json`);
-					await fetchImpl(backupUrl, {
-						method: "PUT",
-						headers: { ...headers, "Content-Type": "application/json" },
-						body: state.rawText,
-					}).catch(() => {});
-					warnings.push(`考试日程远程缺少 ETag，已先创建备份 meta/exams.backup-${ts}.json`);
-				}
-				return fetchImpl(examsUrl, {
-					method: "PUT",
-					headers: putHeaders,
-					body: JSON.stringify(bodyObj, null, 2),
-				});
-			};
-
-			let putEx = await putExamsWithCondition(remoteState, {
-				version: 1,
-				exams: mergeRes.merged,
-				...(Object.keys(mergeRes.mergedTombstones).length > 0 ? { deleted: mergeRes.mergedTombstones } : {}),
-			});
-			if (putEx.status === 412) {
-				remoteState = await fetchRemoteExams();
-				mergeRes = mergeExamRecords(
-					localExams,
-					remoteState.remoteExams,
-					localTombstones,
-					remoteState.remoteTombstones,
-				);
-				if (mergeRes.changedLocal && direction === "both") {
-					await writeLocalExamsAndTombstones(mergeRes.merged, mergeRes.mergedTombstones);
-				}
-				putEx = await putExamsWithCondition(remoteState, {
+		const buildExamsBody = (merged: ExamRecord[], mergedTombstones: Record<string, string>) =>
+			JSON.stringify(
+				{
 					version: 1,
-					exams: mergeRes.merged,
-					...(Object.keys(mergeRes.mergedTombstones).length > 0 ? { deleted: mergeRes.mergedTombstones } : {}),
-				});
-			}
-			if (!putEx.ok) errors.push(`同步考试日程失败: HTTP ${putEx.status}`);
+					exams: merged,
+					...(Object.keys(mergedTombstones).length > 0 ? { deleted: mergedTombstones } : {}),
+				},
+				null,
+				2,
+			);
+
+		const hasExamPayload = mergeRes.merged.length > 0 || Object.keys(mergeRes.mergedTombstones).length > 0;
+		if (canPush && hasExamPayload && (!remoteState.remoteFound || mergeRes.changedRemote)) {
+			await conditionalPutJson({
+				url: examsUrl,
+				baseUrl,
+				remotePath,
+				backupRelPrefix: "meta/exams",
+				resourceLabel: "考试日程",
+				headers,
+				fetchImpl,
+				initialState: remoteState,
+				initialBody: buildExamsBody(mergeRes.merged, mergeRes.mergedTombstones),
+				onConflictRefetch: async () => {
+					remoteState = await fetchRemoteExams();
+					mergeRes = mergeExamRecords(
+						localExams,
+						remoteState.remoteExams,
+						localTombstones,
+						remoteState.remoteTombstones,
+					);
+					if (mergeRes.changedLocal && direction === "both") {
+						await writeLocalExamsAndTombstones(mergeRes.merged, mergeRes.mergedTombstones);
+					}
+					return {
+						state: remoteState,
+						body: buildExamsBody(mergeRes.merged, mergeRes.mergedTombstones),
+					};
+				},
+				warnings,
+				errors,
+			});
 		}
 		examsSynced = mergeRes.merged.length;
 	} catch (err) {
-		errors.push(`同步考试日程失败: ${err instanceof Error ? err.message : String(err)}`);
+		errors.push(`同步考试日程失败: ${safeErrorMessage(err)}`);
 	}
 
 	// 3b. zh-cn-ui model cache
@@ -604,14 +886,20 @@ export async function syncLibraryWithWebDav(
 			if (!cRes.ok) {
 				throw new Error(`读取远程汉化缓存失败: HTTP ${cRes.status}`);
 			}
-			const etag = cRes.headers?.get?.("etag") || cRes.headers?.get?.("ETag") || null;
-			const raw = (await cRes.json()) as unknown;
+			const etag = getResponseEtag(cRes);
+			const rawText = await cRes.text();
+			let raw: unknown;
+			try {
+				raw = JSON.parse(rawText);
+			} catch {
+				throw new Error("远程汉化缓存 JSON 解析失败");
+			}
 			const remoteCache = parseCacheEntries(raw);
 			return {
 				remoteFound: true,
 				remoteCache,
 				etag,
-				rawText: JSON.stringify(raw, null, 2),
+				rawText,
 			};
 		};
 
@@ -626,49 +914,42 @@ export async function syncLibraryWithWebDav(
 			await fsp.rename(tmp, cacheFile);
 		};
 
-		if (mergeRes.changedLocal && (direction === "both" || direction === "pull")) {
+		if (mergeRes.changedLocal && canPull) {
 			await writeLocalCache(mergeRes.merged);
 		}
-		if ((direction === "both" || direction === "push") && Object.keys(mergeRes.merged).length > 0 && (!remoteState.remoteFound || mergeRes.changedRemote)) {
-			const putCacheWithCondition = async (state: typeof remoteState, merged: Record<string, ZhCacheEntry>) => {
-				const putHeaders: Record<string, string> = { ...headers, "Content-Type": "application/json" };
-				if (!state.remoteFound) {
-					putHeaders["If-None-Match"] = "*";
-				} else if (state.etag) {
-					putHeaders["If-Match"] = state.etag;
-				} else if (state.rawText !== null) {
-					const ts = new Date().toISOString().replace(/[:.]/g, "-");
-					const backupUrl = joinWebDavUrl(baseUrl, remotePath, `meta/zh-cn-ui-cache.backup-${ts}.json`);
-					await fetchImpl(backupUrl, {
-						method: "PUT",
-						headers: { ...headers, "Content-Type": "application/json" },
-						body: state.rawText,
-					}).catch(() => {});
-					warnings.push(`汉化缓存远程缺少 ETag，已先创建备份 meta/zh-cn-ui-cache.backup-${ts}.json`);
-				}
-				return fetchImpl(cacheUrl, {
-					method: "PUT",
-					headers: putHeaders,
-					body: JSON.stringify({ version: 1, entries: merged }, null, 2),
-				});
-			};
-
-			let putCache = await putCacheWithCondition(remoteState, mergeRes.merged);
-			if (putCache.status === 412) {
-				remoteState = await fetchRemoteCache();
-				mergeRes = mergeZhCacheEntries(localCache, remoteState.remoteCache);
-				if (mergeRes.changedLocal && direction === "both") {
-					await writeLocalCache(mergeRes.merged);
-				}
-				putCache = await putCacheWithCondition(remoteState, mergeRes.merged);
-			}
-			if (!putCache.ok) errors.push(`同步汉化缓存失败: HTTP ${putCache.status}`);
+		if (canPush && Object.keys(mergeRes.merged).length > 0 && (!remoteState.remoteFound || mergeRes.changedRemote)) {
+			await conditionalPutJson({
+				url: cacheUrl,
+				baseUrl,
+				remotePath,
+				backupRelPrefix: "meta/zh-cn-ui-cache",
+				resourceLabel: "汉化缓存",
+				headers,
+				fetchImpl,
+				initialState: remoteState,
+				initialBody: JSON.stringify({ version: 1, entries: mergeRes.merged }, null, 2),
+				onConflictRefetch: async () => {
+					remoteState = await fetchRemoteCache();
+					mergeRes = mergeZhCacheEntries(localCache, remoteState.remoteCache);
+					if (mergeRes.changedLocal && direction === "both") {
+						await writeLocalCache(mergeRes.merged);
+					}
+					return {
+						state: remoteState,
+						body: JSON.stringify({ version: 1, entries: mergeRes.merged }, null, 2),
+					};
+				},
+				warnings,
+				errors,
+			});
 		}
 		zhCacheSynced = Object.keys(mergeRes.merged).length;
 	} catch (err) {
-		errors.push(`同步汉化缓存失败: ${err instanceof Error ? err.message : String(err)}`);
+		errors.push(`同步汉化缓存失败: ${safeErrorMessage(err)}`);
 	}
 
-	await writeWebDavSyncSettings({ lastSyncAt: syncedAt }, mgr.rootDir);
+	if (errors.length === 0) {
+		await writeWebDavSyncSettings({ lastSyncAt: syncedAt }, mgr.rootDir);
+	}
 	return { pushed, pulled, skipped, examsSynced, zhCacheSynced, errors, ...(warnings.length > 0 ? { warnings } : {}), syncedAt };
 }

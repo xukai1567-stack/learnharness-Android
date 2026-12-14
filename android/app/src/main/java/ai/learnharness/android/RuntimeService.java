@@ -13,6 +13,8 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -27,8 +29,14 @@ import org.json.*;
 public class RuntimeService extends Service {
     private static final String TAG = "LearnHarness";
     public static final String ACTION_CANCEL_LIBRARY_PARSE = "ai.learnharness.android.ACTION_CANCEL_LIBRARY_PARSE";
+    public static final String EXTRA_CANCEL_JOB_IDS = "ai.learnharness.android.EXTRA_CANCEL_JOB_IDS";
+    static final String LIBRARY_MANAGE_PATH = "/library";
     private static final String EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing";
     private static final int PROGRESS_SEGMENT_COLOR = 0xFF4F46E5;
+    private static final int REQ_OPEN_OPS = 1;
+    private static final int REQ_OPEN_APP = 2;
+    private static final int REQ_CANCEL_PARSE = 3;
+    private static final int REQ_OPEN_LIBRARY = 4;
     static volatile String origin, token, failure;
     static volatile boolean ready;
     private static volatile boolean activityVisible;
@@ -40,7 +48,7 @@ public class RuntimeService extends Service {
     private final Runnable idleCheck = this::checkIdleAndStop;
     private final Runnable progressPoll = this::pollLibraryProgress;
     private PendingIntent openOpsPendingIntent;
-    private PendingIntent cancelParsePendingIntent;
+    private PendingIntent openLibraryPendingIntent;
     private final Set<String> trackedActiveJobIds = new HashSet<>();
     private final Set<String> cancellingJobIds = new HashSet<>();
     private static final long IDLE_GRACE_MS = 10 * 60 * 1000L;
@@ -260,6 +268,89 @@ public class RuntimeService extends Service {
         return "/api/library/jobs/" + encoded;
     }
 
+    static List<String> resolveCancelTargetJobIds(List<String> intentBoundIds, Set<String> currentActiveIds) {
+        if (intentBoundIds == null || intentBoundIds.isEmpty() || currentActiveIds == null || currentActiveIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<String> targets = new LinkedHashSet<>();
+        for (String rawId : intentBoundIds) {
+            if (rawId == null) continue;
+            String id = rawId.trim();
+            if (!id.isEmpty() && currentActiveIds.contains(id)) {
+                targets.add(id);
+            }
+        }
+        return targets.isEmpty() ? Collections.emptyList() : new ArrayList<>(targets);
+    }
+
+    enum ProgressActionKind {
+        NONE,
+        CANCEL_SINGLE,
+        MANAGE_MULTIPLE
+    }
+
+    static final class ProgressActionSpec {
+        final ProgressActionKind kind;
+        final String label;
+        final List<String> boundJobIds;
+        final String targetPath;
+
+        ProgressActionSpec(ProgressActionKind kind, String label, List<String> boundJobIds, String targetPath) {
+            this.kind = kind;
+            this.label = label;
+            this.boundJobIds = boundJobIds;
+            this.targetPath = targetPath;
+        }
+    }
+
+    static ProgressActionSpec resolveProgressAction(Collection<String> activeJobIds) {
+        List<String> sanitized = sanitizeJobIds(activeJobIds);
+        if (sanitized.isEmpty()) {
+            return new ProgressActionSpec(ProgressActionKind.NONE, "", Collections.emptyList(), null);
+        }
+        if (sanitized.size() == 1) {
+            return new ProgressActionSpec(
+                ProgressActionKind.CANCEL_SINGLE,
+                "取消解析",
+                Collections.unmodifiableList(sanitized),
+                null
+            );
+        }
+        return new ProgressActionSpec(
+            ProgressActionKind.MANAGE_MULTIPLE,
+            "管理任务 (" + sanitized.size() + ")",
+            Collections.emptyList(),
+            LIBRARY_MANAGE_PATH
+        );
+    }
+
+    private static List<String> sanitizeJobIds(Collection<String> rawIds) {
+        if (rawIds == null || rawIds.isEmpty()) return Collections.emptyList();
+        Set<String> unique = new LinkedHashSet<>();
+        for (String rawId : rawIds) {
+            if (rawId == null) continue;
+            String id = rawId.trim();
+            if (!id.isEmpty()) unique.add(id);
+        }
+        return unique.isEmpty() ? Collections.emptyList() : new ArrayList<>(unique);
+    }
+
+    static boolean shouldUsePromotedLiveUpdate(int sdkInt, boolean canPostPromoted) {
+        return sdkInt >= 36 && canPostPromoted;
+    }
+
+    private static boolean canPostPromotedNotifications(NotificationManager nm) {
+        if (Build.VERSION.SDK_INT < 36 || nm == null) return false;
+        try {
+            java.lang.reflect.Method method = NotificationManager.class.getMethod("canPostPromotedNotifications");
+            Object result = method.invoke(nm);
+            return Boolean.TRUE.equals(result);
+        } catch (Throwable error) {
+            Log.w(TAG, "Unable to query promoted notification eligibility", error);
+            return false;
+        }
+    }
+
     private Notification buildDefaultNotification() {
         return new Notification.Builder(this, "runtime_v2")
             .setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
@@ -309,24 +400,52 @@ public class RuntimeService extends Service {
         }
     }
 
-    private Notification buildProgressNotification(int activeCount, int progress, String message) {
+    private PendingIntent buildCancelSingleJobPendingIntent(List<String> boundJobIds) {
+        Intent cancelIntent = new Intent(this, RuntimeService.class)
+            .setAction(ACTION_CANCEL_LIBRARY_PARSE)
+            .putStringArrayListExtra(EXTRA_CANCEL_JOB_IDS, new ArrayList<>(boundJobIds));
+        return PendingIntent.getService(
+            this,
+            REQ_CANCEL_PARSE,
+            cancelIntent,
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+        );
+    }
+
+    private Notification buildProgressNotification(int activeCount, List<String> activeJobIds, int progress, String message) {
         int clamped = Math.max(0, Math.min(100, progress));
-        String title = activeCount > 1
-            ? "MinerU 正在解析 " + activeCount + " 份教材 (" + clamped + "%)"
+        int displayCount = Math.max(activeCount, activeJobIds != null ? activeJobIds.size() : 0);
+        String title = displayCount > 1
+            ? "MinerU 正在解析 " + displayCount + " 份教材 (" + clamped + "%)"
             : "MinerU 正在解析教材 (" + clamped + "%)";
         String body = (message != null && !message.isEmpty()) ? message : "后台解析进行中，请勿强制停止应用";
         Notification.Builder builder = new Notification.Builder(this, "runtime_v2")
             .setSmallIcon(ai.learnharness.android.R.drawable.ic_stat_learnharness)
             .setContentTitle(title)
             .setContentText(body)
-            .addAction(new Notification.Action.Builder(null, "取消解析", cancelParsePendingIntent).build())
-            .addAction(new Notification.Action.Builder(null, "运维面板", openOpsPendingIntent).build())
             .setContentIntent(openOpsPendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true);
 
-        boolean styledLiveUpdate = Build.VERSION.SDK_INT >= 36
-            && applyLiveUpdateProgressStyle(builder, clamped, activeCount);
+        ProgressActionSpec actionSpec = resolveProgressAction(activeJobIds);
+        if (actionSpec.kind == ProgressActionKind.CANCEL_SINGLE && displayCount <= 1) {
+            builder.addAction(new Notification.Action.Builder(
+                null,
+                actionSpec.label,
+                buildCancelSingleJobPendingIntent(actionSpec.boundJobIds)
+            ).build());
+        } else if (actionSpec.kind == ProgressActionKind.MANAGE_MULTIPLE || displayCount > 1) {
+            String manageLabel = actionSpec.kind == ProgressActionKind.MANAGE_MULTIPLE
+                ? actionSpec.label
+                : "管理任务 (" + displayCount + ")";
+            builder.addAction(new Notification.Action.Builder(null, manageLabel, openLibraryPendingIntent).build());
+        }
+        builder.addAction(new Notification.Action.Builder(null, "运维面板", openOpsPendingIntent).build());
+
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        boolean canPromote = canPostPromotedNotifications(nm);
+        boolean styledLiveUpdate = shouldUsePromotedLiveUpdate(Build.VERSION.SDK_INT, canPromote)
+            && applyLiveUpdateProgressStyle(builder, clamped, displayCount);
         if (!styledLiveUpdate) {
             builder.setProgress(100, clamped, false);
         }
@@ -344,9 +463,9 @@ public class RuntimeService extends Service {
         channel.enableVibration(false);
         manager.createNotificationChannel(channel);
         Intent opsIntent = new Intent(this, MainActivity.class).putExtra(MainActivity.EXTRA_OPEN_OPS, true);
-        openOpsPendingIntent = PendingIntent.getActivity(this, 1, opsIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        Intent cancelIntent = new Intent(this, RuntimeService.class).setAction(ACTION_CANCEL_LIBRARY_PARSE);
-        cancelParsePendingIntent = PendingIntent.getService(this, 3, cancelIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        openOpsPendingIntent = PendingIntent.getActivity(this, REQ_OPEN_OPS, opsIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Intent libraryIntent = new Intent(this, MainActivity.class).putExtra(MainActivity.EXTRA_INITIAL_PATH, LIBRARY_MANAGE_PATH);
+        openLibraryPendingIntent = PendingIntent.getActivity(this, REQ_OPEN_LIBRARY, libraryIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         startForeground(1, buildDefaultNotification());
         new Thread(this::startRuntime, "learnharness-runtime").start();
     }
@@ -436,7 +555,7 @@ public class RuntimeService extends Service {
             int activeCount = 0;
             int totalProgress = 0;
             String firstMessage = "";
-            Set<String> currentActiveIds = new HashSet<>();
+            Set<String> currentActiveIds = new LinkedHashSet<>();
             try {
                 JSONObject libJobs = getJson("/api/library/jobs");
                 jobsArr = libJobs.optJSONArray("jobs");
@@ -474,7 +593,7 @@ public class RuntimeService extends Service {
                             nm.notify(1, buildCancellingNotification());
                         } else {
                             cancellingJobIds.retainAll(currentActiveIds);
-                            nm.notify(1, buildProgressNotification(count, avgProgress, msg));
+                            nm.notify(1, buildProgressNotification(count, new ArrayList<>(currentActiveIds), avgProgress, msg));
                         }
                     } else if (!trackedActiveJobIds.isEmpty()) {
                         ParseBatchOutcome outcome = classifyFinishedJobs(trackedActiveJobIds, finalJobsArr);
@@ -483,7 +602,7 @@ public class RuntimeService extends Service {
                         nm.notify(1, buildDefaultNotification());
                         if (outcome != ParseBatchOutcome.NONE) {
                             PendingIntent openApp = PendingIntent.getActivity(
-                                this, 2, new Intent(this, MainActivity.class),
+                                this, REQ_OPEN_APP, new Intent(this, MainActivity.class),
                                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
                             );
                             String title;
@@ -516,21 +635,30 @@ public class RuntimeService extends Service {
         }, "learnharness-progress-poll").start();
     }
 
-    private void cancelActiveLibraryJobs() {
+    private void cancelBoundLibraryJobs(List<String> boundJobIds) {
         if (stopping || !ready) return;
-        cancellingJobIds.addAll(trackedActiveJobIds);
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) {
-            nm.notify(1, buildCancellingNotification());
-        }
-        final Set<String> snapshot = new LinkedHashSet<>(trackedActiveJobIds);
-        new Thread(() -> {
-            Set<String> targets = new LinkedHashSet<>(snapshot);
-            try {
-                targets.addAll(extractActiveJobIds(getRaw("/api/library/jobs")));
-            } catch (IOException ignored) {
-                // Fall back to the tracked active job IDs snapshot.
+        final List<String> intentBoundIds = sanitizeJobIds(boundJobIds);
+        if (intentBoundIds.isEmpty()) return;
+
+        final Set<String> trackedSnapshot = new LinkedHashSet<>(trackedActiveJobIds);
+        final List<String> immediateTargets = resolveCancelTargetJobIds(intentBoundIds, trackedSnapshot);
+        if (!immediateTargets.isEmpty()) {
+            cancellingJobIds.addAll(immediateTargets);
+            if (trackedActiveJobIds.isEmpty() || cancellingJobIds.containsAll(trackedActiveJobIds)) {
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                if (nm != null) {
+                    nm.notify(1, buildCancellingNotification());
+                }
             }
+        }
+        new Thread(() -> {
+            Set<String> liveActiveIds = trackedSnapshot;
+            try {
+                liveActiveIds = extractActiveJobIds(getRaw("/api/library/jobs"));
+            } catch (IOException ignored) {
+                // Fall back to tracked active IDs, still strictly intersected with intentBoundIds.
+            }
+            List<String> targets = resolveCancelTargetJobIds(intentBoundIds, liveActiveIds);
             boolean allSucceeded = true;
             for (String jobId : targets) {
                 if (!postCancelJob(jobId)) {
@@ -538,13 +666,15 @@ public class RuntimeService extends Service {
                 }
             }
             final boolean cancelOk = allSucceeded;
-            final Set<String> attempted = targets;
+            final List<String> attempted = targets;
             idleHandler.post(() -> {
                 if (stopping) return;
                 if (!cancelOk) {
                     cancellingJobIds.removeAll(attempted);
-                } else {
+                } else if (!attempted.isEmpty()) {
                     cancellingJobIds.addAll(attempted);
+                } else {
+                    cancellingJobIds.removeAll(immediateTargets);
                 }
                 idleHandler.removeCallbacks(progressPoll);
                 idleHandler.postDelayed(progressPoll, PROGRESS_CANCEL_SETTLE_MS);
@@ -731,7 +861,7 @@ public class RuntimeService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_CANCEL_LIBRARY_PARSE.equals(intent.getAction())) {
-            cancelActiveLibraryJobs();
+            cancelBoundLibraryJobs(intent.getStringArrayListExtra(EXTRA_CANCEL_JOB_IDS));
         }
         return START_NOT_STICKY;
     }

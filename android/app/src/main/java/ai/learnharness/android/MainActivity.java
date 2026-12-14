@@ -42,6 +42,11 @@ public class MainActivity extends Activity {
         t.setDaemon(true);
         return t;
     });
+    private final ExecutorService examSyncExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "learnharness-exam-sync");
+        t.setDaemon(true);
+        return t;
+    });
     private ValueCallback<Uri[]> fileCallback;
     private WebMessagePort exportPort;
     private PermissionRequest audioRequest;
@@ -209,14 +214,15 @@ public class MainActivity extends Activity {
 
     private void syncExamsInBackground() {
         final Context appContext = getApplicationContext();
-        new Thread(() -> {
+        if (examSyncExecutor.isShutdown()) return;
+        examSyncExecutor.execute(() -> {
             try {
                 ExamReminderScheduler.syncAll(appContext);
                 ExamWidgetProvider.updateAllWidgets(appContext);
             } catch (Exception error) {
                 Log.w(TAG, "Exam reminder/widget sync failed", error);
             }
-        }, "learnharness-exam-sync").start();
+        });
     }
 
     private void registerOpsShortcut() {
@@ -715,6 +721,7 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
         shareExecutor.shutdown();
+        examSyncExecutor.shutdown();
         if (fileCallback != null) fileCallback.onReceiveValue(null);
         if (audioRequest != null) audioRequest.deny();
         if (exportPort != null) exportPort.close();

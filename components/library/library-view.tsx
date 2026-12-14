@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+	AlertTriangleIcon,
 	ArrowLeftIcon,
 	BookOpenIcon,
 	CheckSquareIcon,
@@ -25,11 +26,13 @@ import {
 	Loader2Icon,
 	MoreHorizontalIcon,
 	PlayIcon,
+	PlusIcon,
 	RefreshCwIcon,
 	RouteIcon,
 	SearchIcon,
 	SettingsIcon,
 	ShieldAlertIcon,
+	SlidersHorizontalIcon,
 	SparklesIcon,
 	SquareIcon,
 	Trash2Icon,
@@ -190,8 +193,50 @@ interface LightboxImage {
 	figureId?: string;
 }
 
+type ConfirmActionState =
+	| { kind: "delete_single"; doc: LibraryDocument }
+	| { kind: "delete_batch"; docs: LibraryDocument[] }
+	| { kind: "purge_original"; doc: LibraryDocument };
+
+function isDocOriginalPurged(doc: LibraryDocument, originalAvailable?: boolean): boolean {
+	const meta = doc.sourceMeta as (LibraryDocument["sourceMeta"] & { originalPurged?: boolean }) | undefined;
+	if (meta?.originalPurged) return true;
+	if (typeof originalAvailable === "boolean" && !originalAvailable) return true;
+	return false;
+}
+
 const MAX_READER_SLICE_CHARS = 40_000;
 const FALLBACK_CHUNK_CHARS = 12_000;
+const LP_VISIT_HISTORY_KEY = "lh:library:lp-visit-history";
+
+function recordLearningPathVisit(entry: {
+	pathId: string;
+	nodeId?: string;
+	docId?: string;
+	courseId?: string | null;
+}): void {
+	if (!entry.pathId || typeof window === "undefined") return;
+	try {
+		const raw = localStorage.getItem(LP_VISIT_HISTORY_KEY);
+		const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+		const list = Array.isArray(parsed)
+			? parsed.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+			: [];
+		const next = list.filter(
+			(item) => !(item.pathId === entry.pathId && (item.nodeId ?? "") === (entry.nodeId ?? "")),
+		);
+		next.unshift({
+			pathId: entry.pathId,
+			...(entry.nodeId ? { nodeId: entry.nodeId } : {}),
+			...(entry.docId ? { docId: entry.docId } : {}),
+			...(entry.courseId ? { courseId: entry.courseId } : {}),
+			visitedAt: Date.now(),
+		});
+		localStorage.setItem(LP_VISIT_HISTORY_KEY, JSON.stringify(next.slice(0, 100)));
+	} catch {
+		// Ignore quota/storage errors.
+	}
+}
 
 export function LibraryView() {
 	const router = useRouter();
@@ -240,7 +285,11 @@ export function LibraryView() {
 	const [activeChapterIdx, setActiveChapterIdx] = useState(0);
 	const [fallbackChunkIdx, setFallbackChunkIdx] = useState(0);
 	const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-	const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+	const [importMenuOpen, setImportMenuOpen] = useState(false);
+	const [manageMenuOpen, setManageMenuOpen] = useState(false);
+	const [batchMode, setBatchMode] = useState(false);
+	const [confirmAction, setConfirmAction] = useState<ConfirmActionState | null>(null);
+	const [confirmBusy, setConfirmBusy] = useState(false);
 	const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
 	const [planningLp, setPlanningLp] = useState(false);
 
@@ -263,6 +312,8 @@ export function LibraryView() {
 	const [companionPendingPrompt, setCompanionPendingPrompt] = useState<TextbookCompanionPrompt | null>(null);
 
 	const moreMenuRef = useRef<HTMLDivElement>(null);
+	const importMenuRef = useRef<HTMLDivElement>(null);
+	const manageMenuRef = useRef<HTMLDivElement>(null);
 	const typographyRef = useRef<HTMLDivElement>(null);
 	const inPageSearchInputRef = useRef<HTMLInputElement>(null);
 	const companionPromptSeqRef = useRef(0);
@@ -385,9 +436,61 @@ export function LibraryView() {
 				setTypographyOpen(false);
 			}
 		};
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key === "Escape") setTypographyOpen(false);
+		};
 		document.addEventListener("pointerdown", onDown);
-		return () => document.removeEventListener("pointerdown", onDown);
+		document.addEventListener("keydown", onKey);
+		return () => {
+			document.removeEventListener("pointerdown", onDown);
+			document.removeEventListener("keydown", onKey);
+		};
 	}, [typographyOpen]);
+
+	useEffect(() => {
+		if (!importMenuOpen) return;
+		const onDown = (e: PointerEvent) => {
+			if (importMenuRef.current && !importMenuRef.current.contains(e.target as Node)) {
+				setImportMenuOpen(false);
+			}
+		};
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key === "Escape") setImportMenuOpen(false);
+		};
+		document.addEventListener("pointerdown", onDown);
+		document.addEventListener("keydown", onKey);
+		return () => {
+			document.removeEventListener("pointerdown", onDown);
+			document.removeEventListener("keydown", onKey);
+		};
+	}, [importMenuOpen]);
+
+	useEffect(() => {
+		if (!manageMenuOpen) return;
+		const onDown = (e: PointerEvent) => {
+			if (manageMenuRef.current && !manageMenuRef.current.contains(e.target as Node)) {
+				setManageMenuOpen(false);
+			}
+		};
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key === "Escape") setManageMenuOpen(false);
+		};
+		document.addEventListener("pointerdown", onDown);
+		document.addEventListener("keydown", onKey);
+		return () => {
+			document.removeEventListener("pointerdown", onDown);
+			document.removeEventListener("keydown", onKey);
+		};
+	}, [manageMenuOpen]);
+
+	useEffect(() => {
+		if (!confirmAction) return;
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key === "Escape" && !confirmBusy) setConfirmAction(null);
+		};
+		document.addEventListener("keydown", onKey);
+		return () => document.removeEventListener("keydown", onKey);
+	}, [confirmAction, confirmBusy]);
 
 	useEffect(() => {
 		if (inPageSearchOpen) {
@@ -478,9 +581,16 @@ export function LibraryView() {
 				setMoreMenuOpen(false);
 			}
 		};
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key === "Escape") setMoreMenuOpen(false);
+		};
 		document.addEventListener("pointerdown", onDown);
+		document.addEventListener("keydown", onKey);
 
-	return () => document.removeEventListener("pointerdown", onDown);
+	return () => {
+			document.removeEventListener("pointerdown", onDown);
+			document.removeEventListener("keydown", onKey);
+		};
 	}, [moreMenuOpen]);
 
 	// Poll every 2s while parse jobs are active (pauses when tab/app is hidden).
@@ -508,11 +618,12 @@ export function LibraryView() {
 		try {
 			const raw = localStorage.getItem("lh:library:reading-pos");
 			if (!raw) return;
-			const map = JSON.parse(raw) as Record<string, { chapterIdx?: number; chunkIdx?: number }>;
+			const map = JSON.parse(raw) as Record<string, { chapterIdx?: number; chapterIndex?: number; chunkIdx?: number }>;
 			const saved = map[activeDocId];
 			if (!saved) return;
-			if (typeof saved.chapterIdx === "number" && saved.chapterIdx >= 0) {
-				setActiveChapterIdx(saved.chapterIdx);
+			const savedChapter = typeof saved.chapterIdx === "number" ? saved.chapterIdx : saved.chapterIndex;
+			if (typeof savedChapter === "number" && savedChapter >= 0) {
+				setActiveChapterIdx(savedChapter);
 			}
 			if (typeof saved.chunkIdx === "number" && saved.chunkIdx >= 0) {
 				setFallbackChunkIdx(saved.chunkIdx);
@@ -526,8 +637,31 @@ export function LibraryView() {
 		if (!activeDocId) return;
 		try {
 			const raw = localStorage.getItem("lh:library:reading-pos");
-			const map = raw ? (JSON.parse(raw) as Record<string, { chapterIdx: number; chunkIdx: number; updatedAt: number }>) : {};
-			map[activeDocId] = { chapterIdx: activeChapterIdx, chunkIdx: fallbackChunkIdx, updatedAt: Date.now() };
+			const map = raw
+				? (JSON.parse(raw) as Record<
+					string,
+					{
+						chapterIdx?: number;
+						chapterIndex?: number;
+						chunkIdx?: number;
+						pageNo?: number;
+						courseId?: string;
+						updatedAt?: number;
+					}
+				>)
+				: {};
+			const activeDocCourseId =
+				docDetail?.document.id === activeDocId
+					? (docDetail.document.courseId ?? undefined)
+					: (documents.find((d) => d.id === activeDocId)?.courseId ?? undefined);
+			map[activeDocId] = {
+				chapterIdx: activeChapterIdx,
+				chapterIndex: activeChapterIdx,
+				chunkIdx: fallbackChunkIdx,
+				...(comparePage > 0 ? { pageNo: comparePage } : {}),
+				...(activeDocCourseId ? { courseId: activeDocCourseId } : {}),
+				updatedAt: Date.now(),
+			};
 			const keys = Object.keys(map);
 			if (keys.length > 100) {
 				keys.sort((a, b) => (map[a]?.updatedAt ?? 0) - (map[b]?.updatedAt ?? 0));
@@ -537,18 +671,21 @@ export function LibraryView() {
 		} catch {
 			// Ignore quota errors.
 		}
-	}, [activeDocId, activeChapterIdx, fallbackChunkIdx]);
+	}, [activeDocId, activeChapterIdx, fallbackChunkIdx, comparePage, docDetail, documents]);
 
 	// Wire layered Android system Back gesture: Lightbox -> Popovers/Search/Companion -> Modals -> Full-screen doc preview -> Search hits.
 	useEffect(() => {
 		const win = window as Window & { __lhHandleAndroidBack?: () => boolean };
 		const handler = () => {
 			if (lightbox) { setLightbox(null); return true; }
+			if (confirmAction) { if (!confirmBusy) setConfirmAction(null); return true; }
 			if (typographyOpen) { setTypographyOpen(false); return true; }
 			if (inPageSearchOpen) { setInPageSearchOpen(false); setInPageSearchQuery(""); return true; }
 			if (companionOpen) { setCompanionOpen(false); return true; }
 			if (storageOpen) { setStorageOpen(false); return true; }
 			if (syncOpen) { setSyncOpen(false); return true; }
+			if (importMenuOpen) { setImportMenuOpen(false); return true; }
+			if (manageMenuOpen) { setManageMenuOpen(false); return true; }
 			if (moreMenuOpen) { setMoreMenuOpen(false); return true; }
 			if (consentBatch) { setConsentBatch(null); return true; }
 			if (showMobileJobs) { setShowMobileJobs(false); return true; }
@@ -561,7 +698,7 @@ export function LibraryView() {
 	return () => {
 			if (win.__lhHandleAndroidBack === handler) delete win.__lhHandleAndroidBack;
 		};
-	}, [lightbox, typographyOpen, inPageSearchOpen, companionOpen, storageOpen, syncOpen, moreMenuOpen, consentBatch, showMobileJobs, activeDocId, searchHits]);
+	}, [lightbox, confirmAction, confirmBusy, typographyOpen, inPageSearchOpen, companionOpen, storageOpen, syncOpen, importMenuOpen, manageMenuOpen, moreMenuOpen, consentBatch, showMobileJobs, activeDocId, searchHits]);
 
 	const openLightbox = (img: LightboxImage) => {
 		setLightbox(img);
@@ -635,6 +772,10 @@ export function LibraryView() {
 		`请查看教材《${doc.title}》（docId: ${doc.id}）中的图表${fig.caption ? `「${fig.caption}」` : ""}${fig.figureId || fig.pageNo ? `（${[fig.figureId ? `figureId: ${fig.figureId}` : "", fig.pageNo ? `PDF P.${fig.pageNo}` : ""].filter(Boolean).join(", ")}）` : ""}，请调用 ${fig.figureId ? "read_figure（必要时 read_page visualFallback=true）" : "read_page（必要时 visualFallback=true）"}结合原图为我详细讲解。`;
 
 	const effectiveCourseId = selectedCourseId && selectedCourseId !== "__unfiled__" ? selectedCourseId : null;
+	const studyHref =
+		effectiveCourseId && effectiveCourseId !== "all" && effectiveCourseId !== "uncategorized"
+			? `/library/study?courseId=${encodeURIComponent(effectiveCourseId)}`
+			: "/library/study";
 
 	const handleCreateCourse = async () => {
 		const name = newCourseName.trim();
@@ -846,7 +987,11 @@ export function LibraryView() {
 
 	const handleDeleteDocs = async (ids: string[]) => {
 		for (const id of ids) {
-			await fetch(`/api/library/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
+			const res = await fetch(`/api/library/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
+			if (!res.ok) {
+				const err = (await res.json().catch(() => ({}))) as { error?: string };
+				throw new Error(err.error || `删除失败 (HTTP ${res.status})`);
+			}
 		}
 		setSelectedIds((prev) => {
 			const next = new Set(prev);
@@ -855,6 +1000,58 @@ export function LibraryView() {
 		});
 		if (activeDocId && ids.includes(activeDocId)) setActiveDocId(null);
 		await fetchLibrary();
+	};
+
+	const handlePurgeOriginalPdf = async (doc: LibraryDocument) => {
+		const res = await fetch("/api/library/storage/cleanup", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ action: "purge_parsed_originals", docId: doc.id }),
+		});
+		const data = (await res.json().catch(() => ({}))) as {
+			error?: string;
+			freedBytes?: number;
+		};
+		if (!res.ok) {
+			throw new Error(data.error || `清理原 PDF 失败 (HTTP ${res.status})`);
+		}
+		if (activeDocId === doc.id) {
+			setCompareOpen(false);
+		}
+		await fetchLibrary();
+		if (activeDocId === doc.id) {
+			await fetchDocDetail(doc.id);
+		}
+		const freed = typeof data.freedBytes === "number" && data.freedBytes > 0 ? data.freedBytes : doc.sizeBytes;
+		setNotice({
+			kind: "ok",
+			text: `已清理《${doc.title}》原 PDF，释放约 ${formatBytes(freed)}（解析内容完好）`,
+		});
+	};
+
+	const executeConfirmAction = async () => {
+		if (!confirmAction || confirmBusy) return;
+		setConfirmBusy(true);
+		setNotice(null);
+		try {
+			if (confirmAction.kind === "delete_single") {
+				await handleDeleteDocs([confirmAction.doc.id]);
+				setNotice({ kind: "ok", text: `已删除《${confirmAction.doc.title}》` });
+			} else if (confirmAction.kind === "delete_batch") {
+				const count = confirmAction.docs.length;
+				await handleDeleteDocs(confirmAction.docs.map((d) => d.id));
+				setBatchMode(false);
+				setNotice({ kind: "ok", text: `已删除 ${count} 份资料` });
+			} else if (confirmAction.kind === "purge_original") {
+				await handlePurgeOriginalPdf(confirmAction.doc);
+			}
+			setConfirmAction(null);
+		} catch (e) {
+			setNotice({ kind: "err", text: e instanceof Error ? e.message : "操作失败" });
+			setConfirmAction(null);
+		} finally {
+			setConfirmBusy(false);
+		}
 	};
 
 	const handlePlanWithLearningPaths = async (doc: LibraryDocument) => {
@@ -1041,169 +1238,211 @@ export function LibraryView() {
 	return (
 		<div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
 			{/* Top Header */}
-			<header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
-				<div className="flex items-center gap-2">
+			<header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5 sm:px-4">
+				<div className="flex min-w-0 items-center gap-2">
 					<SidebarToggle />
-					<BookOpenIcon className="size-4 shrink-0 text-muted-foreground" />
-					<h1 className="text-sm font-semibold">课程资料库（Course Library）</h1>
-					<span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground whitespace-nowrap">
-						{documents.length} 份资料
+					<BookOpenIcon className="hidden size-4 shrink-0 text-muted-foreground sm:block" />
+					<h1 className="truncate text-sm font-semibold">课程资料库</h1>
+					<span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground whitespace-nowrap">
+						{documents.length} 份
 					</span>
 				</div>
 
-				<div className="flex flex-wrap items-center gap-2">
-					<select
-						aria-label="选择解析供应商"
-						value={parseProviderOverride || parserSettings.defaultProvider}
-						onChange={(e) => setParseProviderOverride(e.target.value as BuiltinParserProviderId)}
-						className="h-8 shrink-0 rounded-md border border-input bg-background px-2 text-xs"
-					>
-						<option value="native">本地原生解析</option>
-						<option value="mineru-cloud">MinerU 官方云端</option>
-						<option value="mineru-custom">自定义 MinerU 服务</option>
-						<option value="mineru-zip">MinerU ZIP 导入</option>
-					</select>
-
+				<div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
 					<Button
 						type="button"
 						size="sm"
-						variant="secondary"
-						disabled={importing}
-						onClick={() => fileInputRef.current?.click()}
-						className="h-8 shrink-0 whitespace-nowrap text-xs"
+						variant="outline"
+						onClick={() => router.push(studyHref)}
+						className="h-8 shrink-0 whitespace-nowrap px-2.5 text-xs"
 					>
-						{importing ? <Loader2Icon className="mr-1.5 size-3.5 animate-spin" /> : <UploadIcon className="mr-1.5 size-3.5" />}
-						导入文件
+						<ImageIcon className="mr-1.5 size-3.5" />
+						按题看图学
 					</Button>
 
-					<div className="hidden sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+					{/* Consolidated "+ 导入 ▾" Dropdown */}
+					<div ref={importMenuRef} className="relative shrink-0">
 						<Button
 							type="button"
 							size="sm"
-							variant="secondary"
+							variant="default"
 							disabled={importing}
-							onClick={() => void handleImportFolder()}
-							className="h-8 text-xs"
+							aria-haspopup="menu"
+							aria-expanded={importMenuOpen}
+							onClick={() => {
+								setManageMenuOpen(false);
+								setImportMenuOpen((v) => !v);
+							}}
+							className="h-8 shrink-0 whitespace-nowrap px-2.5 text-xs"
 						>
-							<FolderInputIcon className="mr-1.5 size-3.5" />
-							导入文件夹
+							{importing ? (
+								<Loader2Icon className="mr-1 size-3.5 animate-spin" />
+							) : (
+								<PlusIcon className="mr-1 size-3.5" />
+							)}
+							导入
+							<ChevronDownIcon className="ml-1 size-3 opacity-80" />
 						</Button>
-						<Button
-							type="button"
-							size="sm"
-							variant="outline"
-							disabled={importing}
-							onClick={() => zipInputRef.current?.click()}
-							className="h-8 text-xs"
-						>
-							<FileArchiveIcon className="mr-1.5 size-3.5" />
-							导入 MinerU ZIP
-						</Button>
-						<Button
-							type="button"
-							size="sm"
-							variant="ghost"
-							onClick={() => settingsDialog.open("library")}
-							className="h-8 text-xs"
-						>
-							<SettingsIcon className="mr-1 size-3.5" />
-							解析设置
-						</Button>
-						<Button
-							type="button"
-							size="sm"
-							variant="ghost"
-							onClick={() => setStorageOpen(true)}
-							className="h-8 text-xs"
-						>
-							<HardDriveIcon className="mr-1 size-3.5" />
-							存储管理
-						</Button>
-						<Button
-							type="button"
-							size="sm"
-							variant="ghost"
-							onClick={() => setSyncOpen(true)}
-							className="h-8 text-xs"
-						>
-							<CloudIcon className="mr-1 size-3.5" />
-							同步 / 迁移
-						</Button>
+						{importMenuOpen && (
+							<div
+								role="menu"
+								className="absolute right-0 top-full z-40 mt-1.5 w-48 rounded-lg border border-border bg-popover p-1 text-xs shadow-xl"
+							>
+								<button
+									type="button"
+									role="menuitem"
+									disabled={importing}
+									onClick={() => {
+										setImportMenuOpen(false);
+										fileInputRef.current?.click();
+									}}
+									className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
+								>
+									<UploadIcon className="size-3.5 shrink-0 text-muted-foreground" />
+									<span>导入文件</span>
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									disabled={importing}
+									onClick={() => {
+										setImportMenuOpen(false);
+										void handleImportFolder();
+									}}
+									className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
+								>
+									<FolderInputIcon className="size-3.5 shrink-0 text-muted-foreground" />
+									<span>导入文件夹</span>
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									disabled={importing}
+									onClick={() => {
+										setImportMenuOpen(false);
+										zipInputRef.current?.click();
+									}}
+									className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
+								>
+									<FileArchiveIcon className="size-3.5 shrink-0 text-muted-foreground" />
+									<span>导入 MinerU ZIP</span>
+								</button>
+								<hr className="my-1 border-border" />
+								<button
+									type="button"
+									role="menuitem"
+									onClick={() => {
+										setImportMenuOpen(false);
+										setCourseImportOpen(true);
+									}}
+									className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+								>
+									<SparklesIcon className="size-3.5 shrink-0 text-muted-foreground" />
+									<span>识图导入课程</span>
+								</button>
+							</div>
+						)}
 					</div>
 
-					<div className="relative sm:hidden">
+					{/* Consolidated "管理 ▾" Dropdown */}
+					<div ref={manageMenuRef} className="relative shrink-0">
 						<Button
 							type="button"
 							size="sm"
-							variant="outline"
-							aria-label="更多操作"
-							aria-expanded={headerMoreOpen}
-							onClick={() => setHeaderMoreOpen((v) => !v)}
-							className="h-8 px-2 text-xs"
+							variant={batchMode ? "secondary" : "outline"}
+							aria-haspopup="menu"
+							aria-expanded={manageMenuOpen}
+							onClick={() => {
+								setImportMenuOpen(false);
+								setManageMenuOpen((v) => !v);
+							}}
+							className="h-8 shrink-0 whitespace-nowrap px-2.5 text-xs"
 						>
-							<MoreHorizontalIcon className="size-4" />
+							<SlidersHorizontalIcon className="mr-1 size-3.5" />
+							管理
+							<ChevronDownIcon className="ml-1 size-3 opacity-80" />
 						</Button>
-						{headerMoreOpen && (
-							<>
-								<div
-									className="fixed inset-0 z-30"
-									onClick={() => setHeaderMoreOpen(false)}
-								/>
-								<div className="absolute right-0 top-full z-40 mt-1 w-44 rounded-md border border-border bg-popover p-1 text-xs shadow-lg">
-									<button
-										type="button"
-										disabled={importing}
-										onClick={() => {
-											setHeaderMoreOpen(false);
-											void handleImportFolder();
-										}}
-										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
+						{manageMenuOpen && (
+							<div
+								role="menu"
+								className="absolute right-0 top-full z-40 mt-1.5 w-56 rounded-lg border border-border bg-popover p-1.5 text-xs shadow-xl"
+							>
+								<div className="px-2 py-1.5">
+									<label
+										htmlFor="library-parser-provider-select"
+										className="mb-1 block text-[11px] font-medium text-muted-foreground"
 									>
-										<FolderInputIcon className="size-3.5 shrink-0" /> 导入文件夹
-									</button>
-									<button
-										type="button"
-										disabled={importing}
-										onClick={() => {
-											setHeaderMoreOpen(false);
-											zipInputRef.current?.click();
-										}}
-										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
+										解析引擎
+									</label>
+									<select
+										id="library-parser-provider-select"
+										aria-label="选择解析供应商"
+										value={parseProviderOverride || parserSettings.defaultProvider}
+										onChange={(e) => setParseProviderOverride(e.target.value as BuiltinParserProviderId)}
+										className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground"
 									>
-										<FileArchiveIcon className="size-3.5 shrink-0" /> 导入 MinerU ZIP
-									</button>
-									<button
-										type="button"
-										onClick={() => {
-											setHeaderMoreOpen(false);
-											settingsDialog.open("library");
-										}}
-										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
-									>
-										<SettingsIcon className="size-3.5 shrink-0" /> 解析设置
-									</button>
-									<button
-										type="button"
-										onClick={() => {
-											setHeaderMoreOpen(false);
-											setStorageOpen(true);
-										}}
-										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
-									>
-										<HardDriveIcon className="size-3.5 shrink-0" /> 存储管理
-									</button>
-									<button
-										type="button"
-										onClick={() => {
-											setHeaderMoreOpen(false);
-											setSyncOpen(true);
-										}}
-										className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
-									>
-										<CloudIcon className="size-3.5 shrink-0" /> 同步 / 迁移
-									</button>
+										<option value="native">本地原生解析</option>
+										<option value="mineru-cloud">MinerU 官方云端</option>
+										<option value="mineru-custom">自定义 MinerU 服务</option>
+										<option value="mineru-zip">MinerU ZIP 导入</option>
+									</select>
 								</div>
-							</>
+								<hr className="my-1 border-border" />
+								<button
+									type="button"
+									role="menuitem"
+									onClick={() => {
+										setManageMenuOpen(false);
+										setBatchMode((prev) => {
+											if (prev) setSelectedIds(new Set());
+											return !prev;
+										});
+									}}
+									className="flex w-full items-center justify-between gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+								>
+									<span className="flex items-center gap-2">
+										<CheckSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
+										<span>{batchMode ? "退出批量选择" : "批量选择"}</span>
+									</span>
+									{batchMode && <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] text-primary">已开启</span>}
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									onClick={() => {
+										setManageMenuOpen(false);
+										setSyncOpen(true);
+									}}
+									className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+								>
+									<CloudIcon className="size-3.5 shrink-0 text-muted-foreground" />
+									<span>WebDAV 同步 / 迁移</span>
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									onClick={() => {
+										setManageMenuOpen(false);
+										setStorageOpen(true);
+									}}
+									className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+								>
+									<HardDriveIcon className="size-3.5 shrink-0 text-muted-foreground" />
+									<span>存储管理</span>
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									onClick={() => {
+										setManageMenuOpen(false);
+										settingsDialog.open("library");
+									}}
+									className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+								>
+									<SettingsIcon className="size-3.5 shrink-0 text-muted-foreground" />
+									<span>解析设置</span>
+								</button>
+							</div>
 						)}
 					</div>
 				</div>
@@ -1637,7 +1876,7 @@ export function LibraryView() {
 						docDetail ? (companionOpen ? "hidden md:flex lg:hidden" : "hidden md:flex") : "flex",
 					)}
 				>
-					{visibleDocuments.length > 0 && searchHits === null && (
+					{visibleDocuments.length > 0 && searchHits === null && (batchMode || selectedDocs.length > 0) && (
 						<div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-accent/30 px-3 py-2 text-xs">
 							<div className="flex items-center gap-2">
 								<Button
@@ -1668,36 +1907,50 @@ export function LibraryView() {
 									</button>
 								)}
 							</div>
-							{selectedDocs.length > 0 && (
-								<div className="flex flex-wrap items-center gap-1.5">
-									<Button
-										type="button"
-										size="sm"
-										variant="secondary"
-										onClick={openClassifyModal}
-										className="h-7 text-xs"
-									>
-										<FolderInputIcon className="mr-1 size-3" /> 归类到文件夹
-									</Button>
-									<Button
-										type="button"
-										size="sm"
-										onClick={() => requestParseDocs(selectedDocs, false)}
-										className="h-7 text-xs"
-									>
-										<PlayIcon className="mr-1 size-3" /> 批量解析
-									</Button>
-									<Button
-										type="button"
-										size="sm"
-										variant="destructive"
-										onClick={() => void handleDeleteDocs(selectedDocs.map((d) => d.id))}
-										className="h-7 text-xs"
-									>
-										<Trash2Icon className="mr-1 size-3" /> 批量删除
-									</Button>
-								</div>
-							)}
+							<div className="flex flex-wrap items-center gap-1.5">
+								{selectedDocs.length > 0 && (
+									<>
+										<Button
+											type="button"
+											size="sm"
+											variant="secondary"
+											onClick={openClassifyModal}
+											className="h-7 text-xs"
+										>
+											<FolderInputIcon className="mr-1 size-3" /> 归类到文件夹
+										</Button>
+										<Button
+											type="button"
+											size="sm"
+											onClick={() => requestParseDocs(selectedDocs, false)}
+											className="h-7 text-xs"
+										>
+											<PlayIcon className="mr-1 size-3" /> 批量解析
+										</Button>
+										<Button
+											type="button"
+											size="sm"
+											variant="destructive"
+											onClick={() => setConfirmAction({ kind: "delete_batch", docs: selectedDocs })}
+											className="h-7 text-xs"
+										>
+											<Trash2Icon className="mr-1 size-3" /> 批量删除
+										</Button>
+									</>
+								)}
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									onClick={() => {
+										setBatchMode(false);
+										setSelectedIds(new Set());
+									}}
+									className="h-7 px-2 text-xs text-muted-foreground"
+								>
+									完成
+								</Button>
+							</div>
 						</div>
 					)}
 
@@ -1797,7 +2050,11 @@ export function LibraryView() {
 												</div>
 												<div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
 													<span data-lhzh-skip="" className="truncate">{doc.originalFilename}</span>
-													<span>{formatBytes(doc.sizeBytes)}</span>
+													{doc.parseStatus === "parsed" && isDocOriginalPurged(doc) ? (
+														<span className="rounded bg-muted px-1 text-[10px]">原 PDF 已清理</span>
+													) : (
+														<span>{formatBytes(doc.sizeBytes)}</span>
+													)}
 													{doc.folder && <span className="rounded bg-muted px-1">/{doc.folder}</span>}
 													{doc.activeProvider && <span className="font-mono text-[10px]">{doc.activeProvider}</span>}
 												</div>
@@ -1818,7 +2075,7 @@ export function LibraryView() {
 													type="button"
 													size="sm"
 													variant="ghost"
-													onClick={() => void handleDeleteDocs([doc.id])}
+													onClick={() => setConfirmAction({ kind: "delete_single", doc })}
 													aria-label="删除资料"
 													className="h-7 px-1.5 text-muted-foreground hover:text-destructive"
 												>
@@ -1834,30 +2091,41 @@ export function LibraryView() {
 				</section>
 
 				{/* Right Pane: Multimodal Document Detail & Preview (full-screen on mobile portrait, split with AI Companion on lg+) */}
-				{docDetail && (
+				{docDetail && (() => {
+					const originalPurged = isDocOriginalPurged(docDetail.document, docDetail.originalAvailable);
+					const canPurgeOriginal =
+						docDetail.document.parseStatus === "parsed" && !originalPurged && docDetail.document.sizeBytes > 0;
+					const canComparePdf = docDetail.isPdf && docDetail.originalAvailable && !originalPurged;
+
+					return (
 					<aside
 						className={cn(
 							"flex min-h-0 flex-1 w-full flex-col overflow-hidden bg-background md:flex-none md:w-[46%]",
 							companionOpen && "lg:flex-1 lg:w-auto",
 						)}
 					>
-						<div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5 md:px-4">
-							<div className="flex min-w-0 items-center gap-2">
+						<div className="flex items-center justify-between gap-1.5 border-b border-border px-2.5 py-2 sm:px-4">
+							<div className="flex min-w-0 items-center gap-1.5">
 								<Button
 									type="button"
 									size="sm"
 									variant="ghost"
 									onClick={() => setActiveDocId(null)}
-									className="h-7 shrink-0 px-1.5 text-xs md:hidden"
+									className="h-7 shrink-0 px-1.5 text-xs"
 									aria-label="返回资料列表"
 								>
-									<ArrowLeftIcon className="mr-0.5 size-4" /> 返回
+									<ArrowLeftIcon className="size-4" />
+									<span className="ml-0.5 hidden sm:inline">返回</span>
 								</Button>
 								<div className="min-w-0">
-									<h2 className="truncate text-xs font-semibold">{docDetail.document.title}</h2>
-									<p className="truncate font-mono text-[10px] text-muted-foreground">
-										ID: {docDetail.document.id} · SHA256: {docDetail.document.sha256.slice(0, 12)}…
-									</p>
+									<div className="flex items-center gap-1.5">
+										<h2 className="truncate text-xs font-semibold sm:text-sm">{docDetail.document.title}</h2>
+										{docDetail.document.parseStatus === "parsed" && originalPurged && (
+											<span className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground sm:inline-block">
+												原 PDF 已清理
+											</span>
+										)}
+									</div>
 								</div>
 							</div>
 							<div className="flex shrink-0 items-center gap-1">
@@ -1959,21 +2227,13 @@ export function LibraryView() {
 								>
 									<SparklesIcon className="mr-1 size-3" /> AI 伴读
 								</Button>
-								<Button
-									type="button"
-									size="sm"
-									variant="outline"
-									onClick={() => startTeachingWithPrompt(promptForDocument(docDetail.document))}
-									className="hidden h-7 shrink-0 whitespace-nowrap px-2 text-[11px] sm:inline-flex"
-								>
-									<SparklesIcon className="mr-1 size-3" /> 教学
-								</Button>
 								<div ref={moreMenuRef} className="relative shrink-0">
 									<Button
 										type="button"
 										size="sm"
-										variant="outline"
+										variant="ghost"
 										aria-label="更多操作"
+										aria-haspopup="menu"
 										aria-expanded={moreMenuOpen}
 										onClick={() => setMoreMenuOpen((v) => !v)}
 										className="h-7 w-7 shrink-0 p-0"
@@ -1981,110 +2241,187 @@ export function LibraryView() {
 										<MoreHorizontalIcon className="size-4" />
 									</Button>
 									{moreMenuOpen && (
-										<div className="absolute right-0 top-8 z-30 w-44 rounded-lg border border-border bg-card p-1 text-xs shadow-xl">
-											{docDetail.markdown !== null && (
-												<a
-													href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/export?format=markdown`}
-													onClick={() => setMoreMenuOpen(false)}
-													className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
-												>
-													<DownloadIcon className="size-3.5 shrink-0" /> 导出 Markdown
-												</a>
-											)}
-											{docDetail.originalAvailable ? (
-												<a
-													href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/export?format=original`}
-													onClick={() => setMoreMenuOpen(false)}
-													className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
-												>
-													<DownloadIcon className="size-3.5 shrink-0" /> 下载原文件
-												</a>
-											) : (
-												<div className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left text-muted-foreground">
-													<DownloadIcon className="size-3.5 shrink-0" /> 原文件已清理
-												</div>
-											)}
+										<div
+											role="menu"
+											className="absolute right-0 top-8 z-30 w-56 rounded-lg border border-border bg-popover p-1 text-xs shadow-xl"
+										>
 											<button
 												type="button"
+												role="menuitem"
 												disabled={planningLp}
 												onClick={() => {
 													setMoreMenuOpen(false);
 													void handlePlanWithLearningPaths(docDetail.document);
 												}}
-												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
+												className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent disabled:opacity-50"
 											>
-												<RouteIcon className="size-3.5 shrink-0" /> 用 Learning Paths 规划
+												<RouteIcon className="size-3.5 shrink-0 text-muted-foreground" />
+												<span>用 Learning Paths 规划</span>
 											</button>
-											<a
-												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
-												onClick={() => setMoreMenuOpen(false)}
-												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+											{docDetail.isPdf && (
+												canComparePdf ? (
+													<button
+														type="button"
+														role="menuitem"
+														onClick={() => {
+															setMoreMenuOpen(false);
+															setDetailTab("markdown");
+															setCompareOpen((v) => !v);
+														}}
+														className="flex w-full items-center justify-between gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+													>
+														<span className="flex items-center gap-2">
+															<Columns2Icon className="size-3.5 shrink-0 text-muted-foreground" />
+															<span>对照原页</span>
+														</span>
+														{compareOpen && (
+															<span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] text-primary">已开启</span>
+														)}
+													</button>
+												) : (
+													<button
+														type="button"
+														role="menuitem"
+														disabled
+														className="flex w-full cursor-not-allowed items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left text-muted-foreground opacity-60"
+													>
+														<Columns2Icon className="size-3.5 shrink-0" />
+														<span>对照原页（已清理）</span>
+													</button>
+												)
+											)}
+											<button
+												type="button"
+												role="menuitem"
+												onClick={() => {
+													setMoreMenuOpen(false);
+													startTeachingWithPrompt(promptForDocument(docDetail.document));
+												}}
+												className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
 											>
-												<ListTreeIcon className="size-3.5 shrink-0" /> 导出学习路径包
-											</a>
-											<a
-												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/bundle`}
-												onClick={() => setMoreMenuOpen(false)}
-												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
-											>
-												<FileArchiveIcon className="size-3.5 shrink-0" /> 导出迁移包 (.lhdoc.zip)
-											</a>
-											{docDetail.originalAvailable && (
+												<SparklesIcon className="size-3.5 shrink-0 text-muted-foreground" />
+												<span>用此教材开课教学</span>
+											</button>
+											<hr className="my-1 border-border" />
+											{docDetail.markdown !== null && (
+												<a
+													role="menuitem"
+													href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/export?format=markdown`}
+													onClick={() => setMoreMenuOpen(false)}
+													className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+												>
+													<DownloadIcon className="size-3.5 shrink-0 text-muted-foreground" />
+													<span>导出 MD</span>
+												</a>
+											)}
+											{!originalPurged && docDetail.originalAvailable ? (
+												<a
+													role="menuitem"
+													href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/export?format=original`}
+													onClick={() => setMoreMenuOpen(false)}
+													className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+												>
+													<DownloadIcon className="size-3.5 shrink-0 text-muted-foreground" />
+													<span>下载原文件</span>
+												</a>
+											) : (
 												<button
 													type="button"
+													role="menuitem"
+													disabled
+													className="flex w-full cursor-not-allowed items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left text-muted-foreground opacity-60"
+												>
+													<DownloadIcon className="size-3.5 shrink-0" />
+													<span>下载原文件（已清理）</span>
+												</button>
+											)}
+											<a
+												role="menuitem"
+												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/bundle`}
+												onClick={() => setMoreMenuOpen(false)}
+												className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+											>
+												<FileArchiveIcon className="size-3.5 shrink-0 text-muted-foreground" />
+												<span>导出资料包 (.lhdoc.zip)</span>
+											</a>
+											<a
+												role="menuitem"
+												href={`/api/library/documents/${encodeURIComponent(docDetail.document.id)}/learning-path?download=1`}
+												onClick={() => setMoreMenuOpen(false)}
+												className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
+											>
+												<ListTreeIcon className="size-3.5 shrink-0 text-muted-foreground" />
+												<span>导出学习路径包</span>
+											</a>
+											<hr className="my-1 border-border" />
+											{!originalPurged && docDetail.originalAvailable && (
+												<button
+													type="button"
+													role="menuitem"
 													onClick={() => {
 														setMoreMenuOpen(false);
 														requestParseDocs([docDetail.document], true);
 													}}
-													className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+													className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
 												>
-													<RefreshCwIcon className="size-3.5 shrink-0" /> 重新解析
+													<RefreshCwIcon className="size-3.5 shrink-0 text-muted-foreground" />
+													<span>重新解析</span>
 												</button>
 											)}
 											<button
 												type="button"
+												role="menuitem"
 												onClick={() => {
 													setMoreMenuOpen(false);
 													setRenamingDoc({ id: docDetail.document.id, title: docDetail.document.title });
 												}}
-												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
+												className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
 											>
-												<FileTextIcon className="size-3.5 shrink-0" /> 重命名标题
+												<FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
+												<span>重命名标题</span>
 											</button>
-											<button
-												type="button"
-												onClick={() => {
-													setMoreMenuOpen(false);
-													setStorageOpen(true);
-												}}
-												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left hover:bg-accent"
-											>
-												<HardDriveIcon className="size-3.5 shrink-0" /> 存储管理
-											</button>
+											{canPurgeOriginal && (
+												<button
+													type="button"
+													role="menuitem"
+													onClick={() => {
+														setMoreMenuOpen(false);
+														setConfirmAction({ kind: "purge_original", doc: docDetail.document });
+													}}
+													className="flex w-full items-center justify-between gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left text-amber-600 hover:bg-amber-500/10 dark:text-amber-400"
+												>
+													<span className="flex items-center gap-2">
+														<HardDriveIcon className="size-3.5 shrink-0" />
+														<span>仅删除原 PDF 释放空间</span>
+													</span>
+												</button>
+											)}
+											{docDetail.document.parseStatus === "parsed" && originalPurged && (
+												<div
+													role="menuitem"
+													aria-disabled="true"
+													className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left text-[11px] text-emerald-600 dark:text-emerald-400"
+												>
+													<HardDriveIcon className="size-3.5 shrink-0" />
+													<span>原 PDF 已清理（解析内容完好）</span>
+												</div>
+											)}
 											<hr className="my-1 border-border" />
 											<button
 												type="button"
+												role="menuitem"
 												onClick={() => {
 													setMoreMenuOpen(false);
-													void handleDeleteDocs([docDetail.document.id]);
+													setConfirmAction({ kind: "delete_single", doc: docDetail.document });
 												}}
-												className="flex w-full items-center gap-2 whitespace-nowrap rounded px-2.5 py-2 text-left text-destructive hover:bg-destructive/10"
+												className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left text-destructive hover:bg-destructive/10"
 											>
-												<Trash2Icon className="size-3.5 shrink-0" /> 删除此资料
+												<Trash2Icon className="size-3.5 shrink-0" />
+												<span>删除此资料</span>
 											</button>
 										</div>
 									)}
 								</div>
-								<Button
-									type="button"
-									size="sm"
-									variant="ghost"
-									onClick={() => setActiveDocId(null)}
-									className="hidden h-7 px-1.5 md:inline-flex"
-									aria-label="关闭详情"
-								>
-									<XIcon className="size-4" />
-								</Button>
 							</div>
 						</div>
 
@@ -2268,7 +2605,7 @@ export function LibraryView() {
 									slice = md.slice(safeChunkIdx * FALLBACK_CHUNK_CHARS, (safeChunkIdx + 1) * FALLBACK_CHUNK_CHARS);
 								}
 
-								const canCompare = docDetail.isPdf && docDetail.originalAvailable;
+								const canCompare = canComparePdf;
 								const showCompare = canCompare && compareOpen;
 								const splitCompare = showCompare && detailWide;
 
@@ -2287,15 +2624,15 @@ export function LibraryView() {
 													</div>
 												</div>
 												<div className="flex shrink-0 items-center gap-1.5">
-													{canCompare && (
+													{showCompare && (
 														<Button
 															type="button"
 															size="sm"
-															variant={compareOpen ? "default" : "outline"}
-															onClick={() => setCompareOpen((v) => !v)}
+															variant="outline"
+															onClick={() => setCompareOpen(false)}
 															className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
 														>
-															<Columns2Icon className="mr-1 size-3" /> 对照原页
+															<Columns2Icon className="mr-1 size-3" /> 关闭对照
 														</Button>
 													)}
 													<Button
@@ -2320,16 +2657,16 @@ export function LibraryView() {
 											</div>
 										)}
 
-										{!currentChapter && canCompare && (
+										{!currentChapter && showCompare && (
 											<div className="flex justify-end">
 												<Button
 													type="button"
 													size="sm"
-													variant={compareOpen ? "default" : "outline"}
-													onClick={() => setCompareOpen((v) => !v)}
+													variant="outline"
+													onClick={() => setCompareOpen(false)}
 													className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
 												>
-													<Columns2Icon className="mr-1 size-3" /> 对照原页
+													<Columns2Icon className="mr-1 size-3" /> 关闭对照
 												</Button>
 											</div>
 										)}
@@ -2665,7 +3002,14 @@ export function LibraryView() {
 													{nodes[0]?.pathId && (
 														<button
 															type="button"
-															onClick={() => router.push(`/plugins/learning-path/paths?pathId=${encodeURIComponent(nodes[0]!.pathId)}`)}
+															onClick={() => {
+																recordLearningPathVisit({
+																	pathId: nodes[0]!.pathId,
+																	docId: docDetail.document.id,
+																	courseId: docDetail.document.courseId,
+																});
+																router.push(`/plugins/learning-path/paths?pathId=${encodeURIComponent(nodes[0]!.pathId)}`);
+															}}
 															className="text-[11px] text-muted-foreground underline hover:text-foreground"
 														>
 															打开路径
@@ -2710,6 +3054,12 @@ export function LibraryView() {
 																			size="sm"
 																			variant="outline"
 																			onClick={() => {
+																				recordLearningPathVisit({
+																					pathId: node.pathId,
+																					nodeId: node.nodeId,
+																					docId: docDetail.document.id,
+																					courseId: docDetail.document.courseId,
+																				});
 																				const chIdx = node.chapterId
 																					? docDetail.chapters.findIndex((c) => c.id === node.chapterId)
 																					: (targetPage !== null ? findChapterIndexForPage(docDetail.chapters, targetPage) : -1);
@@ -2731,7 +3081,15 @@ export function LibraryView() {
 																		type="button"
 																		size="sm"
 																		variant="outline"
-																		onClick={() => startTeachingWithPrompt(promptForLpNode(docDetail.document, node, "practice"))}
+																		onClick={() => {
+																			recordLearningPathVisit({
+																				pathId: node.pathId,
+																				nodeId: node.nodeId,
+																				docId: docDetail.document.id,
+																				courseId: docDetail.document.courseId,
+																			});
+																			startTeachingWithPrompt(promptForLpNode(docDetail.document, node, "practice"));
+																		}}
 																		className="h-6 px-2 text-[10px]"
 																	>
 																		刷题
@@ -2740,7 +3098,15 @@ export function LibraryView() {
 																		type="button"
 																		size="sm"
 																		variant="secondary"
-																		onClick={() => startTeachingWithPrompt(promptForLpNode(docDetail.document, node, "teach"))}
+																		onClick={() => {
+																			recordLearningPathVisit({
+																				pathId: node.pathId,
+																				nodeId: node.nodeId,
+																				docId: docDetail.document.id,
+																				courseId: docDetail.document.courseId,
+																			});
+																			startTeachingWithPrompt(promptForLpNode(docDetail.document, node, "teach"));
+																		}}
 																		className="h-6 px-2 text-[10px]"
 																	>
 																		开课
@@ -2783,7 +3149,8 @@ export function LibraryView() {
 							)}
 						</div>
 					</aside>
-				)}
+					);
+				})()}
 			</div>
 
 			{/* Full-Screen Pinch/Double-Tap Zoomable Image Lightbox */}
@@ -3041,6 +3408,128 @@ export function LibraryView() {
 							</Button>
 							<Button type="button" size="sm" disabled={renamingBusy || !renamingDoc.title.trim()} onClick={() => void handleRenameDoc()}>
 								{renamingBusy ? "保存中…" : "保存"}
+							</Button>
+						</div>
+					</div>
+				</div>
+			)}
+
+			{/* In-app Two-Step Confirmation Modal for Delete & Purge Original PDF */}
+			{confirmAction && (
+				<div
+					role="dialog"
+					aria-modal="true"
+					className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+					onClick={() => { if (!confirmBusy) setConfirmAction(null); }}
+				>
+					<div
+						className="w-full max-w-md rounded-xl border border-border bg-background p-5 shadow-2xl"
+						onClick={(e) => e.stopPropagation()}
+					>
+						<div className="flex items-start justify-between gap-2">
+							<div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+								<AlertTriangleIcon
+									className={cn(
+										"size-4 shrink-0",
+										confirmAction.kind === "purge_original" ? "text-amber-500" : "text-destructive",
+									)}
+								/>
+								<span>
+									{confirmAction.kind === "delete_single"
+										? "确认删除资料"
+										: confirmAction.kind === "delete_batch"
+											? "确认批量删除资料"
+											: "仅删除原 PDF 释放空间"}
+								</span>
+							</div>
+							<button
+								type="button"
+								disabled={confirmBusy}
+								onClick={() => setConfirmAction(null)}
+								aria-label="关闭弹窗"
+								className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
+							>
+								<XIcon className="size-4" />
+							</button>
+						</div>
+
+						{confirmAction.kind === "delete_single" && (
+							<div className="mt-3 space-y-2 text-xs leading-relaxed text-muted-foreground">
+								<p>
+									即将永久删除资料
+									<span className="mx-1 font-medium text-foreground">《{confirmAction.doc.title}》</span>。
+								</p>
+								<p className="rounded-md border border-destructive/25 bg-destructive/5 px-3 py-2 text-[11px] text-destructive">
+									此操作将同时删除该资料的原始文件以及全部已解析的 Markdown、章节、图表与检索索引，且无法恢复。
+								</p>
+							</div>
+						)}
+
+						{confirmAction.kind === "delete_batch" && (
+							<div className="mt-3 space-y-2 text-xs leading-relaxed text-muted-foreground">
+								<p>
+									即将永久删除已选中的
+									<span className="mx-1 font-semibold text-foreground">{confirmAction.docs.length} 份资料</span>。
+								</p>
+								{confirmAction.docs.length > 0 && (
+									<ul className="max-h-28 space-y-0.5 overflow-y-auto rounded-md border border-border bg-muted/40 px-3 py-2 text-[11px] text-foreground">
+										{confirmAction.docs.slice(0, 6).map((d) => (
+											<li key={d.id} className="truncate">• {d.title}</li>
+										))}
+										{confirmAction.docs.length > 6 && (
+											<li className="text-muted-foreground">… 等共 {confirmAction.docs.length} 份资料</li>
+										)}
+									</ul>
+								)}
+								<p className="rounded-md border border-destructive/25 bg-destructive/5 px-3 py-2 text-[11px] text-destructive">
+									此操作将同时删除上述资料的原始文件与已解析的 Markdown、图表与检索索引，且无法恢复。
+								</p>
+							</div>
+						)}
+
+						{confirmAction.kind === "purge_original" && (
+							<div className="mt-3 space-y-2 text-xs leading-relaxed text-muted-foreground">
+								<p>
+									将清理
+									<span className="mx-1 font-medium text-foreground">《{confirmAction.doc.title}》</span>
+									的原始 PDF 文件，预计可释放约
+									<span className="mx-1 font-mono font-semibold text-foreground">
+										{formatBytes(confirmAction.doc.sizeBytes)}
+									</span>
+									存储空间。
+								</p>
+								<div className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+									已解析的 Markdown 正文、章节大纲、提取图表与全文检索索引均完整保留，不影响阅读与 AI 教学。
+								</div>
+								<p className="text-[11px] text-muted-foreground">
+									注意：清理后将无法使用「对照原页」「下载原文件」或「重新解析」。
+								</p>
+							</div>
+						)}
+
+						<div className="mt-5 flex items-center justify-end gap-2">
+							<Button
+								type="button"
+								size="sm"
+								variant="ghost"
+								disabled={confirmBusy}
+								onClick={() => setConfirmAction(null)}
+							>
+								取消
+							</Button>
+							<Button
+								type="button"
+								size="sm"
+								variant="destructive"
+								disabled={confirmBusy}
+								onClick={() => void executeConfirmAction()}
+							>
+								{confirmBusy && <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />}
+								{confirmAction.kind === "delete_single"
+									? "确认删除"
+									: confirmAction.kind === "delete_batch"
+										? `确认删除 (${confirmAction.docs.length} 份)`
+										: "确认清理原 PDF"}
 							</Button>
 						</div>
 					</div>

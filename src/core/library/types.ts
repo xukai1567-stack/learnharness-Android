@@ -93,6 +93,10 @@ export interface LibraryDocumentSourceMeta {
 	logicalUri?: string;
 	/** Original document ID preserved across `.lhdoc.zip` imports for matching existing Learning Paths. */
 	originalDocId?: string;
+	/** True after the original PDF/file was safely purged post-parse while keeping parsed Markdown/index intact. */
+	originalPurged?: boolean;
+	/** Original file size in bytes recorded before purging the original file. */
+	originalSizeBytes?: number;
 }
 
 export interface LibraryDocument {

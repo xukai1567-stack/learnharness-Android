@@ -81,12 +81,24 @@ export async function POST(_request: Request, context: { params: Promise<{ docId
 			conversationId = created?.conversation?.id ?? "";
 			if (conversationId) {
 				const prompt = buildArchitectAutoPlanPrompt(doc, sourceId, sourceName);
-				await host.call("learning-path", "architect.send", {
+				const sendPromise = host.call("learning-path", "architect.send", {
 					id: conversationId,
 					text: prompt,
 					requestId: `lh-lp-send-${doc.id}-${now}`,
 				});
-				started = true;
+				sendPromise.catch(() => {});
+				const raceResult = await Promise.race([
+					sendPromise.then(() => ({ settled: true as const })).catch((err: unknown) => ({
+						settled: true as const,
+						error: err instanceof Error ? err.message : String(err),
+					})),
+					new Promise<{ settled: false }>((resolve) => setTimeout(() => resolve({ settled: false }), 2500)),
+				]);
+				if (raceResult.settled && "error" in raceResult) {
+					architectError = raceResult.error;
+				} else {
+					started = true;
+				}
 			}
 		} catch (err) {
 			architectError = err instanceof Error ? err.message : String(err);
@@ -99,6 +111,7 @@ export async function POST(_request: Request, context: { params: Promise<{ docId
 			sourceName,
 			...(started ? { started: "1" } : {}),
 			...(conversationId ? { conversationId } : {}),
+			...(!started && architectError ? { architectError } : {}),
 		});
 
 		return NextResponse.json(

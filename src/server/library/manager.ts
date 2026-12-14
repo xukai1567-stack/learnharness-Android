@@ -29,6 +29,24 @@ import { LibraryStore } from "../../store/library.ts";
 import { hashFileSha256, resolveLibraryPath, streamCopyWithSha256 } from "./disk.ts";
 import { indexParsedDirectory } from "./indexer.ts";
 import { DocumentParserRegistry } from "./provider.ts";
+import { computeLibraryStorage, hasActiveJobs, type LibraryStorageStats } from "./storage.ts";
+
+export interface LibraryStorageSummary extends LibraryStorageStats {
+	parsedOriginalCount: number;
+	parsedOriginalBytes: number;
+}
+
+export interface PurgeParsedOriginalResult {
+	purged: boolean;
+	freedBytes: number;
+	reason?: string;
+}
+
+export interface PurgeAllParsedOriginalsResult {
+	purgedCount: number;
+	freedBytes: number;
+	docIds: string[];
+}
 
 export class PrivacyConsentRequiredError extends Error {
 	constructor(
@@ -397,6 +415,107 @@ export class LibraryManager {
 		await fsp.rm(path.join(this.rootDir, "parsed", docId), { recursive: true, force: true }).catch(() => {});
 		await fsp.rm(path.join(this.rootDir, "cache", "page-renders", docId), { recursive: true, force: true }).catch(() => {});
 		return deleted;
+	}
+
+	// ─── Safe Original-PDF Purge & Storage Summary ─────────────────────────────
+
+	/**
+	 * Safely delete ONLY the original file for an already-parsed document while
+	 * preserving Markdown, chapters, pages, figures, and FTS5 search index 100%.
+	 */
+	async purgeParsedOriginalPdf(docId: string): Promise<PurgeParsedOriginalResult> {
+		const doc = this.store.getDocument(docId);
+		if (!doc) {
+			return { purged: false, freedBytes: 0, reason: "not_found" };
+		}
+		if (hasActiveJobs(this, docId)) {
+			return { purged: false, freedBytes: 0, reason: "active_job" };
+		}
+		if (doc.parseStatus !== "parsed") {
+			return { purged: false, freedBytes: 0, reason: "not_parsed" };
+		}
+		if (!doc.markdownRelPath) {
+			return { purged: false, freedBytes: 0, reason: "missing_markdown" };
+		}
+		const mdAbs = resolveLibraryPath(this.rootDir, doc.markdownRelPath);
+		if (!fs.existsSync(mdAbs)) {
+			return { purged: false, freedBytes: 0, reason: "missing_markdown" };
+		}
+		if (!doc.originalRelPath) {
+			return { purged: false, freedBytes: 0, reason: "already_purged" };
+		}
+
+		const origAbs = resolveLibraryPath(this.rootDir, doc.originalRelPath);
+		const st = await fsp.lstat(origAbs).catch(() => null);
+		if (!st || st.isSymbolicLink() || !st.isFile()) {
+			return { purged: false, freedBytes: 0, reason: "already_purged" };
+		}
+
+		const freedBytes = st.size;
+		await fsp.rm(origAbs, { force: true });
+
+		const originalSizeBytes = doc.sourceMeta.originalSizeBytes ?? (doc.sizeBytes > 0 ? doc.sizeBytes : freedBytes);
+		this.store.updateDocument(doc.id, {
+			sizeBytes: 0,
+			sourceMeta: {
+				...doc.sourceMeta,
+				originalPurged: true,
+				originalSizeBytes,
+			},
+		});
+
+		return { purged: true, freedBytes };
+	}
+
+	/**
+	 * Safely purge original files for all already-parsed documents whose parsed
+	 * Markdown exists on disk, leaving unparsed/in-progress/failed docs untouched.
+	 */
+	async purgeAllParsedOriginalPdfs(): Promise<PurgeAllParsedOriginalsResult> {
+		const parsedDocs = this.store.listDocuments({ status: "parsed" });
+		let purgedCount = 0;
+		let freedBytes = 0;
+		const docIds: string[] = [];
+
+		for (const doc of parsedDocs) {
+			const result = await this.purgeParsedOriginalPdf(doc.id);
+			if (result.purged) {
+				purgedCount++;
+				freedBytes += result.freedBytes;
+				docIds.push(doc.id);
+			}
+		}
+
+		return { purgedCount, freedBytes, docIds };
+	}
+
+	/**
+	 * Compute full library storage breakdown plus the count and total bytes of
+	 * original files belonging to already-parsed documents that can be safely purged.
+	 */
+	async getStorageSummary(): Promise<LibraryStorageSummary> {
+		const base = await computeLibraryStorage(this);
+		const parsedDocs = this.store.listDocuments({ status: "parsed" });
+		let parsedOriginalCount = 0;
+		let parsedOriginalBytes = 0;
+
+		for (const doc of parsedDocs) {
+			if (!doc.markdownRelPath || !doc.originalRelPath) continue;
+			if (hasActiveJobs(this, doc.id)) continue;
+			const mdAbs = resolveLibraryPath(this.rootDir, doc.markdownRelPath);
+			if (!fs.existsSync(mdAbs)) continue;
+			const origAbs = resolveLibraryPath(this.rootDir, doc.originalRelPath);
+			const st = await fsp.lstat(origAbs).catch(() => null);
+			if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+			parsedOriginalCount++;
+			parsedOriginalBytes += st.size;
+		}
+
+		return {
+			...base,
+			parsedOriginalCount,
+			parsedOriginalBytes,
+		};
 	}
 
 	// ─── Worker Scheduling ─────────────────────────────────────────────────────

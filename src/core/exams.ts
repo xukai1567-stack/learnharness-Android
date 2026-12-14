@@ -196,8 +196,8 @@ export function findNextUpcomingExam(
 			if (start && end) {
 				const startMin = hhmmToMinutes(start);
 				const endMin = hhmmToMinutes(end);
-				if (nowMinutes > endMin) continue;
-				if (nowMinutes >= startMin && nowMinutes <= endMin) {
+				if (nowMinutes >= endMin) continue;
+				if (nowMinutes >= startMin && nowMinutes < endMin) {
 					return { exam, daysLeft, inProgress: true };
 				}
 			}

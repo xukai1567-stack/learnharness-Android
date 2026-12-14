@@ -5,6 +5,8 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import static org.junit.Assert.*;
 
@@ -119,5 +121,82 @@ public class RuntimeNotificationTest {
     @Test
     public void cancelActionConstantMatchesExpectedContract() {
         assertEquals("ai.learnharness.android.ACTION_CANCEL_LIBRARY_PARSE", RuntimeService.ACTION_CANCEL_LIBRARY_PARSE);
+        assertEquals("ai.learnharness.android.EXTRA_CANCEL_JOB_IDS", RuntimeService.EXTRA_CANCEL_JOB_IDS);
+        assertEquals("/library", RuntimeService.LIBRARY_MANAGE_PATH);
+    }
+
+    @Test
+    public void resolveCancelTargetJobIdsNeverCancelsNewlyAddedJob() {
+        Set<String> activeWithNewJob = new LinkedHashSet<>(Arrays.asList("job-A", "job-B", "job-C"));
+        List<String> boundBatch = Arrays.asList("job-A", "job-B");
+        assertEquals(
+            Arrays.asList("job-A", "job-B"),
+            RuntimeService.resolveCancelTargetJobIds(boundBatch, activeWithNewJob)
+        );
+
+        Set<String> singlePlusNew = new LinkedHashSet<>(Arrays.asList("job-A", "job-C"));
+        assertEquals(
+            Collections.singletonList("job-A"),
+            RuntimeService.resolveCancelTargetJobIds(Collections.singletonList("job-A"), singlePlusNew)
+        );
+    }
+
+    @Test
+    public void resolveCancelTargetJobIdsIsIdempotentAndFailClosed() {
+        Set<String> onlyNewActive = new LinkedHashSet<>(Collections.singletonList("job-C"));
+        assertTrue(RuntimeService.resolveCancelTargetJobIds(Collections.singletonList("job-A"), onlyNewActive).isEmpty());
+        assertTrue(RuntimeService.resolveCancelTargetJobIds(Collections.singletonList("job-A"), Collections.emptySet()).isEmpty());
+        assertTrue(RuntimeService.resolveCancelTargetJobIds(null, onlyNewActive).isEmpty());
+        assertTrue(RuntimeService.resolveCancelTargetJobIds(Collections.emptyList(), onlyNewActive).isEmpty());
+        assertTrue(RuntimeService.resolveCancelTargetJobIds(Collections.singletonList("job-A"), null).isEmpty());
+
+        Set<String> active = new LinkedHashSet<>(Arrays.asList("job-A", "job-B"));
+        assertEquals(
+            Collections.singletonList("job-A"),
+            RuntimeService.resolveCancelTargetJobIds(Arrays.asList(" job-A ", "job-A", "", null), active)
+        );
+    }
+
+    @Test
+    public void resolveProgressActionBindsSingleCancelAndRoutesMultipleToLibrary() {
+        RuntimeService.ProgressActionSpec single = RuntimeService.resolveProgressAction(Collections.singletonList("job-A"));
+        assertEquals(RuntimeService.ProgressActionKind.CANCEL_SINGLE, single.kind);
+        assertEquals("取消解析", single.label);
+        assertEquals(Collections.singletonList("job-A"), single.boundJobIds);
+        assertNull(single.targetPath);
+
+        RuntimeService.ProgressActionSpec multi = RuntimeService.resolveProgressAction(Arrays.asList("job-A", "job-B"));
+        assertEquals(RuntimeService.ProgressActionKind.MANAGE_MULTIPLE, multi.kind);
+        assertEquals("管理任务 (2)", multi.label);
+        assertTrue(multi.boundJobIds.isEmpty());
+        assertEquals("/library", multi.targetPath);
+
+        RuntimeService.ProgressActionSpec empty = RuntimeService.resolveProgressAction(Collections.emptyList());
+        assertEquals(RuntimeService.ProgressActionKind.NONE, empty.kind);
+        assertTrue(empty.boundJobIds.isEmpty());
+        assertNull(empty.targetPath);
+    }
+
+    @Test
+    public void shouldUsePromotedLiveUpdateRequiresApi36AndEligibility() {
+        assertTrue(RuntimeService.shouldUsePromotedLiveUpdate(36, true));
+        assertTrue(RuntimeService.shouldUsePromotedLiveUpdate(37, true));
+        assertFalse(RuntimeService.shouldUsePromotedLiveUpdate(36, false));
+        assertFalse(RuntimeService.shouldUsePromotedLiveUpdate(35, true));
+        assertFalse(RuntimeService.shouldUsePromotedLiveUpdate(34, true));
+        assertFalse(RuntimeService.shouldUsePromotedLiveUpdate(33, true));
+        assertFalse(RuntimeService.shouldUsePromotedLiveUpdate(33, false));
+    }
+
+    @Test
+    public void classifyFinishedJobsFailedWithCancelledReportsFailedNotCompleted() {
+        String failedAndCancelled = "{\"jobs\":["
+            + "{\"id\":\"j1\",\"state\":\"failed\"},"
+            + "{\"id\":\"j2\",\"state\":\"cancelled\"}"
+            + "]}";
+        assertEquals(
+            RuntimeService.ParseBatchOutcome.FAILED,
+            RuntimeService.classifyFinishedJobsJson(new HashSet<>(Arrays.asList("j1", "j2")), failedAndCancelled)
+        );
     }
 }

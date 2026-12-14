@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import {
 	cleanupLibraryTemp,
 	clearDocumentParsedCache,
-	computeLibraryStorage,
 	getLibraryManager,
 	removeDocumentOriginal,
 	StorageConflictError,
@@ -16,6 +15,38 @@ export async function POST(request: Request) {
 	try {
 		const body = (await request.json()) as { action?: string; docId?: string };
 		const mgr = getLibraryManager();
+
+		if (body.action === "purge_parsed_originals") {
+			if (typeof body.docId === "string" && body.docId.trim()) {
+				const result = await mgr.purgeParsedOriginalPdf(body.docId.trim());
+				const summary = await mgr.getStorageSummary();
+				return NextResponse.json(
+					{
+						ok: true,
+						purged: result.purged,
+						freedBytes: result.freedBytes,
+						reason: result.reason,
+						summary,
+						storage: summary,
+					},
+					{ headers: NO_STORE },
+				);
+			}
+			const result = await mgr.purgeAllParsedOriginalPdfs();
+			const summary = await mgr.getStorageSummary();
+			return NextResponse.json(
+				{
+					ok: true,
+					purgedCount: result.purgedCount,
+					freedBytes: result.freedBytes,
+					docIds: result.docIds,
+					summary,
+					storage: summary,
+				},
+				{ headers: NO_STORE },
+			);
+		}
+
 		let freedBytes = 0;
 
 		if (body.action === "temp") {
@@ -28,7 +59,7 @@ export async function POST(request: Request) {
 			return NextResponse.json({ error: "Invalid cleanup action" }, { status: 400, headers: NO_STORE });
 		}
 
-		const storage = await computeLibraryStorage(mgr);
+		const storage = await mgr.getStorageSummary();
 		return NextResponse.json({ ok: true, freedBytes, storage }, { headers: NO_STORE });
 	} catch (error) {
 		if (error instanceof StorageConflictError) {

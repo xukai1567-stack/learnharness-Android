@@ -9,6 +9,7 @@ import {
 	ChevronLeftIcon,
 	ChevronRightIcon,
 	ClockIcon,
+	ImageIcon,
 	Loader2Icon,
 	MapPinIcon,
 	PencilIcon,
@@ -64,6 +65,73 @@ function buildExamReviewPrompt(exam: ExamRecord, daysLeft: number): string {
 		parts.push(`复习范围与备注：${exam.notes}`);
 	}
 	return parts.join("\n");
+}
+
+function readClientReviewHistory(): {
+	readingPositions?: Record<string, { updatedAt?: number; pageNo?: number; chapterIndex?: number; chapterIdx?: number; courseId?: string | null }>;
+	lpVisits?: Array<{ pathId: string; nodeId?: string; docId?: string; courseId?: string | null; visitedAt: number }>;
+} {
+	const result: {
+		readingPositions?: Record<string, { updatedAt?: number; pageNo?: number; chapterIndex?: number; chapterIdx?: number; courseId?: string | null }>;
+		lpVisits?: Array<{ pathId: string; nodeId?: string; docId?: string; courseId?: string | null; visitedAt: number }>;
+	} = {};
+	if (typeof window === "undefined") return result;
+
+	try {
+		const rawPos = localStorage.getItem("lh:library:reading-pos");
+		if (rawPos) {
+			const parsed = JSON.parse(rawPos) as unknown;
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				result.readingPositions = parsed as Record<
+					string,
+					{ updatedAt?: number; pageNo?: number; chapterIndex?: number; chapterIdx?: number; courseId?: string | null }
+				>;
+			}
+		}
+	} catch {
+		// Ignore malformed localStorage.
+	}
+
+	try {
+		const rawVisits = localStorage.getItem("lh:library:lp-visit-history");
+		if (rawVisits) {
+			const parsed = JSON.parse(rawVisits) as unknown;
+			if (Array.isArray(parsed)) {
+				result.lpVisits = parsed as Array<{
+					pathId: string;
+					nodeId?: string;
+					docId?: string;
+					courseId?: string | null;
+					visitedAt: number;
+				}>;
+			}
+		}
+	} catch {
+		// Ignore malformed localStorage.
+	}
+
+	return result;
+}
+
+async function fetchExamReviewTarget(examIdOrNext: string): Promise<{ target?: { url?: string; source?: string; label?: string } }> {
+	const endpoint = `/api/exams/${encodeURIComponent(examIdOrNext)}/review-target`;
+	const clientHistory = readClientReviewHistory();
+	try {
+		const postRes = await fetch(endpoint, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ clientHistory }),
+			cache: "no-store",
+		});
+		if (postRes.ok) {
+			return (await postRes.json()) as { target?: { url?: string; source?: string; label?: string } };
+		}
+	} catch {
+		// Fall through to GET fallback.
+	}
+	const getRes = await fetch(endpoint, { cache: "no-store" });
+	if (!getRes.ok) throw new Error("Failed to resolve review target");
+	return (await getRes.json()) as { target?: { url?: string; source?: string; label?: string } };
 }
 
 export function ExamsView() {
@@ -133,11 +201,7 @@ export function ExamsView() {
 		setNotice({ kind: "ok", text: "正在为你定位考前复习进度…" });
 		void (async () => {
 			try {
-				const res = await fetch(`/api/exams/${encodeURIComponent(reviewParam)}/review-target`, {
-					cache: "no-store",
-				});
-				if (!res.ok) throw new Error("Failed to resolve review target");
-				const data = (await res.json()) as { target?: { url?: string } };
+				const data = await fetchExamReviewTarget(reviewParam);
 				if (cancelled) return;
 				const url =
 					typeof data.target?.url === "string" &&
@@ -166,11 +230,7 @@ export function ExamsView() {
 		const fallbackUrl = `/?topic=${encodeURIComponent(buildExamReviewPrompt(exam, daysLeft))}`;
 		setReviewingExamId(exam.id);
 		try {
-			const res = await fetch(`/api/exams/${encodeURIComponent(exam.id)}/review-target`, {
-				cache: "no-store",
-			});
-			if (!res.ok) throw new Error("Failed to resolve review target");
-			const data = (await res.json()) as { target?: { url?: string } };
+			const data = await fetchExamReviewTarget(exam.id);
 			const url =
 				typeof data.target?.url === "string" &&
 				data.target.url.startsWith("/") &&
@@ -312,23 +372,43 @@ export function ExamsView() {
 	return (
 		<div className="flex h-dvh min-w-0 flex-col bg-background text-foreground">
 			{/* Top Header */}
-			<header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
-				<div className="flex items-center gap-2">
+			<header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5 sm:px-4">
+				<div className="flex min-w-0 items-center gap-2">
 					<SidebarToggle />
-					<CalendarDaysIcon className="size-4 shrink-0 text-muted-foreground" />
-					<h1 className="text-sm font-semibold">考试日程（Exams）</h1>
+					<CalendarDaysIcon className="hidden size-4 shrink-0 text-muted-foreground sm:block" />
+					<h1 className="truncate text-sm font-semibold">考试日程</h1>
 					{nextExam && (
-						<span className={cn("rounded-full px-2 py-0.5 text-[11px]", countdownBadge(nextExam.daysLeft).cls)}>
-							最近：<span data-lhzh-skip="">{nextExam.exam.title}</span> · {countdownBadge(nextExam.daysLeft).text}
+						<span
+							className={cn(
+								"hidden max-w-[260px] items-center gap-1 truncate rounded-full px-2 py-0.5 text-[11px] sm:inline-flex",
+								countdownBadge(nextExam.daysLeft).cls,
+							)}
+						>
+							<span className="shrink-0">最近：</span>
+							<span data-lhzh-skip="" className="truncate">
+								{nextExam.exam.title}
+							</span>
+							<span className="shrink-0">· {countdownBadge(nextExam.daysLeft).text}</span>
 						</span>
 					)}
 				</div>
-				<div className="flex items-center gap-2">
-					<Button type="button" size="sm" variant="outline" onClick={() => setImportOpen(true)} className="h-8 text-xs">
-						<SparklesIcon className="mr-1.5 size-3.5" /> 识图导入
+				<div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+					<Button
+						type="button"
+						size="sm"
+						variant="outline"
+						onClick={() => setImportOpen(true)}
+						className="h-8 px-2.5 text-xs"
+					>
+						<SparklesIcon className="mr-1 size-3.5" /> 识图导入
 					</Button>
-					<Button type="button" size="sm" onClick={() => openCreateForm(selectedDate)} className="h-8 text-xs">
-						<PlusIcon className="mr-1.5 size-3.5" /> 添加考试
+					<Button
+						type="button"
+						size="sm"
+						onClick={() => openCreateForm(selectedDate)}
+						className="h-8 px-2.5 text-xs"
+					>
+						<PlusIcon className="mr-1 size-3.5" /> 添加考试
 					</Button>
 				</div>
 			</header>
@@ -490,67 +570,97 @@ export function ExamsView() {
 					{loading ? (
 						<p className="py-6 text-xs text-muted-foreground">正在加载考试日程…</p>
 					) : selectedDayExams.length > 0 ? (
-						<div className="space-y-2.5">
+						<div className="space-y-3">
 							{selectedDayExams.map((exam) => {
 								const dLeft = daysUntilExam(exam.date, today);
 								const badge = countdownBadge(dLeft);
 								return (
-									<div key={exam.id} className="rounded-lg border border-border bg-card p-3 text-xs">
+									<div key={exam.id} className="rounded-lg border border-border bg-card p-3.5 text-xs">
+										{/* Title + Countdown Badge */}
 										<div className="flex items-start justify-between gap-2">
-											<div className="min-w-0 flex-1">
-												<div className="flex flex-wrap items-center gap-1.5">
-													<span data-lhzh-skip="" className="text-sm font-semibold text-foreground">{exam.title}</span>
-													<span className={cn("rounded px-1.5 py-0.5 text-[10px]", badge.cls)}>{badge.text}</span>
-												</div>
-												<div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
-													{exam.time && (
-														<span className="inline-flex items-center gap-1">
-															<ClockIcon className="size-3" /> {exam.time}
-														</span>
-													)}
-													{exam.location && (
-														<span data-lhzh-skip="" className="inline-flex items-center gap-1">
-															<MapPinIcon className="size-3" /> {exam.location}
-														</span>
-													)}
-													<span className="inline-flex items-center gap-1">
-														<BellRingIcon className="size-3" /> 提前 {exam.reminderDays} 天提醒
-													</span>
-												</div>
-												<div className="mt-2 flex flex-wrap items-center gap-2">
-													{dLeft >= 0 && (
-														<button
-															type="button"
-															disabled={reviewingExamId === exam.id}
-															onClick={() => void handleStartReview(exam, dLeft)}
-															className="inline-flex items-center gap-1 rounded bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-primary/25 disabled:opacity-60"
-														>
-															{reviewingExamId === exam.id ? (
-																<Loader2Icon className="size-3 animate-spin" />
-															) : (
-																<SparklesIcon className="size-3" />
-															)}{" "}
-															考前复习
-														</button>
-													)}
-													{exam.courseName && (
-														<button
-															type="button"
-															onClick={() => router.push(exam.courseId ? `/library?courseId=${encodeURIComponent(exam.courseId)}` : "/library")}
-															className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
-														>
-															<BookOpenIcon className="size-3" />
-															<span data-lhzh-skip="">关联课程：{exam.courseName}</span>
-														</button>
-													)}
-												</div>
-												{exam.notes && (
-													<p data-lhzh-skip="" className="mt-2 whitespace-pre-wrap rounded bg-muted/40 p-2 text-[11px] text-foreground/90">
-														{exam.notes}
-													</p>
+											<h3 data-lhzh-skip="" className="min-w-0 flex-1 break-words text-sm font-semibold leading-snug text-foreground">
+												{exam.title}
+											</h3>
+											<span className={cn("shrink-0 rounded-full px-2 py-0.5 text-[10px]", badge.cls)}>
+												{badge.text}
+											</span>
+										</div>
+
+										{/* Subtle Metadata Row */}
+										<div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+											<span className="inline-flex items-center gap-1 font-mono">
+												<CalendarDaysIcon className="size-3 shrink-0" />
+												{exam.date}
+											</span>
+											{exam.time && (
+												<span className="inline-flex items-center gap-1 font-mono">
+													<ClockIcon className="size-3 shrink-0" />
+													{exam.time}
+												</span>
+											)}
+											{exam.location && (
+												<span data-lhzh-skip="" className="inline-flex items-center gap-1">
+													<MapPinIcon className="size-3 shrink-0" />
+													{exam.location}
+												</span>
+											)}
+											{exam.courseName && (
+												<button
+													type="button"
+													onClick={() => router.push(exam.courseId ? `/library?courseId=${encodeURIComponent(exam.courseId)}` : "/library")}
+													className="inline-flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground hover:underline"
+												>
+													<BookOpenIcon className="size-3 shrink-0" />
+													<span data-lhzh-skip="">{exam.courseName}</span>
+												</button>
+											)}
+											<span className="inline-flex items-center gap-1">
+												<BellRingIcon className="size-3 shrink-0" />
+												提前 {exam.reminderDays} 天
+											</span>
+										</div>
+
+										{exam.notes && (
+											<p data-lhzh-skip="" className="mt-2.5 whitespace-pre-wrap rounded-md bg-muted/40 px-2.5 py-2 text-[11px] leading-relaxed text-foreground/85">
+												{exam.notes}
+											</p>
+										)}
+
+										{/* Compact Well-Spaced Action Bar */}
+										<div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+											<div className="flex items-center gap-1.5">
+												{dLeft >= 0 && (
+													<button
+														type="button"
+														disabled={reviewingExamId === exam.id}
+														onClick={() => void handleStartReview(exam, dLeft)}
+														className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-60"
+													>
+														{reviewingExamId === exam.id ? (
+															<Loader2Icon className="size-3 animate-spin" />
+														) : (
+															<SparklesIcon className="size-3" />
+														)}
+														考前复习
+													</button>
+												)}
+												{exam.courseId && (
+													<button
+														type="button"
+														onClick={() =>
+															router.push(
+																`/library/study?courseId=${encodeURIComponent(exam.courseId!)}&examId=${encodeURIComponent(exam.id)}`,
+															)
+														}
+														className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-background px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+													>
+														<ImageIcon className="size-3" />
+														按题看图学
+													</button>
 												)}
 											</div>
-											<div className="flex shrink-0 items-center gap-1">
+
+											<div className="ml-auto flex shrink-0 items-center gap-1">
 												{confirmDeleteId === exam.id ? (
 													<>
 														<Button
@@ -558,7 +668,7 @@ export function ExamsView() {
 															size="sm"
 															variant="destructive"
 															onClick={() => void handleDelete(exam)}
-															className="h-7 px-2 text-[11px]"
+															className="h-7 whitespace-nowrap px-2 text-[11px]"
 														>
 															确认删除
 														</Button>
@@ -567,18 +677,34 @@ export function ExamsView() {
 															size="sm"
 															variant="ghost"
 															onClick={() => setConfirmDeleteId(null)}
-															className="h-7 px-2 text-[11px]"
+															className="h-7 whitespace-nowrap px-2 text-[11px]"
 														>
 															取消
 														</Button>
 													</>
 												) : (
 													<>
-														<Button type="button" size="sm" variant="ghost" onClick={() => openEditForm(exam)} aria-label="编辑考试" className="h-7 w-7 p-0">
-															<PencilIcon className="size-3.5" />
+														<Button
+															type="button"
+															size="sm"
+															variant="ghost"
+															onClick={() => openEditForm(exam)}
+															aria-label="编辑考试"
+															className="h-7 gap-1 whitespace-nowrap px-2 text-[11px] text-muted-foreground hover:text-foreground"
+														>
+															<PencilIcon className="size-3" />
+															<span>编辑</span>
 														</Button>
-														<Button type="button" size="sm" variant="ghost" onClick={() => setConfirmDeleteId(exam.id)} aria-label="删除考试" className="h-7 w-7 p-0 text-destructive hover:text-destructive">
-															<Trash2Icon className="size-3.5" />
+														<Button
+															type="button"
+															size="sm"
+															variant="ghost"
+															onClick={() => setConfirmDeleteId(exam.id)}
+															aria-label="删除考试"
+															className="h-7 gap-1 whitespace-nowrap px-2 text-[11px] text-muted-foreground hover:text-destructive"
+														>
+															<Trash2Icon className="size-3" />
+															<span>删除</span>
 														</Button>
 													</>
 												)}
@@ -605,15 +731,17 @@ export function ExamsView() {
 											type="button"
 											onClick={() => jumpToDate(exam.date)}
 											className={cn(
-												"flex w-full items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-xs transition-colors hover:bg-accent/50",
+												"flex w-full items-center justify-between gap-2.5 rounded-lg border px-3 py-2 text-left text-xs transition-colors hover:bg-accent/50",
 												exam.date === selectedDate ? "border-foreground/50 bg-accent/30" : "border-border",
 											)}
 										>
-											<div className="min-w-0 flex-1">
+											<div className="flex min-w-0 flex-1 flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
 												<span data-lhzh-skip="" className="truncate font-medium text-foreground">{exam.title}</span>
-												<span className="ml-2 font-mono text-[11px] text-muted-foreground">{exam.date}{exam.time ? ` ${exam.time}` : ""}</span>
+												<span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+													{exam.date}{exam.time ? ` ${exam.time}` : ""}
+												</span>
 											</div>
-											<span className={cn("shrink-0 rounded px-1.5 py-0.5 text-[10px]", badge.cls)}>{badge.text}</span>
+											<span className={cn("shrink-0 rounded-full px-2 py-0.5 text-[10px]", badge.cls)}>{badge.text}</span>
 										</button>
 									);
 								})}

@@ -400,6 +400,8 @@ export class LibraryStore {
 		courseId?: string | null;
 		folder?: string;
 		title?: string;
+		sizeBytes?: number;
+		sourceMeta?: LibraryDocumentSourceMeta;
 		parseStatus?: DocumentParseStatus;
 		activeProvider?: ParserProviderId | null;
 		cacheKey?: string | null;
@@ -414,6 +416,8 @@ export class LibraryStore {
 		const courseId = patch.courseId !== undefined ? patch.courseId : current.courseId;
 		const folder = patch.folder !== undefined ? sanitizeFolderPath(patch.folder) : current.folder;
 		const title = patch.title !== undefined ? (patch.title.trim() || current.title) : current.title;
+		const sizeBytes = patch.sizeBytes !== undefined ? patch.sizeBytes : current.sizeBytes;
+		const sourceMeta = patch.sourceMeta !== undefined ? patch.sourceMeta : current.sourceMeta;
 		const parseStatus = patch.parseStatus ?? current.parseStatus;
 		const activeProvider = patch.activeProvider !== undefined ? patch.activeProvider : current.activeProvider;
 		const cacheKey = patch.cacheKey !== undefined ? patch.cacheKey : current.cacheKey;
@@ -424,13 +428,14 @@ export class LibraryStore {
 
 		this.db.prepare(`
 			UPDATE documents SET
-				course_id = ?, folder = ?, title = ?, parse_status = ?,
-				active_provider = ?, cache_key = ?, parsed_dir_rel_path = ?,
+				course_id = ?, folder = ?, title = ?, size_bytes = ?, source_meta_json = ?,
+				parse_status = ?, active_provider = ?, cache_key = ?, parsed_dir_rel_path = ?,
 				markdown_rel_path = ?, content_list_rel_path = ?, page_count = ?,
 				updated_at = ?
 			WHERE id = ?
 		`).run(
-			courseId, folder, title, parseStatus, activeProvider, cacheKey,
+			courseId, folder, title, sizeBytes, JSON.stringify(sourceMeta),
+			parseStatus, activeProvider, cacheKey,
 			parsedDirRelPath, markdownRelPath, contentListRelPath, pageCount,
 			updatedAt, id,
 		);

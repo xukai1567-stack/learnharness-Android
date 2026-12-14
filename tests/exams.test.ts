@@ -214,4 +214,67 @@ describe("Exams: countdown, calendar, course linking & encrypted backup", () => 
 		assert.equal(lateNight?.exam.id, "exam_date_only");
 		assert.equal(lateNight?.daysLeft, 0);
 	});
+
+	it("uses half-open [start, end) boundary for adjacent exams and midnight rollover", () => {
+		const adjacentExams = parseExamsFile({
+			version: 1,
+			exams: [
+				{
+					id: "exam_slot_1",
+					title: "第一场",
+					date: "2026-12-13",
+					time: "09:00-10:00",
+					reminderDays: 3,
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+				},
+				{
+					id: "exam_slot_2",
+					title: "第二场",
+					date: "2026-12-13",
+					time: "10:00-11:00",
+					reminderDays: 3,
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+				},
+				{
+					id: "exam_next_day",
+					title: "次日考试",
+					date: "2026-12-14",
+					time: "08:00-10:00",
+					reminderDays: 3,
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+				},
+			],
+		}).exams;
+
+		// At exact start of slot 1 (09:00:00) -> slot 1 is inProgress
+		const atStart1 = findNextUpcomingExam(adjacentExams, new Date(2026, 11, 13, 9, 0, 0));
+		assert.equal(atStart1?.exam.id, "exam_slot_1");
+		assert.equal(atStart1?.inProgress, true);
+
+		// At 09:59:59 -> still slot 1 inProgress
+		const beforeEnd1 = findNextUpcomingExam(adjacentExams, new Date(2026, 11, 13, 9, 59, 59));
+		assert.equal(beforeEnd1?.exam.id, "exam_slot_1");
+		assert.equal(beforeEnd1?.inProgress, true);
+
+		// At exact boundary 10:00:00 -> slot 1 ended, slot 2 is inProgress
+		const atBoundary = findNextUpcomingExam(adjacentExams, new Date(2026, 11, 13, 10, 0, 0));
+		assert.equal(atBoundary?.exam.id, "exam_slot_2");
+		assert.equal(atBoundary?.daysLeft, 0);
+		assert.equal(atBoundary?.inProgress, true);
+
+		// At exact end of slot 2 (11:00:00) -> slot 2 ended, moves to next day
+		const atEnd2 = findNextUpcomingExam(adjacentExams, new Date(2026, 11, 13, 11, 0, 0));
+		assert.equal(atEnd2?.exam.id, "exam_next_day");
+		assert.equal(atEnd2?.daysLeft, 1);
+		assert.equal(atEnd2?.inProgress, undefined);
+
+		// Midnight rollover: at 00:00:00 on 2026-12-14 -> daysLeft becomes 0
+		const atMidnight = findNextUpcomingExam(adjacentExams, new Date(2026, 11, 14, 0, 0, 0));
+		assert.equal(atMidnight?.exam.id, "exam_next_day");
+		assert.equal(atMidnight?.daysLeft, 0);
+		assert.equal(atMidnight?.inProgress, undefined);
+	});
 });

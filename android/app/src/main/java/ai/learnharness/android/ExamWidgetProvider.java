@@ -6,10 +6,9 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Color;
+import android.util.TypedValue;
 import android.widget.RemoteViews;
 import java.time.LocalDateTime;
-import java.util.List;
 
 public class ExamWidgetProvider extends AppWidgetProvider {
     private static final String ACTION_OPEN_EXAMS = "ai.learnharness.android.WIDGET_OPEN_EXAMS";
@@ -17,15 +16,55 @@ public class ExamWidgetProvider extends AppWidgetProvider {
     private static final int REQ_OPEN_EXAMS = 1001;
     private static final int REQ_OPEN_REVIEW = 1002;
 
+    static final class WidgetState {
+        enum Kind {
+            UPCOMING,
+            EMPTY,
+            ERROR
+        }
+
+        final Kind kind;
+        final String header;
+        final String title;
+        final String countdown;
+        final String countdownNum;
+        final String countdownUnit;
+        final String details;
+        final boolean inProgress;
+        final String reviewPath;
+
+        WidgetState(
+            Kind kind,
+            String header,
+            String title,
+            String countdown,
+            String countdownNum,
+            String countdownUnit,
+            String details,
+            boolean inProgress,
+            String reviewPath
+        ) {
+            this.kind = kind;
+            this.header = header;
+            this.title = title;
+            this.countdown = countdown;
+            this.countdownNum = countdownNum;
+            this.countdownUnit = countdownUnit;
+            this.details = details;
+            this.inProgress = inProgress;
+            this.reviewPath = reviewPath;
+        }
+    }
+
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
         if (context == null || appWidgetManager == null || appWidgetIds == null || appWidgetIds.length == 0) {
             return;
         }
-        List<ExamStoreReader.ExamItem> exams = ExamStoreReader.readExams(context);
-        ExamStoreReader.NextUpcomingExam next = ExamStoreReader.findNextUpcomingExam(exams, LocalDateTime.now());
+        ExamStoreReader.ReadResult readResult = ExamStoreReader.readExamsDetailed(context);
+        WidgetState state = resolveWidgetState(readResult, LocalDateTime.now());
         for (int appWidgetId : appWidgetIds) {
-            RemoteViews views = buildRemoteViews(context, next);
+            RemoteViews views = buildRemoteViews(context, state);
             appWidgetManager.updateAppWidget(appWidgetId, views);
         }
         ExamReminderScheduler.syncAll(context);
@@ -39,29 +78,89 @@ public class ExamWidgetProvider extends AppWidgetProvider {
         int[] ids = manager.getAppWidgetIds(new ComponentName(appContext, ExamWidgetProvider.class));
         if (ids == null || ids.length == 0) return;
 
-        List<ExamStoreReader.ExamItem> exams = ExamStoreReader.readExams(appContext);
-        ExamStoreReader.NextUpcomingExam next = ExamStoreReader.findNextUpcomingExam(exams, LocalDateTime.now());
+        ExamStoreReader.ReadResult readResult = ExamStoreReader.readExamsDetailed(appContext);
+        WidgetState state = resolveWidgetState(readResult, LocalDateTime.now());
+        if (state.kind == WidgetState.Kind.ERROR) {
+            // Preserve the last successfully rendered widget instead of overwriting with an empty/error state.
+            return;
+        }
         for (int id : ids) {
-            manager.updateAppWidget(id, buildRemoteViews(appContext, next));
+            manager.updateAppWidget(id, buildRemoteViews(appContext, state));
         }
     }
 
-    private static RemoteViews buildRemoteViews(Context context, ExamStoreReader.NextUpcomingExam next) {
+    static WidgetState resolveWidgetState(ExamStoreReader.ReadResult readResult, LocalDateTime now) {
+        if (readResult == null
+            || readResult.status == ExamStoreReader.ReadStatus.IO_ERROR
+            || readResult.status == ExamStoreReader.ReadStatus.MALFORMED) {
+            return new WidgetState(
+                WidgetState.Kind.ERROR,
+                "下一场考试",
+                "考试日程同步中",
+                "",
+                "—",
+                "同步中",
+                "暂无法读取日程，点击打开或稍后重试",
+                false,
+                "/exams?review=next"
+            );
+        }
+        ExamStoreReader.NextUpcomingExam next = ExamStoreReader.findNextUpcomingExam(readResult.exams, now);
+        if (next == null || next.exam == null) {
+            return new WidgetState(
+                WidgetState.Kind.EMPTY,
+                "下一场考试",
+                "暂无待考，点此添加",
+                "",
+                formatCountdownNumber(null),
+                formatCountdownUnit(null),
+                "点击打开考试日程",
+                false,
+                "/exams?review=next"
+            );
+        }
+        return new WidgetState(
+            WidgetState.Kind.UPCOMING,
+            next.inProgress ? "正在考试" : "下一场考试",
+            next.exam.title,
+            formatCountdownBadge(next),
+            formatCountdownNumber(next),
+            formatCountdownUnit(next),
+            formatExamDetails(next.exam),
+            next.inProgress,
+            buildReviewPath(next)
+        );
+    }
+
+    private static RemoteViews buildRemoteViews(Context context, WidgetState state) {
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_next_exam);
 
-        if (next == null || next.exam == null) {
-            views.setTextViewText(R.id.widget_title, "暂无待考，点此添加");
-            views.setTextViewText(R.id.widget_countdown, "");
-            views.setTextViewText(R.id.widget_details, "点击打开考试日程");
-        } else {
-            views.setTextViewText(R.id.widget_title, next.exam.title);
-            views.setTextViewText(R.id.widget_countdown, formatCountdownBadge(next));
-            views.setTextColor(
-                R.id.widget_countdown,
-                next.inProgress ? Color.parseColor("#34D399") : Color.parseColor("#60A5FA")
-            );
-            views.setTextViewText(R.id.widget_details, formatExamDetails(next.exam));
+        views.setTextViewText(R.id.widget_header, state.header);
+        views.setTextViewText(R.id.widget_title, state.title);
+        views.setTextViewText(R.id.widget_countdown_num, state.countdownNum);
+        views.setTextViewText(R.id.widget_countdown_unit, state.countdownUnit);
+        views.setTextViewText(R.id.widget_details, state.details);
+
+        float numSizeSp = 28f;
+        if (state.countdownNum != null) {
+            if (state.countdownNum.length() >= 4) {
+                numSizeSp = 20f;
+            } else if (state.countdownNum.length() == 3) {
+                numSizeSp = 22f;
+            }
         }
+        views.setTextViewTextSize(R.id.widget_countdown_num, TypedValue.COMPLEX_UNIT_SP, numSizeSp);
+
+        int countdownColorRes;
+        if (state.kind == WidgetState.Kind.UPCOMING) {
+            countdownColorRes = state.inProgress
+                ? R.color.widget_countdown_live
+                : R.color.widget_countdown_accent;
+        } else {
+            countdownColorRes = R.color.widget_text_secondary;
+        }
+        views.setColor(R.id.widget_countdown_num, "setTextColor", countdownColorRes);
+        views.setColor(R.id.widget_countdown_unit, "setTextColor", countdownColorRes);
 
         Intent bodyIntent = new Intent(context, MainActivity.class)
             .setAction(ACTION_OPEN_EXAMS)
@@ -77,7 +176,7 @@ public class ExamWidgetProvider extends AppWidgetProvider {
 
         Intent reviewIntent = new Intent(context, MainActivity.class)
             .setAction(ACTION_OPEN_REVIEW)
-            .putExtra(MainActivity.EXTRA_INITIAL_PATH, buildReviewPath(next))
+            .putExtra(MainActivity.EXTRA_INITIAL_PATH, state.reviewPath)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent reviewPi = PendingIntent.getActivity(
             context,
@@ -88,6 +187,20 @@ public class ExamWidgetProvider extends AppWidgetProvider {
         views.setOnClickPendingIntent(R.id.widget_review_btn, reviewPi);
 
         return views;
+    }
+
+    static String formatCountdownNumber(ExamStoreReader.NextUpcomingExam next) {
+        if (next == null) return "—";
+        if (next.inProgress) return "LIVE";
+        if (next.daysLeft <= 0) return "今";
+        return String.valueOf(next.daysLeft);
+    }
+
+    static String formatCountdownUnit(ExamStoreReader.NextUpcomingExam next) {
+        if (next == null) return "无待考";
+        if (next.inProgress) return "进行中";
+        if (next.daysLeft <= 0) return "今天";
+        return "天后";
     }
 
     static String formatCountdownBadge(ExamStoreReader.NextUpcomingExam next) {
