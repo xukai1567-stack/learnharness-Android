@@ -23,6 +23,7 @@ export interface LhDocBundleManifest {
 	mimeType: string;
 	sha256: string;
 	sizeBytes: number;
+	courseSyncId?: string | null;
 	courseName: string | null;
 	folder: string;
 	parseStatus: DocumentParseStatus;
@@ -125,6 +126,7 @@ export async function exportDocumentBundle(
 		mimeType: doc.mimeType,
 		sha256: doc.sha256,
 		sizeBytes: doc.sizeBytes,
+		courseSyncId: course ? (course.syncId ?? course.id) : null,
 		courseName: course?.name ?? null,
 		folder: doc.folder,
 		parseStatus: doc.parseStatus,
@@ -178,12 +180,28 @@ export async function importDocumentBundle(
 		const manifest = raw as LhDocBundleManifest;
 
 		let targetCourseId: string | null = opts?.courseId ?? null;
-		if (targetCourseId === null && opts?.ensureCourseByName && manifest.courseName) {
-			const existingCourse = mgr.store.listCourses().find((c) => c.name === manifest.courseName);
-			targetCourseId = existingCourse
-				? existingCourse.id
-				: mgr.store.createCourse({ name: manifest.courseName }).id;
+		if (targetCourseId === null && opts?.ensureCourseByName) {
+			const manifestCourseSyncId = typeof manifest.courseSyncId === "string" ? manifest.courseSyncId.trim() : "";
+			if (manifestCourseSyncId) {
+				const existingBySyncId = mgr.store.findCourseBySyncId(manifestCourseSyncId);
+				targetCourseId = existingBySyncId
+					? existingBySyncId.id
+					: mgr.store.createCourse({
+						id: manifestCourseSyncId,
+						syncId: manifestCourseSyncId,
+						name: manifest.courseName?.trim() || manifestCourseSyncId,
+					}).id;
+			} else if (manifest.courseName) {
+				const existingCourse = mgr.store.listCourses().find((c) => c.name === manifest.courseName);
+				targetCourseId = existingCourse
+					? existingCourse.id
+					: mgr.store.createCourse({ name: manifest.courseName }).id;
+			}
 		}
+
+		// Re-importing a book manually or from a valid bundle clears any prior exclusion/deletion state.
+		mgr.store.clearDocLocallyExcluded?.(manifest.sha256);
+		mgr.store.clearDocDeletedTombstone?.(manifest.sha256);
 
 		const extractedOrigDir = path.join(extractDir, "original");
 		const extractedParsedDir = path.join(extractDir, "parsed");

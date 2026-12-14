@@ -2,7 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { LIBRARY_DIR, PATHS } from "../../../config.ts";
-import { parseExamsFile, type DocumentParseStatus, type ExamRecord } from "../../core/index.ts";
+import { parseExamsFile, type DocumentParseStatus, type ExamRecord, type LibraryCourse } from "../../core/index.ts";
 import { readWebDavAuth, writeWebDavAuth, type WebDavAuth } from "../../store/auth.ts";
 export { readWebDavAuth, writeWebDavAuth };
 import { readExams, readExamTombstones, writeExamTombstones } from "../../store/exams.ts";
@@ -31,11 +31,33 @@ export interface WebDavRemoteItem {
 	parseStatus: DocumentParseStatus;
 	bundlePath: string;
 	updatedAt: string;
+	docSyncId?: string;
+	courseSyncId?: string | null;
+	titleUpdatedAt?: string;
+	metadataUpdatedAt?: string;
+}
+
+export type WebDavRemoteIndexItem = WebDavRemoteItem;
+
+export interface WebDavDeletedDocTombstone {
+	deletedAt: string;
+	docSyncId?: string;
 }
 
 export interface WebDavRemoteIndex {
 	schemaVersion: 1;
 	items: Record<string, WebDavRemoteItem>;
+	deletedDocs?: Record<string, WebDavDeletedDocTombstone>;
+	updatedAt: string;
+}
+
+export interface WebDavRemoteCourse {
+	id: string;
+	syncId: string;
+	name: string;
+	description: string;
+	folderPath: string;
+	createdAt: string;
 	updatedAt: string;
 }
 
@@ -43,6 +65,7 @@ export interface WebDavSyncReport {
 	pushed: number;
 	pulled: number;
 	skipped: number;
+	coursesSynced?: number;
 	examsSynced?: number;
 	zhCacheSynced?: number;
 	errors: string[];
@@ -77,6 +100,88 @@ function sameStringRecord(a: Record<string, string>, b: Record<string, string>):
 	const bKeys = Object.keys(b);
 	if (aKeys.length !== bKeys.length) return false;
 	return aKeys.every((k) => a[k] === b[k]);
+}
+
+function toRemoteCourse(c: LibraryCourse | WebDavRemoteCourse): WebDavRemoteCourse {
+	const syncId = (c.syncId && c.syncId.trim()) || c.id;
+	return {
+		id: syncId,
+		syncId,
+		name: c.name,
+		description: c.description ?? "",
+		folderPath: c.folderPath ?? "",
+		createdAt: c.createdAt,
+		updatedAt: c.updatedAt,
+	};
+}
+
+export function mergeCourseRecords(
+	local: LibraryCourse[],
+	remote: WebDavRemoteCourse[],
+	localTombstones: Record<string, string> = {},
+	remoteTombstones: Record<string, string> = {},
+): {
+	merged: WebDavRemoteCourse[];
+	mergedTombstones: Record<string, string>;
+	changedLocal: boolean;
+	changedRemote: boolean;
+} {
+	const localBySyncId = new Map(local.map((c) => [c.syncId || c.id, toRemoteCourse(c)]));
+	const remoteBySyncId = new Map(remote.map((c) => [c.syncId || c.id, toRemoteCourse(c)]));
+	const allTombstoneIds = new Set([...Object.keys(localTombstones), ...Object.keys(remoteTombstones)]);
+	const mergedTombstones: Record<string, string> = {};
+	for (const id of allTombstoneIds) {
+		const lt = localTombstones[id];
+		const rt = remoteTombstones[id];
+		if (lt && rt) mergedTombstones[id] = lt >= rt ? lt : rt;
+		else if (lt) mergedTombstones[id] = lt;
+		else if (rt) mergedTombstones[id] = rt;
+	}
+
+	const allIds = new Set([...localBySyncId.keys(), ...remoteBySyncId.keys()]);
+	const merged: WebDavRemoteCourse[] = [];
+	let changedLocal = false;
+	let changedRemote = false;
+
+	for (const syncId of allIds) {
+		const l = localBySyncId.get(syncId);
+		const r = remoteBySyncId.get(syncId);
+		let winner: WebDavRemoteCourse | undefined;
+		if (l && !r) {
+			winner = l;
+			changedRemote = true;
+		} else if (!l && r) {
+			winner = r;
+			changedLocal = true;
+		} else if (l && r) {
+			if (r.updatedAt > l.updatedAt) {
+				winner = r;
+				changedLocal = true;
+			} else if (l.updatedAt > r.updatedAt) {
+				winner = l;
+				changedRemote = true;
+			} else {
+				winner = l;
+			}
+		}
+		if (!winner) continue;
+
+		const deletedAt = mergedTombstones[syncId];
+		if (deletedAt && deletedAt > winner.updatedAt) {
+			if (l) changedLocal = true;
+			if (r) changedRemote = true;
+			continue;
+		}
+		if (deletedAt && winner.updatedAt >= deletedAt) {
+			delete mergedTombstones[syncId];
+		}
+		merged.push(winner);
+	}
+
+	if (!sameStringRecord(mergedTombstones, localTombstones)) changedLocal = true;
+	if (!sameStringRecord(mergedTombstones, remoteTombstones)) changedRemote = true;
+
+	return { merged, mergedTombstones, changedLocal, changedRemote };
 }
 
 export function mergeExamRecords(
@@ -366,11 +471,40 @@ export function parseWebDavRemoteIndex(rawText: string): WebDavRemoteIndex {
 			parseStatus,
 			bundlePath: rec.bundlePath,
 			updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : "",
+			...(typeof rec.docSyncId === "string" && rec.docSyncId.trim() ? { docSyncId: rec.docSyncId.trim() } : {}),
+			...(rec.courseSyncId === null
+				? { courseSyncId: null }
+				: typeof rec.courseSyncId === "string" && rec.courseSyncId.trim()
+					? { courseSyncId: rec.courseSyncId.trim() }
+					: {}),
+			...(typeof rec.titleUpdatedAt === "string" && rec.titleUpdatedAt.trim() ? { titleUpdatedAt: rec.titleUpdatedAt.trim() } : {}),
+			...(typeof rec.metadataUpdatedAt === "string" && rec.metadataUpdatedAt.trim() ? { metadataUpdatedAt: rec.metadataUpdatedAt.trim() } : {}),
 		};
+	}
+	let deletedDocs: Record<string, WebDavDeletedDocTombstone> | undefined;
+	if (obj.deletedDocs !== undefined) {
+		if (!obj.deletedDocs || typeof obj.deletedDocs !== "object" || Array.isArray(obj.deletedDocs)) {
+			throw new Error("远端索引 deletedDocs 字段无效");
+		}
+		const parsedDeleted: Record<string, WebDavDeletedDocTombstone> = {};
+		for (const [sha, val] of Object.entries(obj.deletedDocs as Record<string, unknown>)) {
+			if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+			const rec = val as Record<string, unknown>;
+			if (typeof rec.deletedAt === "string" && rec.deletedAt.trim()) {
+				parsedDeleted[sha.toLowerCase()] = {
+					deletedAt: rec.deletedAt.trim(),
+					...(typeof rec.docSyncId === "string" && rec.docSyncId.trim() ? { docSyncId: rec.docSyncId.trim() } : {}),
+				};
+			}
+		}
+		if (Object.keys(parsedDeleted).length > 0) {
+			deletedDocs = parsedDeleted;
+		}
 	}
 	return {
 		schemaVersion: 1,
 		items: validatedItems,
+		...(deletedDocs ? { deletedDocs } : {}),
 		updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
 	};
 }
@@ -537,12 +671,190 @@ export async function syncLibraryWithWebDav(
 	let pushed = 0;
 	let pulled = 0;
 	let skipped = 0;
+	let coursesSynced: number | undefined;
 	const errors: string[] = [];
 	const warnings: string[] = [];
 
 	if (canPush) {
 		await ensureWebDavDir(baseUrl, remotePath, headers, fetchImpl);
 		await ensureWebDavDir(baseUrl, `${remotePath}/bundles`, headers, fetchImpl);
+		try {
+			await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta"), { method: "MKCOL", headers });
+		} catch {
+			// Ignore MKCOL errors; individual PUTs will report if server blocks writes.
+		}
+	}
+
+	// 0. Sync Courses under <remotePath>/meta/courses.json BEFORE books & exams
+	//    so courseSyncId -> courseId mapping is established before books/exams land.
+	if (typeof mgr.store?.listCourses === "function") {
+		try {
+			const coursesUrl = joinWebDavUrl(baseUrl, remotePath, "meta/courses.json");
+			const parseCoursesFile = (raw: unknown): WebDavRemoteCourse[] => {
+				if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+					throw new Error("无效的远程课程列表格式");
+				}
+				const arr = (raw as { courses?: unknown }).courses;
+				if (!Array.isArray(arr)) {
+					throw new Error("无效的远程课程列表 courses 字段");
+				}
+				const out: WebDavRemoteCourse[] = [];
+				for (const item of arr) {
+					if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+					const rec = item as Record<string, unknown>;
+					const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "";
+					const syncId = typeof rec.syncId === "string" && rec.syncId.trim() ? rec.syncId.trim() : id;
+					const name = typeof rec.name === "string" ? rec.name.trim() : "";
+					if (!syncId || !name) continue;
+					out.push({
+						id: syncId,
+						syncId,
+						name,
+						description: typeof rec.description === "string" ? rec.description : "",
+						folderPath: typeof rec.folderPath === "string" ? rec.folderPath : "",
+						createdAt: typeof rec.createdAt === "string" && rec.createdAt ? rec.createdAt : new Date().toISOString(),
+						updatedAt: typeof rec.updatedAt === "string" && rec.updatedAt ? rec.updatedAt : new Date().toISOString(),
+					});
+				}
+				return out;
+			};
+
+			const fetchRemoteCourses = async (): Promise<{
+				remoteFound: boolean;
+				remoteCourses: WebDavRemoteCourse[];
+				remoteTombstones: Record<string, string>;
+				etag: string | null;
+				rawText: string | null;
+			}> => {
+				const cRes = await fetchImpl(coursesUrl, { method: "GET", headers });
+				if (cRes.status === 404) {
+					return { remoteFound: false, remoteCourses: [], remoteTombstones: {}, etag: null, rawText: null };
+				}
+				if (!cRes.ok) {
+					throw new Error(`读取远程课程列表失败: HTTP ${cRes.status}`);
+				}
+				const etag = getResponseEtag(cRes);
+				const rawText = await cRes.text();
+				let raw: unknown;
+				try {
+					raw = JSON.parse(rawText);
+				} catch {
+					throw new Error("远程课程列表 JSON 解析失败");
+				}
+				const remoteCourses = parseCoursesFile(raw);
+				const remoteTombstones = parseRemoteTombstones(raw);
+				return {
+					remoteFound: true,
+					remoteCourses,
+					remoteTombstones,
+					etag,
+					rawText,
+				};
+			};
+
+			const applyMergedCoursesLocally = (
+				merged: WebDavRemoteCourse[],
+				mergedTombstones: Record<string, string>,
+			) => {
+				const mergedSyncIds = new Set(merged.map((c) => c.syncId));
+				for (const c of merged) {
+					const existing = mgr.store.findCourseBySyncId?.(c.syncId) ?? mgr.store.getCourse?.(c.syncId) ?? null;
+					if (!existing) {
+						mgr.store.createCourse({
+							id: c.syncId,
+							syncId: c.syncId,
+							name: c.name,
+							description: c.description,
+							folderPath: c.folderPath,
+							createdAt: c.createdAt,
+							updatedAt: c.updatedAt,
+						});
+					} else if (
+						existing.name !== c.name ||
+						existing.description !== c.description ||
+						existing.folderPath !== c.folderPath ||
+						(existing.syncId || existing.id) !== c.syncId ||
+						c.updatedAt > existing.updatedAt
+					) {
+						mgr.store.updateCourse(existing.id, {
+							name: c.name,
+							description: c.description,
+							folderPath: c.folderPath,
+							syncId: c.syncId,
+							updatedAt: c.updatedAt,
+						});
+					}
+				}
+				for (const localCourse of mgr.store.listCourses()) {
+					const sid = localCourse.syncId || localCourse.id;
+					if (!mergedSyncIds.has(sid) && mergedTombstones[sid]) {
+						mgr.store.deleteCourse(localCourse.id, { recordTombstone: false });
+					}
+				}
+				mgr.store.replaceDeletedCourseTombstones?.(mergedTombstones);
+			};
+
+			const localCourses = mgr.store.listCourses();
+			const localCourseTombstones = mgr.store.listDeletedCourseTombstones?.() ?? {};
+			let remoteCourseState = await fetchRemoteCourses();
+			let courseMerge = mergeCourseRecords(
+				localCourses,
+				remoteCourseState.remoteCourses,
+				localCourseTombstones,
+				remoteCourseState.remoteTombstones,
+			);
+
+			if (courseMerge.changedLocal && canPull) {
+				applyMergedCoursesLocally(courseMerge.merged, courseMerge.mergedTombstones);
+			}
+
+			const buildCoursesBody = (merged: WebDavRemoteCourse[], mergedTombstones: Record<string, string>) =>
+				JSON.stringify(
+					{
+						version: 1,
+						courses: merged,
+						...(Object.keys(mergedTombstones).length > 0 ? { deleted: mergedTombstones } : {}),
+					},
+					null,
+					2,
+				);
+
+			const hasCoursePayload = courseMerge.merged.length > 0 || Object.keys(courseMerge.mergedTombstones).length > 0;
+			if (canPush && hasCoursePayload && (!remoteCourseState.remoteFound || courseMerge.changedRemote)) {
+				await conditionalPutJson({
+					url: coursesUrl,
+					baseUrl,
+					remotePath,
+					backupRelPrefix: "meta/courses",
+					resourceLabel: "课程列表",
+					headers,
+					fetchImpl,
+					initialState: remoteCourseState,
+					initialBody: buildCoursesBody(courseMerge.merged, courseMerge.mergedTombstones),
+					onConflictRefetch: async () => {
+						remoteCourseState = await fetchRemoteCourses();
+						courseMerge = mergeCourseRecords(
+							localCourses,
+							remoteCourseState.remoteCourses,
+							localCourseTombstones,
+							remoteCourseState.remoteTombstones,
+						);
+						if (courseMerge.changedLocal && direction === "both") {
+							applyMergedCoursesLocally(courseMerge.merged, courseMerge.mergedTombstones);
+						}
+						return {
+							state: remoteCourseState,
+							body: buildCoursesBody(courseMerge.merged, courseMerge.mergedTombstones),
+						};
+					},
+					warnings,
+					errors,
+				});
+			}
+			coursesSynced = courseMerge.merged.length;
+		} catch (err) {
+			errors.push(`同步课程列表失败: ${safeErrorMessage(err)}`);
+		}
 	}
 
 	const indexUrl = joinWebDavUrl(baseUrl, remotePath, "index.json");
@@ -600,83 +912,228 @@ export async function syncLibraryWithWebDav(
 	}
 
 	const pushedItems: Record<string, WebDavRemoteItem> = {};
+	let metadataPushed = 0;
+	let tombstonesChangedRemote = false;
+
+	const courseSyncIdFor = (courseId: string | null): string | null => {
+		if (!courseId) return null;
+		if (typeof mgr.store?.getCourse !== "function") return courseId;
+		const c = mgr.store.getCourse(courseId);
+		return c ? (c.syncId ?? c.id) : courseId;
+	};
+
+	const localCourseIdForSyncId = (courseSyncId: string | null | undefined): string | null | undefined => {
+		if (courseSyncId === undefined) return undefined;
+		if (courseSyncId === null) return null;
+		if (typeof mgr.store?.findCourseBySyncId !== "function") return undefined;
+		const c = mgr.store.findCourseBySyncId(courseSyncId);
+		return c ? c.id : undefined;
+	};
+
+	const itemMetaTimestamp = (item: WebDavRemoteItem): string =>
+		item.metadataUpdatedAt || item.titleUpdatedAt || item.updatedAt || "";
 
 	if (indexValid) {
-		// 1. Push local docs
+		const localDocTombstones = typeof mgr.store?.listDeletedDocTombstones === "function"
+			? mgr.store.listDeletedDocTombstones()
+			: {};
+		const remoteDeletedDocs = remoteIndexState.index.deletedDocs ?? {};
+		const mergedDeletedDocs: Record<string, WebDavDeletedDocTombstone> = {};
+
+		for (const sha of new Set([...Object.keys(remoteDeletedDocs), ...Object.keys(localDocTombstones)])) {
+			const lt = localDocTombstones[sha];
+			const rt = remoteDeletedDocs[sha];
+			if (lt && rt) {
+				mergedDeletedDocs[sha] = lt.deletedAt >= rt.deletedAt ? lt : rt;
+			} else if (lt) {
+				mergedDeletedDocs[sha] = lt;
+			} else if (rt) {
+				mergedDeletedDocs[sha] = rt;
+			}
+		}
+
+		// Detect whether local tombstones need to be propagated to remote index.json
+		for (const [sha, lt] of Object.entries(localDocTombstones)) {
+			const rt = remoteDeletedDocs[sha];
+			if (!rt || lt.deletedAt > rt.deletedAt) {
+				tombstonesChangedRemote = true;
+			}
+			const existingRemoteItem = remoteIndexState.index.items[sha];
+			if (existingRemoteItem && lt.deletedAt >= itemMetaTimestamp(existingRemoteItem)) {
+				tombstonesChangedRemote = true;
+			}
+		}
+
+		// Apply remote all-devices deletion tombstones locally before pushing/pulling
+		if (canPull) {
+			for (const [sha, rt] of Object.entries(remoteDeletedDocs)) {
+				const lt = localDocTombstones[sha];
+				if (!lt || rt.deletedAt > lt.deletedAt) {
+					mgr.store.markDocDeletedTombstone?.(sha, { deletedAt: rt.deletedAt, docSyncId: rt.docSyncId });
+				}
+				const localDoc = mgr.store.findDocumentBySha256?.(sha) ?? null;
+				if (localDoc && rt.deletedAt > localDoc.updatedAt) {
+					if (typeof mgr.deleteDocument === "function") {
+						await mgr.deleteDocument(localDoc.id, { scope: "all_devices", deletedAt: rt.deletedAt });
+					}
+				}
+			}
+		}
+
+		// 1. Push local docs (full bundle or metadata-only update)
 		if (canPush) {
 			const localDocs = mgr.store.listDocuments();
 			for (const doc of localDocs) {
+				const tomb = mergedDeletedDocs[doc.sha256];
+				if (tomb && tomb.deletedAt > doc.updatedAt) {
+					skipped++;
+					continue;
+				}
 				const remoteItem = remoteIndexState.index.items[doc.sha256];
-				const shouldPush = !remoteItem || (doc.parseStatus === "parsed" && remoteItem.parseStatus !== "parsed");
-				if (!shouldPush) {
-					skipped++;
+				const docCourseSyncId = courseSyncIdFor(doc.courseId);
+				const docSyncId = doc.sourceMeta?.originalDocId ?? doc.id;
+				const shouldPushBundle = !remoteItem || (doc.parseStatus === "parsed" && remoteItem.parseStatus !== "parsed");
+				if (shouldPushBundle) {
+					const tmpZip = path.join(mgr.rootDir, "tmp", `webdav-push-${doc.id}-${Date.now()}.lhdoc.zip`);
+					try {
+						await exportDocumentBundle(mgr, doc.id, tmpZip);
+						const buf = await fsp.readFile(tmpZip);
+						const bundleRel = `bundles/${doc.sha256}.lhdoc.zip`;
+						const putRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, bundleRel), {
+							method: "PUT",
+							headers: { ...headers, "Content-Type": "application/zip" },
+							body: buf,
+						});
+						if (!putRes.ok) {
+							throw new Error(`HTTP ${putRes.status}`);
+						}
+						const now = new Date().toISOString();
+						const metaTs = doc.updatedAt || now;
+						const newItem: WebDavRemoteItem = {
+							sha256: doc.sha256,
+							title: doc.title,
+							parseStatus: doc.parseStatus,
+							bundlePath: bundleRel,
+							updatedAt: now,
+							docSyncId,
+							courseSyncId: docCourseSyncId,
+							titleUpdatedAt: metaTs,
+							metadataUpdatedAt: metaTs,
+						};
+						if (mergedDeletedDocs[doc.sha256] && mergedDeletedDocs[doc.sha256]!.deletedAt <= metaTs) {
+							delete mergedDeletedDocs[doc.sha256];
+						}
+						remoteIndexState.index.items[doc.sha256] = newItem;
+						pushedItems[doc.sha256] = newItem;
+						pushed++;
+					} catch (err) {
+						errors.push(`推送《${doc.title}》失败: ${safeErrorMessage(err)}`);
+					} finally {
+						await fsp.rm(tmpZip, { force: true }).catch(() => {});
+					}
 					continue;
 				}
-				const tmpZip = path.join(mgr.rootDir, "tmp", `webdav-push-${doc.id}-${Date.now()}.lhdoc.zip`);
-				try {
-					await exportDocumentBundle(mgr, doc.id, tmpZip);
-					const buf = await fsp.readFile(tmpZip);
-					const bundleRel = `bundles/${doc.sha256}.lhdoc.zip`;
-					const putRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, bundleRel), {
-						method: "PUT",
-						headers: { ...headers, "Content-Type": "application/zip" },
-						body: buf,
-					});
-					if (!putRes.ok) {
-						throw new Error(`HTTP ${putRes.status}`);
-					}
-					const newItem: WebDavRemoteItem = {
-						sha256: doc.sha256,
+
+				// Metadata-only update (e.g. textbook rename or course move) WITHOUT re-uploading .lhdoc.zip
+				const remoteMetaTs = itemMetaTimestamp(remoteItem);
+				const titleDiffers = doc.title !== remoteItem.title;
+				const courseDiffers = (docCourseSyncId ?? null) !== (remoteItem.courseSyncId ?? null);
+				if ((titleDiffers || courseDiffers) && doc.updatedAt > remoteMetaTs) {
+					const updatedItem: WebDavRemoteItem = {
+						...remoteItem,
 						title: doc.title,
-						parseStatus: doc.parseStatus,
-						bundlePath: bundleRel,
-						updatedAt: new Date().toISOString(),
+						docSyncId: remoteItem.docSyncId ?? docSyncId,
+						courseSyncId: docCourseSyncId,
+						titleUpdatedAt: titleDiffers ? doc.updatedAt : (remoteItem.titleUpdatedAt ?? remoteMetaTs),
+						metadataUpdatedAt: doc.updatedAt,
 					};
-					remoteIndexState.index.items[doc.sha256] = newItem;
-					pushedItems[doc.sha256] = newItem;
-					pushed++;
-				} catch (err) {
-					errors.push(`推送《${doc.title}》失败: ${safeErrorMessage(err)}`);
-				} finally {
-					await fsp.rm(tmpZip, { force: true }).catch(() => {});
+					remoteIndexState.index.items[doc.sha256] = updatedItem;
+					pushedItems[doc.sha256] = updatedItem;
+					metadataPushed++;
+				} else {
+					skipped++;
 				}
 			}
 		}
 
-		// 2. Pull remote docs
+		// 2. Pull remote docs (bundle pull or metadata-only pull, honoring local exclusions & tombstones)
 		if (canPull) {
+			const localExcluded = typeof mgr.store?.listLocalExcludedDocs === "function"
+				? mgr.store.listLocalExcludedDocs()
+				: {};
 			for (const item of Object.values(remoteIndexState.index.items)) {
-				const localDoc = mgr.store.findDocumentBySha256(item.sha256);
-				const shouldPull = !localDoc || (item.parseStatus === "parsed" && localDoc.parseStatus !== "parsed");
-				if (!shouldPull) {
+				const remoteMetaTs = itemMetaTimestamp(item);
+				const tomb = mergedDeletedDocs[item.sha256];
+				if (tomb && tomb.deletedAt >= remoteMetaTs) {
 					skipped++;
 					continue;
 				}
-				const tmpZip = path.join(mgr.rootDir, "tmp", `webdav-pull-${item.sha256.slice(0, 12)}-${Date.now()}.lhdoc.zip`);
-				try {
-					const getRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, item.bundlePath), {
-						method: "GET",
-						headers,
-					});
-					if (!getRes.ok) {
-						throw new Error(`HTTP ${getRes.status}`);
+				if (localExcluded[item.sha256]) {
+					skipped++;
+					continue;
+				}
+
+				const localDoc = mgr.store.findDocumentBySha256(item.sha256);
+				const shouldPullBundle = !localDoc || (item.parseStatus === "parsed" && localDoc.parseStatus !== "parsed");
+				if (shouldPullBundle) {
+					const tmpZip = path.join(mgr.rootDir, "tmp", `webdav-pull-${item.sha256.slice(0, 12)}-${Date.now()}.lhdoc.zip`);
+					try {
+						const getRes = await fetchImpl(joinWebDavUrl(baseUrl, remotePath, item.bundlePath), {
+							method: "GET",
+							headers,
+						});
+						if (!getRes.ok) {
+							throw new Error(`HTTP ${getRes.status}`);
+						}
+						const buf = Buffer.from(await getRes.arrayBuffer());
+						await fsp.mkdir(path.dirname(tmpZip), { recursive: true });
+						await fsp.writeFile(tmpZip, buf);
+						const imported = await importDocumentBundle(mgr, tmpZip, { ensureCourseByName: true });
+						if (imported.status === "skipped") {
+							skipped++;
+						} else {
+							// Align imported doc title/courseId/updatedAt with latest index metadata (handles post-upload renames)
+							const mappedCourseId = localCourseIdForSyncId(item.courseSyncId);
+							const needsMetaAlign =
+								(item.title && imported.document.title !== item.title) ||
+								(mappedCourseId !== undefined && imported.document.courseId !== mappedCourseId) ||
+								Boolean(item.metadataUpdatedAt);
+							if (needsMetaAlign && typeof mgr.store?.updateDocument === "function") {
+								mgr.store.updateDocument(imported.document.id, {
+									...(item.title ? { title: item.title } : {}),
+									...(mappedCourseId !== undefined ? { courseId: mappedCourseId } : {}),
+									...(remoteMetaTs ? { updatedAt: remoteMetaTs } : {}),
+								});
+							}
+							pulled++;
+						}
+					} catch (err) {
+						errors.push(`拉取《${item.title}》失败: ${safeErrorMessage(err)}`);
+					} finally {
+						await fsp.rm(tmpZip, { force: true }).catch(() => {});
 					}
-					const buf = Buffer.from(await getRes.arrayBuffer());
-					await fsp.mkdir(path.dirname(tmpZip), { recursive: true });
-					await fsp.writeFile(tmpZip, buf);
-					const imported = await importDocumentBundle(mgr, tmpZip, { ensureCourseByName: true });
-					if (imported.status === "skipped") skipped++;
-					else pulled++;
-				} catch (err) {
-					errors.push(`拉取《${item.title}》失败: ${safeErrorMessage(err)}`);
-				} finally {
-					await fsp.rm(tmpZip, { force: true }).catch(() => {});
+					continue;
+				}
+
+				// Local doc exists and does not need bundle download -> apply newer remote metadata if changed
+				const mappedCourseId = localCourseIdForSyncId(item.courseSyncId);
+				const titleChanged = Boolean(item.title) && item.title !== localDoc.title;
+				const courseChanged = mappedCourseId !== undefined && mappedCourseId !== localDoc.courseId;
+				if ((titleChanged || courseChanged) && remoteMetaTs > localDoc.updatedAt) {
+					mgr.store.updateDocument?.(localDoc.id, {
+						...(titleChanged ? { title: item.title } : {}),
+						...(courseChanged ? { courseId: mappedCourseId } : {}),
+						updatedAt: remoteMetaTs,
+					});
+					pulled++;
+				} else {
+					skipped++;
 				}
 			}
 		}
 
-		// Only write index.json when push is allowed, index is valid, and we actually pushed content.
-		if (canPush && pushed > 0) {
+		// Only write index.json when push is allowed, index is valid, and we actually pushed content, metadata, or tombstones.
+		if (canPush && (pushed > 0 || metadataPushed > 0 || tombstonesChangedRemote)) {
 			const buildIndexBody = (baseIndex: WebDavRemoteIndex): string => {
 				const mergedItems: Record<string, WebDavRemoteItem> = { ...baseIndex.items };
 				for (const [sha, pushedItem] of Object.entries(pushedItems)) {
@@ -684,14 +1141,34 @@ export async function syncLibraryWithWebDav(
 					if (
 						!existing ||
 						(pushedItem.parseStatus === "parsed" && existing.parseStatus !== "parsed") ||
-						pushedItem.updatedAt >= existing.updatedAt
+						itemMetaTimestamp(pushedItem) >= itemMetaTimestamp(existing)
 					) {
 						mergedItems[sha] = pushedItem;
+					}
+				}
+				const finalDeletedDocs: Record<string, WebDavDeletedDocTombstone> = {
+					...(baseIndex.deletedDocs ?? {}),
+				};
+				for (const [sha, tomb] of Object.entries(mergedDeletedDocs)) {
+					const existing = finalDeletedDocs[sha];
+					if (!existing || tomb.deletedAt > existing.deletedAt) {
+						finalDeletedDocs[sha] = tomb;
+					}
+				}
+				// Re-uploaded docs newer than a tombstone clear that tombstone; otherwise tombstone removes the item.
+				for (const [sha, tomb] of Object.entries(finalDeletedDocs)) {
+					const item = mergedItems[sha];
+					if (!item) continue;
+					if (tomb.deletedAt >= itemMetaTimestamp(item)) {
+						delete mergedItems[sha];
+					} else {
+						delete finalDeletedDocs[sha];
 					}
 				}
 				const nextIndex: WebDavRemoteIndex = {
 					schemaVersion: 1,
 					items: mergedItems,
+					...(Object.keys(finalDeletedDocs).length > 0 ? { deletedDocs: finalDeletedDocs } : {}),
 					updatedAt: new Date().toISOString(),
 				};
 				return JSON.stringify(nextIndex, null, 2);
@@ -725,13 +1202,6 @@ export async function syncLibraryWithWebDav(
 	let zhCacheSynced: number | undefined;
 
 	// 3. Sync Exams & zh-cn-ui model cache under <remotePath>/meta/
-	if (canPush) {
-		try {
-			await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta"), { method: "MKCOL", headers });
-		} catch {
-			// Ignore MKCOL errors; individual PUTs will report if server blocks writes.
-		}
-	}
 
 	// 3a. Exams
 	try {
@@ -951,5 +1421,15 @@ export async function syncLibraryWithWebDav(
 	if (errors.length === 0) {
 		await writeWebDavSyncSettings({ lastSyncAt: syncedAt }, mgr.rootDir);
 	}
-	return { pushed, pulled, skipped, examsSynced, zhCacheSynced, errors, ...(warnings.length > 0 ? { warnings } : {}), syncedAt };
+	return {
+		pushed,
+		pulled,
+		skipped,
+		...(coursesSynced !== undefined ? { coursesSynced } : {}),
+		examsSynced,
+		zhCacheSynced,
+		errors,
+		...(warnings.length > 0 ? { warnings } : {}),
+		syncedAt,
+	};
 }

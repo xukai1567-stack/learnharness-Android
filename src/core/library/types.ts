@@ -78,6 +78,7 @@ export type DocumentParseStatus = "unparsed" | "queued" | "parsing" | "parsed" |
 
 export interface LibraryCourse {
 	id: string;
+	syncId?: string;
 	name: string;
 	description: string;
 	folderPath: string;

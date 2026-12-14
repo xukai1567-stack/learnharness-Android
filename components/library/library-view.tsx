@@ -77,6 +77,7 @@ import {
 	type ReaderPrefs,
 } from "@/src/core";
 import { useSettingsDialog } from "@/components/settings/settings-dialog.tsx";
+import { HandoffBanner } from "@/components/handoff-banner";
 import { SidebarToggle } from "@/components/sidebar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -289,6 +290,7 @@ export function LibraryView() {
 	const [manageMenuOpen, setManageMenuOpen] = useState(false);
 	const [batchMode, setBatchMode] = useState(false);
 	const [confirmAction, setConfirmAction] = useState<ConfirmActionState | null>(null);
+	const [deleteScope, setDeleteScope] = useState<"local_only" | "all_devices">("local_only");
 	const [confirmBusy, setConfirmBusy] = useState(false);
 	const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
 	const [planningLp, setPlanningLp] = useState(false);
@@ -318,6 +320,8 @@ export function LibraryView() {
 	const inPageSearchInputRef = useRef<HTMLInputElement>(null);
 	const companionPromptSeqRef = useRef(0);
 	const detailScrollRef = useRef<HTMLDivElement>(null);
+	const readingMigrationAttemptedRef = useRef(false);
+	const readingSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingJumpRef = useRef<{ docId: string; pageNo: number; chapter?: string; openCompare?: boolean } | null>(null);
 	const restoredDocIdRef = useRef<string | null>(null);
 	const fileInputRef = useRef<HTMLInputElement>(null);
@@ -673,6 +677,137 @@ export function LibraryView() {
 		}
 	}, [activeDocId, activeChapterIdx, fallbackChunkIdx, comparePage, docDetail, documents]);
 
+	// One-time migration of legacy localStorage reading positions into Sync 2.0 SQLite store
+	useEffect(() => {
+		if (readingMigrationAttemptedRef.current || documents.length === 0) return;
+		try {
+			if (localStorage.getItem("lh:sync:reading-migrated-v1") === "1") {
+				readingMigrationAttemptedRef.current = true;
+				return;
+			}
+			const raw = localStorage.getItem("lh:library:reading-pos");
+			if (!raw) {
+				localStorage.setItem("lh:sync:reading-migrated-v1", "1");
+				readingMigrationAttemptedRef.current = true;
+				return;
+			}
+			const map = JSON.parse(raw) as Record<
+				string,
+				{
+					chapterIdx?: number;
+					chapterIndex?: number;
+					pageNo?: number;
+					courseId?: string;
+					updatedAt?: number;
+				}
+			>;
+			const docById = new Map(documents.map((d) => [d.id, d]));
+			const positions = Object.entries(map)
+				.map(([docId, entry]) => {
+					const doc = docById.get(docId);
+					if (!doc?.sha256 || !entry) return null;
+					const chapterIndex =
+						typeof entry.chapterIdx === "number"
+							? entry.chapterIdx
+							: typeof entry.chapterIndex === "number"
+								? entry.chapterIndex
+								: undefined;
+					return {
+						docSha256: doc.sha256,
+						docId: doc.id,
+						docTitle: doc.title,
+						courseId: entry.courseId ?? doc.courseId ?? null,
+						pageNo: typeof entry.pageNo === "number" && entry.pageNo > 0 ? entry.pageNo : 1,
+						...(typeof chapterIndex === "number" ? { chapterIndex } : {}),
+						updatedAt:
+							typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt)
+								? new Date(entry.updatedAt).toISOString()
+								: new Date().toISOString(),
+					};
+				})
+				.filter((p): p is NonNullable<typeof p> => p !== null);
+
+			readingMigrationAttemptedRef.current = true;
+			if (positions.length === 0) {
+				localStorage.setItem("lh:sync:reading-migrated-v1", "1");
+				return;
+			}
+			void fetch("/api/sync/handoff", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ action: "migrate_reading", positions }),
+			})
+				.then((res) => {
+					if (res.ok) {
+						try {
+							localStorage.setItem("lh:sync:reading-migrated-v1", "1");
+						} catch {
+							// Ignore storage errors.
+						}
+					}
+				})
+				.catch(() => {});
+		} catch {
+			readingMigrationAttemptedRef.current = true;
+		}
+	}, [documents]);
+
+	// Debounced (3s) Sync 2.0 reading position save when scroll/page/chapter settles
+	useEffect(() => {
+		if (!activeDocId) return;
+		const activeDoc =
+			docDetail?.document.id === activeDocId
+				? docDetail.document
+				: documents.find((d) => d.id === activeDocId);
+		if (!activeDoc?.sha256) return;
+
+		if (readingSyncTimerRef.current) {
+			clearTimeout(readingSyncTimerRef.current);
+		}
+		const activeChapter =
+			docDetail?.document.id === activeDocId ? docDetail.chapters[activeChapterIdx] : undefined;
+		const pageNo =
+			comparePage > 0
+				? comparePage
+				: typeof activeChapter?.pageStart === "number" && activeChapter.pageStart > 0
+					? activeChapter.pageStart
+					: 1;
+		const anchorText = activeChapter?.title?.trim() || undefined;
+		const scrollRatio =
+			readProgress > 0 ? Math.min(1, Math.max(0, Number((readProgress / 100).toFixed(4)))) : undefined;
+
+		readingSyncTimerRef.current = setTimeout(() => {
+			void fetch("/api/sync/handoff", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					action: "save_reading",
+					position: {
+						docSha256: activeDoc.sha256,
+						docId: activeDoc.id,
+						docTitle: activeDoc.title,
+						courseId: activeDoc.courseId ?? null,
+						pageNo,
+						chapterIndex: activeChapterIdx,
+						...(typeof scrollRatio === "number" ? { scrollRatio } : {}),
+						...(anchorText ? { anchorText } : {}),
+						updatedAt: new Date().toISOString(),
+					},
+				}),
+			}).catch(() => {});
+		}, 3_000);
+
+		return () => {
+			if (readingSyncTimerRef.current) {
+				clearTimeout(readingSyncTimerRef.current);
+			}
+		};
+	}, [activeDocId, activeChapterIdx, comparePage, readProgress, docDetail, documents]);
+
+	useEffect(() => {
+		setDeleteScope("local_only");
+	}, [confirmAction]);
+
 	// Wire layered Android system Back gesture: Lightbox -> Popovers/Search/Companion -> Modals -> Full-screen doc preview -> Search hits.
 	useEffect(() => {
 		const win = window as Window & { __lhHandleAndroidBack?: () => boolean };
@@ -985,9 +1120,12 @@ export function LibraryView() {
 		}
 	};
 
-	const handleDeleteDocs = async (ids: string[]) => {
+	const handleDeleteDocs = async (ids: string[], scope: "local_only" | "all_devices" = "local_only") => {
 		for (const id of ids) {
-			const res = await fetch(`/api/library/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
+			const res = await fetch(
+				`/api/library/documents/${encodeURIComponent(id)}?scope=${encodeURIComponent(scope)}`,
+				{ method: "DELETE" },
+			);
 			if (!res.ok) {
 				const err = (await res.json().catch(() => ({}))) as { error?: string };
 				throw new Error(err.error || `删除失败 (HTTP ${res.status})`);
@@ -1035,13 +1173,28 @@ export function LibraryView() {
 		setNotice(null);
 		try {
 			if (confirmAction.kind === "delete_single") {
-				await handleDeleteDocs([confirmAction.doc.id]);
-				setNotice({ kind: "ok", text: `已删除《${confirmAction.doc.title}》` });
+				await handleDeleteDocs([confirmAction.doc.id], deleteScope);
+				setNotice({
+					kind: "ok",
+					text:
+						deleteScope === "all_devices"
+							? `已从所有设备删除《${confirmAction.doc.title}》`
+							: `已从本机移除《${confirmAction.doc.title}》（下次同步不再拉回）`,
+				});
 			} else if (confirmAction.kind === "delete_batch") {
 				const count = confirmAction.docs.length;
-				await handleDeleteDocs(confirmAction.docs.map((d) => d.id));
+				await handleDeleteDocs(
+					confirmAction.docs.map((d) => d.id),
+					deleteScope,
+				);
 				setBatchMode(false);
-				setNotice({ kind: "ok", text: `已删除 ${count} 份资料` });
+				setNotice({
+					kind: "ok",
+					text:
+						deleteScope === "all_devices"
+							? `已从所有设备删除 ${count} 份资料`
+							: `已从本机移除 ${count} 份资料（下次同步不再拉回）`,
+				});
 			} else if (confirmAction.kind === "purge_original") {
 				await handlePurgeOriginalPdf(confirmAction.doc);
 			}
@@ -1486,6 +1639,12 @@ export function LibraryView() {
 					}}
 				/>
 			</header>
+
+			<HandoffBanner
+				courseId={
+					selectedCourseId && selectedCourseId !== "__unfiled__" ? selectedCourseId : undefined
+				}
+			/>
 
 			{notice && (
 				<div
@@ -3487,6 +3646,62 @@ export function LibraryView() {
 								<p className="rounded-md border border-destructive/25 bg-destructive/5 px-3 py-2 text-[11px] text-destructive">
 									此操作将同时删除上述资料的原始文件与已解析的 Markdown、图表与检索索引，且无法恢复。
 								</p>
+							</div>
+						)}
+
+						{(confirmAction.kind === "delete_single" || confirmAction.kind === "delete_batch") && (
+							<div className="mt-3 space-y-1.5 text-xs">
+								<div className="text-[11px] font-medium text-foreground">删除范围</div>
+								<label
+									className={cn(
+										"flex cursor-pointer items-start gap-2 rounded-md border px-3 py-2 transition-colors",
+										deleteScope === "local_only"
+											? "border-primary/50 bg-primary/8 text-foreground"
+											: "border-border bg-muted/30 text-muted-foreground hover:bg-muted/50",
+									)}
+								>
+									<input
+										type="radio"
+										name="lh-delete-scope"
+										value="local_only"
+										checked={deleteScope === "local_only"}
+										onChange={() => setDeleteScope("local_only")}
+										className="mt-0.5 shrink-0"
+									/>
+									<div>
+										<div className="font-medium text-foreground">
+											仅本机移除（下次同步不再拉回）
+										</div>
+										<div className="text-[11px] text-muted-foreground">
+											保留其他设备与云端备份，仅释放当前设备空间。
+										</div>
+									</div>
+								</label>
+								<label
+									className={cn(
+										"flex cursor-pointer items-start gap-2 rounded-md border px-3 py-2 transition-colors",
+										deleteScope === "all_devices"
+											? "border-destructive/50 bg-destructive/10 text-foreground"
+											: "border-border bg-muted/30 text-muted-foreground hover:bg-muted/50",
+									)}
+								>
+									<input
+										type="radio"
+										name="lh-delete-scope"
+										value="all_devices"
+										checked={deleteScope === "all_devices"}
+										onChange={() => setDeleteScope("all_devices")}
+										className="mt-0.5 shrink-0"
+									/>
+									<div>
+										<div className="font-medium text-destructive">
+											所有设备删除（同步删除云端）
+										</div>
+										<div className="text-[11px] text-muted-foreground">
+											向 WebDAV 写入删除标记，其他设备同步时也会一并删除。
+										</div>
+									</div>
+								</label>
 							</div>
 						)}
 

@@ -156,6 +156,9 @@ export class LibraryManager {
 				logicalUri: `lh-doc://${docId}`,
 			},
 		});
+		// Re-importing a book manually clears prior local exclusion or deletion tombstones.
+		this.store.clearDocLocallyExcluded(sha256);
+		this.store.clearDocDeletedTombstone(sha256);
 
 		return { document: doc, deduplicated: false };
 	}
@@ -401,9 +404,13 @@ export class LibraryManager {
 		}
 	}
 
-	async deleteDocument(docId: string): Promise<boolean> {
+	async deleteDocument(
+		docId: string,
+		opts?: { scope?: "local_only" | "all_devices"; deletedAt?: string },
+	): Promise<boolean> {
 		const doc = this.store.getDocument(docId);
 		if (!doc) return false;
+		const scope = opts?.scope ?? "local_only";
 		for (const job of this.store.listJobs({ docId })) {
 			if (this.activeControllers.has(job.id) || this.pendingQueue.includes(job.id)) {
 				this.cancelJob(job.id);
@@ -411,6 +418,25 @@ export class LibraryManager {
 			await fsp.rm(path.join(this.rootDir, "tmp", "split", job.id), { recursive: true, force: true }).catch(() => {});
 		}
 		const deleted = this.store.deleteDocument(docId);
+		if (deleted) {
+			if (scope === "all_devices") {
+				this.store.clearDocLocallyExcluded(doc.sha256);
+				const prevTs = doc.updatedAt;
+				const explicitDeletedAt = opts?.deletedAt?.trim();
+				let deletedAt = explicitDeletedAt;
+				if (!deletedAt) {
+					const nowMs = Date.now();
+					const prevMs = Date.parse(prevTs);
+					deletedAt = new Date(Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs).toISOString();
+				}
+				this.store.markDocDeletedTombstone(doc.sha256, {
+					deletedAt,
+					docSyncId: doc.sourceMeta.originalDocId ?? doc.id,
+				});
+			} else {
+				this.store.markDocLocallyExcluded(doc.sha256);
+			}
+		}
 		await fsp.rm(path.join(this.rootDir, "originals", docId), { recursive: true, force: true }).catch(() => {});
 		await fsp.rm(path.join(this.rootDir, "parsed", docId), { recursive: true, force: true }).catch(() => {});
 		await fsp.rm(path.join(this.rootDir, "cache", "page-renders", docId), { recursive: true, force: true }).catch(() => {});

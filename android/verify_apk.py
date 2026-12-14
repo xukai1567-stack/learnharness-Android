@@ -12,6 +12,14 @@ import zipfile
 PAGE_SIZE = 16 * 1024
 MACHINE_AARCH64 = 183
 FORBIDDEN_RUNTIME_SUFFIXES = (".apk", ".aab", ".jks", ".keystore")
+REQUIRED_RUNTIME_ASSETS = (
+    "src/agent/system-prompt.md",
+    "src/agent/prompts/teacher/20-teaching.md",
+    "src/agent/prompts/side-chat/00-base.md",
+    "src/agent/prompts/side-chat/90-style.md",
+    "src/agent/image-processing/resize-worker.mjs",
+    "src/server/local-stt/worker.cjs",
+)
 
 
 def load_alignments(data: bytes) -> list[int]:
@@ -38,12 +46,13 @@ def verify_runtime(server_zip: bytes, runtime_id: bytes) -> None:
     if hashlib.sha256(server_zip).hexdigest().encode() != runtime_id.strip():
         raise ValueError("runtime-id does not match server.zip")
     with zipfile.ZipFile(io.BytesIO(server_zip)) as archive:
+        present: set[str] = set()
         for entry in archive.infolist():
             path = PurePosixPath(entry.filename)
             if path.is_absolute() or ".." in path.parts:
                 raise ValueError(f"unsafe server path: {entry.filename}")
-            if path.parts and path.parts[0] in {"data", "profile"}:
-                raise ValueError("profile data must never be packaged")
+            if path.parts and path.parts[0] in {"data", "profile", "library"}:
+                raise ValueError(f"profile data or stray library must never be packaged: {entry.filename}")
             if path.name in {"auth.json", "credentials.json"} or path.name.startswith(".env"):
                 raise ValueError(f"private file must never be packaged: {entry.filename}")
             if entry.filename.lower().endswith(FORBIDDEN_RUNTIME_SUFFIXES):
@@ -60,6 +69,11 @@ def verify_runtime(server_zip: bytes, runtime_id: bytes) -> None:
             }
             if entry.filename.endswith((".so", ".node", ".dylib", ".dll")) or is_native:
                 raise ValueError(f"native code belongs in lib/arm64-v8a: {entry.filename}")
+            if not entry.is_dir():
+                present.add(path.as_posix())
+        for required in REQUIRED_RUNTIME_ASSETS:
+            if required not in present:
+                raise ValueError(f"missing required runtime asset in server.zip: {required}")
 
 
 def verify_apk(apk_path: str, application_id: str) -> int:

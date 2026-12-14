@@ -6,12 +6,19 @@ export const dynamic = "force-dynamic";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 
+function sanitizeFilenameSegment(raw: string): string {
+	const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+	return cleaned || "export";
+}
+
 export async function GET(request: Request) {
 	try {
 		const url = new URL(request.url);
 		const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
 		const courseId = url.searchParams.get("courseId")?.trim() || "";
 		const examId = url.searchParams.get("examId")?.trim() || null;
+		const downloadParam = url.searchParams.get("download")?.trim().toLowerCase();
+		const isDownload = downloadParam === "1" || downloadParam === "true";
 
 		if (!workspaceId && !courseId) {
 			return NextResponse.json(
@@ -21,6 +28,18 @@ export async function GET(request: Request) {
 		}
 
 		const bundle = exportQdvlBundle({ workspaceId, courseId, examId });
+		if (isDownload) {
+			const safeCourseId = sanitizeFilenameSegment(bundle.courseId || courseId || workspaceId || "export");
+			return new Response(JSON.stringify(bundle, null, 2), {
+				status: 200,
+				headers: {
+					"Content-Type": "application/json; charset=utf-8",
+					"Content-Disposition": `attachment; filename="qdvl-${safeCourseId}.json"`,
+					...NO_STORE,
+				},
+			});
+		}
+
 		return NextResponse.json({ bundle }, { headers: NO_STORE });
 	} catch (error) {
 		return NextResponse.json(
@@ -37,6 +56,7 @@ export async function POST(request: Request) {
 			courseId?: string;
 			examId?: string | null;
 			bundle?: QdvlExportBundle;
+			overwriteCheckpoint?: boolean;
 		};
 
 		const courseId = typeof body.courseId === "string" ? body.courseId.trim() : "";
@@ -59,6 +79,7 @@ export async function POST(request: Request) {
 			courseId: courseId || body.bundle.courseId,
 			examId: body.examId ? String(body.examId) : null,
 			bundle: body.bundle,
+			overwriteCheckpoint: body.overwriteCheckpoint === true,
 		});
 
 		return NextResponse.json(result, { headers: NO_STORE });

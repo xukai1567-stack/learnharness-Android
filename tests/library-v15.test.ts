@@ -864,4 +864,363 @@ describe("Library v15: .lhdoc.zip bundles & WebDAV incremental sync", () => {
 			await fsp.rm(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("Sync 2.0 Phase 1: aligns course syncId across devices so synced exam resolves library_document review target", async () => {
+		const { createExam, readExams } = await import("../src/store/exams.ts");
+		const { resolveExamReviewTarget } = await import("../src/server/exams/review-target.ts");
+		const dirA = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-s2-course-a-"));
+		const dirB = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-s2-course-b-"));
+		const mgrA = new LibraryManager({ rootDir: path.join(dirA, "lib") });
+		const mgrB = new LibraryManager({ rootDir: path.join(dirB, "lib") });
+		const remote = new Map<string, { buf: Buffer; etag: string }>();
+		let ver = 1;
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method || "GET").toUpperCase();
+			if (method === "MKCOL") return new Response("", { status: 201 });
+			if (method === "GET") {
+				const found = remote.get(url);
+				return found
+					? new Response(new Uint8Array(found.buf), { status: 200, headers: { ETag: found.etag } })
+					: new Response("Not Found", { status: 404 });
+			}
+			if (method === "PUT") {
+				const body = init?.body;
+				const buf = Buffer.isBuffer(body)
+					? body
+					: typeof body === "string"
+						? Buffer.from(body, "utf8")
+						: Buffer.from(await new Response(body as BodyInit).arrayBuffer());
+				ver++;
+				const etag = `"v${ver}"`;
+				remote.set(url, { buf, etag });
+				return new Response("", { status: 201, headers: { ETag: etag } });
+			}
+			return new Response("Method Not Allowed", { status: 405 });
+		};
+
+		try {
+			// Device A creates a course with a textbook, an empty course, and an exam linked to the course
+			const courseA = mgrA.store.createCourse({ name: "生理学" });
+			const emptyCourseA = mgrA.store.createCourse({ name: "空课程测试" });
+			const src = path.join(dirA, "physio.md");
+			await fsp.writeFile(src, "# 第1章 细胞的基本功能\n\n静息电位与动作电位。\n", "utf8");
+			const { document: docA } = await mgrA.importFileFromPath({
+				sourcePath: src,
+				courseId: courseA.id,
+				title: "生理学教材",
+			});
+			const { job } = await mgrA.enqueueParse({ docId: docA.id, options: { provider: "native" } });
+			await mgrA.waitForJob(job.id, 15_000);
+
+			const examA = createExam(
+				{ title: "生理学期末", date: "2027-06-20", courseId: courseA.id, courseName: courseA.name },
+				dirA,
+			);
+
+			const repA = await syncLibraryWithWebDav(mgrA, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirA,
+			});
+			assert.deepEqual(repA.errors, []);
+			assert.equal(repA.coursesSynced, 2);
+
+			const repB = await syncLibraryWithWebDav(mgrB, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirB,
+			});
+			assert.deepEqual(repB.errors, []);
+			assert.equal(repB.coursesSynced, 2);
+
+			// Device B has both courses (including empty course) with identical IDs & syncIds
+			const courseB = mgrB.store.getCourse(courseA.id);
+			assert.ok(courseB, "Course ID on Device B must match Device A");
+			assert.equal(courseB.syncId, courseA.id);
+			assert.ok(mgrB.store.getCourse(emptyCourseA.id), "Empty course must sync via meta/courses.json");
+
+			const docsB = mgrB.store.listDocuments({ courseId: courseA.id });
+			assert.equal(docsB.length, 1);
+			const examsB = readExams(dirB);
+			assert.equal(examsB.length, 1);
+			assert.equal(examsB[0]?.courseId, courseA.id);
+
+			// resolveExamReviewTarget on Device B resolves directly to library_document
+			const targetB = resolveExamReviewTarget(examA.id, {
+				listExams: () => readExams(dirB),
+				listCourseDocuments: (cid) => mgrB.store.listDocuments({ courseId: cid }),
+				findCourseBySyncId: (sid) => mgrB.store.findCourseBySyncId(sid),
+				isLearningPathEnabled: () => false,
+			});
+			assert.equal(targetB.kind, "library_document");
+			assert.equal(targetB.docId, docsB[0]!.id);
+
+			// Also verify syncId fallback in resolveExamReviewTarget when a legacy local course has a different id
+			const aliasedCourse = mgrB.store.createCourse({ id: "crs_local_legacy", syncId: "crs_remote_origin", name: "病理学" });
+			const src2 = path.join(dirB, "patho.md");
+			await fsp.writeFile(src2, "# 第1章 细胞适应\n", "utf8");
+			const { document: pathoDoc } = await mgrB.importFileFromPath({
+				sourcePath: src2,
+				courseId: aliasedCourse.id,
+				title: "病理学教材",
+			});
+			const legacyTarget = resolveExamReviewTarget("ex_legacy", {
+				listExams: () => [{
+					id: "ex_legacy",
+					title: "病理学期末",
+					date: "2027-07-01",
+					courseId: "crs_remote_origin",
+					courseName: "病理学",
+					reminderDays: 3,
+					createdAt: "2026-12-14T00:00:00.000Z",
+					updatedAt: "2026-12-14T00:00:00.000Z",
+				}],
+				listCourseDocuments: (cid) => mgrB.store.listDocuments({ courseId: cid }),
+				findCourseBySyncId: (sid) => mgrB.store.findCourseBySyncId(sid),
+				isLearningPathEnabled: () => false,
+			});
+			assert.equal(legacyTarget.kind, "library_document");
+			assert.equal(legacyTarget.docId, pathoDoc.id);
+
+			// Course rename and course deletion tombstone propagate from A -> B
+			mgrA.store.updateCourse(courseA.id, { name: "人体生理学" });
+			mgrA.store.deleteCourse(emptyCourseA.id);
+			await syncLibraryWithWebDav(mgrA, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirA,
+			});
+			await syncLibraryWithWebDav(mgrB, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirB,
+			});
+			assert.equal(mgrB.store.getCourse(courseA.id)?.name, "人体生理学");
+			assert.equal(mgrB.store.getCourse(emptyCourseA.id), null);
+		} finally {
+			mgrA.store.close();
+			mgrB.store.close();
+			await fsp.rm(dirA, { recursive: true, force: true });
+			await fsp.rm(dirB, { recursive: true, force: true });
+		}
+	});
+
+	it("Sync 2.0 Phase 1: syncs textbook rename via index.json metadata without re-uploading or re-downloading .lhdoc.zip", async () => {
+		const dirA = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-s2-ren-a-"));
+		const dirB = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-s2-ren-b-"));
+		const mgrA = new LibraryManager({ rootDir: path.join(dirA, "lib") });
+		const mgrB = new LibraryManager({ rootDir: path.join(dirB, "lib") });
+		const remote = new Map<string, { buf: Buffer; etag: string }>();
+		let ver = 1;
+		let bundlePuts = 0;
+		let bundleGets = 0;
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method || "GET").toUpperCase();
+			if (method === "MKCOL") return new Response("", { status: 201 });
+			if (method === "GET") {
+				if (url.includes("/bundles/")) bundleGets++;
+				const found = remote.get(url);
+				return found
+					? new Response(new Uint8Array(found.buf), { status: 200, headers: { ETag: found.etag } })
+					: new Response("Not Found", { status: 404 });
+			}
+			if (method === "PUT") {
+				if (url.includes("/bundles/")) bundlePuts++;
+				const body = init?.body;
+				const buf = Buffer.isBuffer(body)
+					? body
+					: typeof body === "string"
+						? Buffer.from(body, "utf8")
+						: Buffer.from(await new Response(body as BodyInit).arrayBuffer());
+				ver++;
+				const etag = `"v${ver}"`;
+				remote.set(url, { buf, etag });
+				return new Response("", { status: 201, headers: { ETag: etag } });
+			}
+			return new Response("Method Not Allowed", { status: 405 });
+		};
+
+		try {
+			const src = path.join(dirA, "bio.md");
+			await fsp.writeFile(src, "# 第1章 生物化学\n\n蛋白质结构。\n", "utf8");
+			const { document: docA } = await mgrA.importFileFromPath({ sourcePath: src, title: "生物化学（旧版）" });
+
+			// Initial sync A -> B
+			await syncLibraryWithWebDav(mgrA, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirA,
+			});
+			await syncLibraryWithWebDav(mgrB, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirB,
+			});
+			assert.equal(bundlePuts, 1);
+			assert.equal(bundleGets, 1);
+			const docB = mgrB.store.listDocuments()[0]!;
+			assert.equal(docB.title, "生物化学（旧版）");
+
+			// Device A renames book -> sync A -> sync B
+			mgrA.store.updateDocument(docA.id, { title: "生物化学（第9版）" });
+			const repA2 = await syncLibraryWithWebDav(mgrA, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirA,
+			});
+			assert.deepEqual(repA2.errors, []);
+
+			const repB2 = await syncLibraryWithWebDav(mgrB, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirB,
+			});
+			assert.deepEqual(repB2.errors, []);
+
+			// Title updated on Device B with ZERO extra bundle uploads or downloads!
+			assert.equal(mgrB.store.getDocument(docB.id)?.title, "生物化学（第9版）");
+			assert.equal(bundlePuts, 1);
+			assert.equal(bundleGets, 1);
+		} finally {
+			mgrA.store.close();
+			mgrB.store.close();
+			await fsp.rm(dirA, { recursive: true, force: true });
+			await fsp.rm(dirB, { recursive: true, force: true });
+		}
+	});
+
+	it("Sync 2.0 Phase 1: enforces 3-way delete semantics (local_only never re-downloads; all_devices removes on peer)", async () => {
+		const dirA = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-s2-del-a-"));
+		const dirB = await fsp.mkdtemp(path.join(os.tmpdir(), "lh-s2-del-b-"));
+		const mgrA = new LibraryManager({ rootDir: path.join(dirA, "lib") });
+		const mgrB = new LibraryManager({ rootDir: path.join(dirB, "lib") });
+		const remote = new Map<string, { buf: Buffer; etag: string }>();
+		let ver = 1;
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method || "GET").toUpperCase();
+			if (method === "MKCOL") return new Response("", { status: 201 });
+			if (method === "GET") {
+				const found = remote.get(url);
+				return found
+					? new Response(new Uint8Array(found.buf), { status: 200, headers: { ETag: found.etag } })
+					: new Response("Not Found", { status: 404 });
+			}
+			if (method === "PUT") {
+				const body = init?.body;
+				const buf = Buffer.isBuffer(body)
+					? body
+					: typeof body === "string"
+						? Buffer.from(body, "utf8")
+						: Buffer.from(await new Response(body as BodyInit).arrayBuffer());
+				ver++;
+				const etag = `"v${ver}"`;
+				remote.set(url, { buf, etag });
+				return new Response("", { status: 201, headers: { ETag: etag } });
+			}
+			return new Response("Method Not Allowed", { status: 405 });
+		};
+
+		try {
+			const src1 = path.join(dirA, "book1.md");
+			const src2 = path.join(dirA, "book2.md");
+			await fsp.writeFile(src1, "# Book 1\nLocal delete test.\n", "utf8");
+			await fsp.writeFile(src2, "# Book 2\nAll-devices delete test.\n", "utf8");
+			const { document: docA1 } = await mgrA.importFileFromPath({ sourcePath: src1, title: "仅本机移除的书" });
+			const { document: docA2 } = await mgrA.importFileFromPath({ sourcePath: src2, title: "全设备删除的书" });
+
+			// Sync A -> B
+			await syncLibraryWithWebDav(mgrA, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirA,
+			});
+			await syncLibraryWithWebDav(mgrB, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirB,
+			});
+			assert.equal(mgrB.store.listDocuments().length, 2);
+
+			// 1. Device B performs default local_only delete of book1 -> re-sync must NOT re-download it
+			const docB1 = mgrB.store.findDocumentBySha256(docA1.sha256)!;
+			assert.equal(await mgrB.deleteDocument(docB1.id), true);
+			assert.equal(mgrB.store.isDocLocallyExcluded(docA1.sha256), true);
+
+			const repBLocal = await syncLibraryWithWebDav(mgrB, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirB,
+			});
+			assert.deepEqual(repBLocal.errors, []);
+			assert.equal(mgrB.store.findDocumentBySha256(docA1.sha256), null, "local_only deleted book must not re-download");
+			// Device A still keeps book1 intact
+			await syncLibraryWithWebDav(mgrA, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirA,
+			});
+			assert.ok(mgrA.store.findDocumentBySha256(docA1.sha256), "Device A must keep book1 after B local_only delete");
+
+			// Manual re-import on Device B clears local_excluded_docs
+			await mgrB.importFileFromPath({ sourcePath: src1, title: "仅本机移除的书" });
+			assert.equal(mgrB.store.isDocLocallyExcluded(docA1.sha256), false);
+
+			// 2. Device A performs all_devices delete of book2 -> sync A -> sync B removes book2 on B
+			assert.equal(await mgrA.deleteDocument(docA2.id, { scope: "all_devices" }), true);
+			const repADel = await syncLibraryWithWebDav(mgrA, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirA,
+			});
+			assert.deepEqual(repADel.errors, []);
+
+			const repBDel = await syncLibraryWithWebDav(mgrB, {
+				direction: "both",
+				settingsOverride: { baseUrl: "https://dav.example.com/dav", remotePath: "/LH", username: "u" },
+				authOverride: { username: "u", password: "p" },
+				fetchImpl: mockFetch,
+				dataDir: dirB,
+			});
+			assert.deepEqual(repBDel.errors, []);
+			assert.equal(mgrB.store.findDocumentBySha256(docA2.sha256), null, "all_devices deleted book must be removed on peer");
+			assert.ok(mgrB.store.getDocDeletedTombstone(docA2.sha256), "peer must persist tombstone so book never resurrects");
+		} finally {
+			mgrA.store.close();
+			mgrB.store.close();
+			await fsp.rm(dirA, { recursive: true, force: true });
+			await fsp.rm(dirB, { recursive: true, force: true });
+		}
+	});
 });

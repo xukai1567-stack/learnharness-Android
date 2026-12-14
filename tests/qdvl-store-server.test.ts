@@ -547,4 +547,315 @@ describe("QDVL Store + Server Service", () => {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("unifies course workspace so importing by courseId and querying by { courseId, examId } returns all 202 questions, with legacy fallback", () => {
+		const dir = makeTempDir();
+		const store = new QdvlStore(dir);
+		try {
+			const bank = buildSyntheticBank(202);
+			const confirmed = confirmQdvlImport(
+				{
+					courseId: "crs_cellbio_unified",
+					title: "Medical Cell Biology 202",
+					...bank,
+					declaredCount: 202,
+				},
+				store,
+			);
+			assert.equal(confirmed.importedCount, 202);
+			assert.equal(confirmed.workspace.examId, null);
+
+			// Querying WITH an examId MUST resolve to the unified course-level workspace and return all 202 questions!
+			const listedWithExam = listQdvlQuestions(
+				{ courseId: "crs_cellbio_unified", examId: "exam_final_2026" },
+				store,
+			);
+			assert.equal(listedWithExam.workspace?.id, confirmed.workspace.id);
+			assert.equal(listedWithExam.questions.length, 202);
+			assert.equal(listedWithExam.recommendedQueueIds.length, 202);
+
+			// Legacy DB fallback: simulate a pre-unification workspace with (courseId, examId) holding questions
+			// while no course-level workspace has questions.
+			const legacyWsId = "qws_legacy_exam";
+			const now = "2026-12-10T00:00:00.000Z";
+			// Directly seed a legacy exam-scoped workspace via SQLite
+			const db = (store as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+			db.prepare(
+				`INSERT INTO qdvl_workspaces (id, course_id, exam_id, title, created_at, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?)`,
+			).run(legacyWsId, "crs_legacy", "exam_old_1", "Legacy Exam Bank", now, now);
+			const smallBank = buildSyntheticBank(5);
+			const legacyConfirm = confirmQdvlImport(
+				{ workspaceId: legacyWsId, ...smallBank },
+				store,
+			);
+			assert.equal(legacyConfirm.importedCount, 5);
+
+			const legacyListed = listQdvlQuestions(
+				{ courseId: "crs_legacy", examId: "exam_old_1" },
+				store,
+			);
+			assert.equal(legacyListed.workspace?.id, legacyWsId);
+			assert.equal(legacyListed.questions.length, 5);
+		} finally {
+			store.close();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("prevents old JSON bundle from regressing checkpoint (Q93 -> Q87) while still merging missing attempts", () => {
+		const dir = makeTempDir();
+		const store = new QdvlStore(dir);
+		try {
+			const bank = buildSyntheticBank(100);
+			const { workspace } = confirmQdvlImport(
+				{ courseId: "crs_antiregress", ...bank },
+				store,
+			);
+			const questions = store.listQuestions(workspace.id);
+			const q87 = questions.find((q) => q.originalNo === "87")!;
+			const q93 = questions.find((q) => q.originalNo === "93")!;
+			const q10 = questions.find((q) => q.originalNo === "10")!;
+
+			// Step 1: Save checkpoint at Q87 (revision 1) and export old bundle
+			const cp87 = saveQdvlCheckpoint(
+				{
+					workspaceId: workspace.id,
+					currentQuestionId: q87.id,
+					mode: "visual_first",
+					step: "recall",
+					masked: true,
+					hintLevel: 0,
+					draftChoiceIds: [],
+					draftNote: "paused at Q87",
+					updatedAt: "2026-12-14T08:00:00.000Z",
+				},
+				store,
+			);
+			assert.equal(cp87.checkpoint.revision, 1);
+			assert.ok(cp87.checkpoint.deviceId);
+
+			const oldBundle = exportQdvlBundle({ workspaceId: workspace.id, courseId: "crs_antiregress" }, store);
+			// Add an extra attempt into the old bundle that local doesn't have yet
+			oldBundle.attempts.push({
+				eventId: "evt_from_old_bundle_q10",
+				workspaceId: workspace.id,
+				questionId: q10.id,
+				choiceIds: ["opt_B"],
+				isCorrect: true,
+				gradable: true,
+				hintLevel: 0,
+				createdAt: "2026-12-14T07:55:00.000Z",
+			});
+
+			// Step 2: Advance local checkpoint to Q93 (revision 2, newer timestamp)
+			const cp93 = saveQdvlCheckpoint(
+				{
+					workspaceId: workspace.id,
+					currentQuestionId: q93.id,
+					mode: "visual_first",
+					step: "answer",
+					masked: false,
+					hintLevel: 1,
+					draftChoiceIds: ["opt_B"],
+					draftNote: "already at Q93",
+					updatedAt: "2026-12-14T09:30:00.000Z",
+				},
+				store,
+			);
+			assert.equal(cp93.checkpoint.revision, 2);
+
+			// Step 3: Re-import old Q87 bundle -> MUST keep Q93 and report checkpointKeptLocal: true
+			const reimported = importQdvlBundle(
+				{ courseId: "crs_antiregress", bundle: oldBundle },
+				store,
+			);
+			assert.equal(reimported.checkpointKeptLocal, true);
+			assert.equal(reimported.restoredCheckpoint, false);
+			assert.ok(reimported.checkpointConflict);
+			assert.equal(reimported.checkpointConflict?.localQuestionId, q93.id);
+			assert.equal(reimported.checkpointConflict?.incomingQuestionId, q87.id);
+			assert.equal(reimported.restoredAttempts, 1, "missing attempts from old bundle should still merge");
+
+			const cpAfter = store.getCheckpoint(workspace.id)!;
+			assert.equal(cpAfter.currentQuestionId, q93.id, "local Q93 checkpoint must NOT regress to Q87");
+			assert.equal(cpAfter.draftNote, "already at Q93");
+			assert.equal(store.listAttempts(q10.id).length, 1);
+
+			// Step 4: Explicit overwriteCheckpoint: true overrides local checkpoint
+			const forced = importQdvlBundle(
+				{ courseId: "crs_antiregress", bundle: oldBundle, overwriteCheckpoint: true },
+				store,
+			);
+			assert.equal(forced.checkpointKeptLocal, false);
+			assert.equal(forced.restoredCheckpoint, true);
+			assert.equal(store.getCheckpoint(workspace.id)?.currentQuestionId, q87.id);
+		} finally {
+			store.close();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("atomically enqueues outbox events, tracks peer cursors, acks outbox, and applies remote handoff events idempotently without echo", () => {
+		const dirA = makeTempDir("qdvl-dev-a-");
+		const dirB = makeTempDir("qdvl-dev-b-");
+		const storeA = new QdvlStore(dirA);
+		const storeB = new QdvlStore(dirB);
+		try {
+			const devA = storeA.getSyncDeviceInfo();
+			const devB = storeB.getSyncDeviceInfo();
+			assert.ok(devA.deviceId.startsWith("dev_"));
+			assert.ok(devB.deviceId.startsWith("dev_"));
+			assert.notEqual(devA.deviceId, devB.deviceId);
+
+			const bank = buildSyntheticBank(10);
+			const wsA = confirmQdvlImport({ courseId: "crs_handoff", ...bank }, storeA).workspace;
+			const wsB = confirmQdvlImport({ courseId: "crs_handoff", ...bank }, storeB).workspace;
+			const q1A = storeA.listQuestions(wsA.id)[0]!;
+			const q5A = storeA.listQuestions(wsA.id).find((q) => q.originalNo === "5")!;
+			const q1B = storeB.listQuestions(wsB.id)[0]!;
+			const q5B = storeB.listQuestions(wsB.id).find((q) => q.originalNo === "5")!;
+
+			// Mutations on Device A atomically enqueue outbox rows
+			storeA.submitAttempt({
+				eventId: "evt_a_q1_1",
+				questionId: q1A.id,
+				choiceIds: ["opt_B"],
+				createdAt: "2026-12-14T10:00:00.000Z",
+			});
+			storeA.upsertDecision(q5A.id, { policy: "personal_review", optionIds: ["opt_B"] });
+			storeA.pinEvidenceLink(wsA.id, q1A.id, {
+				docSha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+				docTitle: "Cell Bio Textbook",
+				locatorKind: "page",
+				pageNo: 12,
+				caption: "Mitochondria page",
+				sourceLabel: "教材原页",
+			});
+			storeA.saveCheckpoint({
+				workspaceId: wsA.id,
+				currentQuestionId: q5A.id,
+				mode: "visual_first",
+				step: "recall",
+				masked: true,
+				hintLevel: 0,
+				draftChoiceIds: [],
+				draftNote: "from A",
+				updatedAt: "2026-12-14T10:01:00.000Z",
+			});
+			storeA.saveReadingPosition({
+				docSha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+				docTitle: "Cell Bio Textbook",
+				courseId: "crs_handoff",
+				pageNo: 201,
+				anchorText: "Mitochondrial cristae",
+				updatedAt: "2026-12-14T10:02:00.000Z",
+			});
+
+			assert.equal(storeA.countPendingOutboxEvents(), 5);
+			const pendingA = storeA.listPendingOutboxEvents();
+			assert.equal(pendingA.length, 5);
+			assert.deepEqual(
+				pendingA.map((e) => e.kind),
+				["attempt", "decision", "evidence_pin", "checkpoint", "reading_pos"],
+			);
+
+			// Apply all 5 events from A onto Device B
+			assert.equal(storeB.countPendingOutboxEvents(), 0);
+			for (const evt of pendingA) {
+				const res = storeB.applyRemoteHandoffEvent({
+					eventId: evt.eventId,
+					kind: evt.kind,
+					payload: evt.payload,
+					deviceId: devA.deviceId,
+					deviceLabel: devA.deviceLabel,
+				});
+				assert.equal(res.applied, true);
+			}
+			// Remote events MUST NOT echo back into Device B's outbox!
+			assert.equal(storeB.countPendingOutboxEvents(), 0);
+
+			// Verify mastery recalculated on B, decision synced, pinned evidence synced, checkpoint synced, reading pos synced
+			const q1BAfter = storeB.getQuestion(q1B.id)!;
+			assert.equal(q1BAfter.mastery?.correctStreak, 1);
+			const q5BAfter = storeB.getQuestion(q5B.id)!;
+			assert.equal(q5BAfter.status, "gradable");
+			assert.deepEqual(q5BAfter.decision?.optionIds, ["opt_B"]);
+			assert.equal(storeB.listPinnedEvidence(wsB.id, q1B.id).length, 1);
+			assert.equal(storeB.getCheckpoint(wsB.id)?.currentQuestionId, q5B.id);
+			assert.equal(storeB.listReadingPositions("crs_handoff")[0]?.pageNo, 201);
+
+			// Re-applying the exact same events is idempotent (applied: false, no duplicate attempts)
+			for (const evt of pendingA) {
+				const dup = storeB.applyRemoteHandoffEvent({
+					eventId: evt.eventId,
+					kind: evt.kind,
+					payload: evt.payload,
+					deviceId: devA.deviceId,
+					deviceLabel: devA.deviceLabel,
+				});
+				assert.equal(dup.applied, false);
+			}
+			assert.equal(storeB.listAttempts(q1B.id).length, 1);
+
+			// Peer cursor & outbox ack
+			const maxSeq = pendingA[pendingA.length - 1]!.seq;
+			storeB.setPeerCursor(devA.deviceId, maxSeq, devA.deviceLabel);
+			assert.equal(storeB.getPeerCursor(devA.deviceId), maxSeq);
+
+			storeA.markOutboxAcked(maxSeq);
+			assert.equal(storeA.countPendingOutboxEvents(), 0);
+		} finally {
+			storeA.close();
+			storeB.close();
+			fs.rmSync(dirA, { recursive: true, force: true });
+			fs.rmSync(dirB, { recursive: true, force: true });
+		}
+	});
+
+	it("persists reading positions in qdvl.sqlite across restarts and filters by courseId", () => {
+		const dir = makeTempDir("qdvl-reading-");
+		let store = new QdvlStore(dir);
+		try {
+			const saved1 = store.saveReadingPosition({
+				docSha256: "1111111111111111111111111111111111111111111111111111111111111111",
+				docId: "doc_1",
+				docTitle: "Cell Biology 5th",
+				courseId: "crs_bio",
+				pageNo: 201,
+				chapterIndex: 7,
+				scrollRatio: 0.42,
+				anchorText: "内膜向内折叠形成嵴",
+				updatedAt: "2026-12-14T11:00:00.000Z",
+			});
+			assert.equal(saved1.pageNo, 201);
+			assert.ok(saved1.deviceId);
+
+			store.saveReadingPosition({
+				docSha256: "2222222222222222222222222222222222222222222222222222222222222222",
+				docTitle: "Linear Algebra",
+				courseId: "crs_math",
+				pageNo: 45,
+				updatedAt: "2026-12-14T11:05:00.000Z",
+			});
+
+			// Close and reopen store to verify SQLite persistence
+			store.close();
+			store = new QdvlStore(dir);
+
+			const bioPositions = store.listReadingPositions("crs_bio");
+			assert.equal(bioPositions.length, 1);
+			assert.equal(bioPositions[0]!.pageNo, 201);
+			assert.equal(bioPositions[0]!.chapterIndex, 7);
+			assert.equal(bioPositions[0]!.scrollRatio, 0.42);
+			assert.equal(bioPositions[0]!.anchorText, "内膜向内折叠形成嵴");
+
+			const allPositions = store.listReadingPositions();
+			assert.equal(allPositions.length, 2);
+			assert.equal(allPositions[0]!.courseId, "crs_math");
+		} finally {
+			store.close();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

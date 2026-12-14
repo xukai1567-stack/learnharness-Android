@@ -66,10 +66,13 @@ export async function PATCH(request: Request, context: { params: Promise<{ docId
 	}
 }
 
-export async function DELETE(_request: Request, context: { params: Promise<{ docId: string }> }) {
+export async function DELETE(request: Request, context: { params: Promise<{ docId: string }> }) {
 	const { docId } = await context.params;
+	const url = new URL(request.url);
+	const rawScope = url.searchParams.get("scope");
+	const scope: "local_only" | "all_devices" = rawScope === "all_devices" ? "all_devices" : "local_only";
 	const mgr = getLibraryManager();
-	const deleted = await mgr.deleteDocument(docId);
+	const deleted = await mgr.deleteDocument(docId, { scope });
 	if (!deleted) return NextResponse.json({ error: "Document not found" }, { status: 404, headers: NO_STORE });
-	return NextResponse.json({ ok: true }, { headers: NO_STORE });
+	return NextResponse.json({ ok: true, scope }, { headers: NO_STORE });
 }

@@ -173,6 +173,63 @@ export interface QdvlCheckpoint {
 	draftChoiceIds: string[];
 	draftNote: string;
 	updatedAt: string;
+	revision?: number;
+	deviceId?: string;
+	baseSeq?: number;
+}
+
+export interface QdvlCheckpointConflict {
+	reason: "local_newer_timestamp" | "local_newer_revision";
+	localUpdatedAt: string;
+	incomingUpdatedAt: string;
+	localRevision: number;
+	incomingRevision: number;
+	localQuestionId: string | null;
+	incomingQuestionId: string | null;
+}
+
+export interface QdvlReadingPosition {
+	docSha256: string;
+	docId?: string;
+	docTitle: string;
+	courseId?: string | null;
+	pageNo: number;
+	chapterIndex?: number;
+	scrollRatio?: number;
+	anchorText?: string;
+	updatedAt: string;
+	deviceId?: string;
+	deviceLabel?: string;
+}
+
+export type QdvlOutboxEventKind =
+	| "attempt"
+	| "decision"
+	| "evidence_pin"
+	| "checkpoint"
+	| "reading_pos"
+	| "bank_ref";
+
+export interface QdvlOutboxEvent {
+	seq: number;
+	eventId: string;
+	kind: QdvlOutboxEventKind;
+	payload: Record<string, unknown>;
+	createdAt: string;
+	ackedAt: string | null;
+}
+
+export interface QdvlHandoffSuggestion {
+	id: string;
+	kind: "qdvl" | "reading";
+	deviceId: string;
+	deviceLabel: string;
+	courseId: string;
+	title: string;
+	detail: string;
+	url: string;
+	updatedAt: string;
+	conflict?: boolean;
 }
 
 export interface QdvlPinnedEvidenceExport {

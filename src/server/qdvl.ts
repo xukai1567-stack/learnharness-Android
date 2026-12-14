@@ -22,12 +22,15 @@ import {
 import type { LibraryChapter, LibraryDocument, LibraryFigure } from "../core/library/index.ts";
 import {
 	QdvlStore,
+	type QdvlApplyRemoteEventResult,
 	type QdvlBankRev,
 	type QdvlConfirmImportResult,
+	type QdvlImportBundleOptions,
 	type QdvlImportBundleResult,
 	type QdvlPinnedEvidenceLink,
 	type QdvlSubmitAttemptInput,
 	type QdvlSubmitAttemptResult,
+	type QdvlSyncDeviceInfo,
 	type QdvlUpsertDecisionInput,
 	type QdvlUpsertDecisionResult,
 	type QdvlWorkspace,
@@ -36,12 +39,15 @@ import { getLibraryManager, type LibraryManager } from "./library/manager.ts";
 
 export {
 	QdvlStore,
+	type QdvlApplyRemoteEventResult,
 	type QdvlBankRev,
 	type QdvlConfirmImportResult,
+	type QdvlImportBundleOptions,
 	type QdvlImportBundleResult,
 	type QdvlPinnedEvidenceLink,
 	type QdvlSubmitAttemptInput,
 	type QdvlSubmitAttemptResult,
+	type QdvlSyncDeviceInfo,
 	type QdvlUpsertDecisionInput,
 	type QdvlUpsertDecisionResult,
 	type QdvlWorkspace,
@@ -593,6 +599,8 @@ export function saveQdvlCheckpoint(
 		hintLevel: number;
 		draftChoiceIds: string[];
 		draftNote: string;
+		updatedAt?: string;
+		revision?: number;
 	},
 	store = getQdvlStore(),
 ): { workspace: QdvlWorkspace; checkpoint: QdvlCheckpoint } {
@@ -613,6 +621,8 @@ export function saveQdvlCheckpoint(
 		hintLevel: input.hintLevel,
 		draftChoiceIds: input.draftChoiceIds,
 		draftNote: input.draftNote,
+		...(input.updatedAt !== undefined ? { updatedAt: input.updatedAt } : {}),
+		...(input.revision !== undefined ? { revision: input.revision } : {}),
 	});
 	return { workspace, checkpoint };
 }
@@ -694,7 +704,13 @@ export function exportQdvlBundle(
 }
 
 export function importQdvlBundle(
-	input: { workspaceId?: string; courseId: string; examId?: string | null; bundle: QdvlExportBundle },
+	input: {
+		workspaceId?: string;
+		courseId: string;
+		examId?: string | null;
+		bundle: QdvlExportBundle;
+		overwriteCheckpoint?: boolean;
+	},
 	store = getQdvlStore(),
 ): QdvlImportBundleResult & { workspace: QdvlWorkspace } {
 	const workspace = input.workspaceId
@@ -703,6 +719,8 @@ export function importQdvlBundle(
 	if (!workspace) {
 		throw new Error("Workspace not found");
 	}
-	const result = store.importBundle(workspace.id, input.bundle);
+	const result = store.importBundle(workspace.id, input.bundle, {
+		overwriteCheckpoint: input.overwriteCheckpoint,
+	});
 	return { ...result, workspace };
 }

@@ -159,7 +159,7 @@ def is_host_native_binary(file: Path) -> bool:
 def prune_standalone_for_android(standalone: Path) -> None:
     """Remove repo/build-only files swept in by Next.js tracing to shrink assets/server.zip."""
     pruned_bytes = 0
-    for rel_dir in ("docs", "tests", "build", "src", "components", "app", "e2e", "electron", ".github", ".git"):
+    for rel_dir in ("docs", "tests", "build", "src", "components", "app", "e2e", "electron", "library", ".github", ".git"):
         target = standalone / rel_dir
         if target.is_dir():
             for f in target.rglob("*"):
@@ -188,6 +188,38 @@ def prune_standalone_for_android(standalone: Path) -> None:
                 candidate.unlink()
     if pruned_bytes > 0:
         print(f"Pruned {pruned_bytes / 1048576:.2f} MiB of non-runtime payload from standalone")
+
+
+def restore_runtime_src_assets(standalone: Path, repo: Path = REPO) -> None:
+    """Restore runtime non-TS assets under src/ that Next.js standalone needs at runtime."""
+    single_files = (
+        "src/agent/system-prompt.md",
+        "src/server/local-stt/worker.cjs",
+        "src/server/local-stt/split.cjs",
+    )
+    for rel_path in single_files:
+        src = repo / rel_path
+        if not src.is_file():
+            raise RuntimeError(f"Missing required runtime asset: {src}")
+        dst = standalone / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+
+    prompts_src = repo / "src/agent/prompts"
+    if not prompts_src.is_dir():
+        raise RuntimeError(f"Missing required runtime prompts directory: {prompts_src}")
+    prompts_dst = standalone / "src/agent/prompts"
+    if prompts_dst.exists():
+        shutil.rmtree(prompts_dst)
+    shutil.copytree(prompts_src, prompts_dst, ignore=shutil.ignore_patterns("*.ts", "*.tsx"))
+
+    image_proc_src = repo / "src/agent/image-processing"
+    if not image_proc_src.is_dir():
+        raise RuntimeError(f"Missing required runtime image-processing directory: {image_proc_src}")
+    image_proc_dst = standalone / "src/agent/image-processing"
+    if image_proc_dst.exists():
+        shutil.rmtree(image_proc_dst)
+    shutil.copytree(image_proc_src, image_proc_dst, ignore=shutil.ignore_patterns("*.ts", "*.tsx"))
 
 
 def main():
@@ -320,6 +352,7 @@ def main():
     if builtin_src.is_dir():
         shutil.copytree(builtin_src, builtin_dst)
     prune_standalone_for_android(standalone)
+    restore_runtime_src_assets(standalone)
 
     links = {}
     for file in standalone.rglob("*"):

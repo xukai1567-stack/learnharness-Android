@@ -29,11 +29,28 @@ import {
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS courses (
 	id TEXT PRIMARY KEY,
+	sync_id TEXT,
 	name TEXT NOT NULL,
 	description TEXT NOT NULL DEFAULT '',
 	folder_path TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deleted_course_tombstones (
+	sync_id TEXT PRIMARY KEY,
+	deleted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_excluded_docs (
+	sha256 TEXT PRIMARY KEY,
+	excluded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deleted_doc_tombstones (
+	sha256 TEXT PRIMARY KEY,
+	deleted_at TEXT NOT NULL,
+	doc_sync_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS documents (
@@ -140,6 +157,13 @@ function nowIso(): string {
 	return new Date().toISOString();
 }
 
+function nextMonotonicIso(prevIso?: string): string {
+	const nowMs = Date.now();
+	const prevMs = prevIso ? Date.parse(prevIso) : Number.NaN;
+	const nextMs = Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs;
+	return new Date(nextMs).toISOString();
+}
+
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
 	if (typeof raw !== "string") return fallback;
 	try {
@@ -150,8 +174,11 @@ function parseJsonSafe<T>(raw: unknown, fallback: T): T {
 }
 
 function rowToCourse(row: Record<string, unknown>): LibraryCourse {
+	const id = String(row.id);
+	const syncId = typeof row.sync_id === "string" && row.sync_id.trim() ? row.sync_id.trim() : id;
 	return {
-		id: String(row.id),
+		id,
+		syncId,
 		name: String(row.name),
 		description: String(row.description ?? ""),
 		folderPath: String(row.folder_path ?? ""),
@@ -275,6 +302,12 @@ export class LibraryStore {
 		if (!jobCols.some(c => c.name === "remote_token_id")) {
 			this.db.exec("ALTER TABLE parse_jobs ADD COLUMN remote_token_id TEXT");
 		}
+		const courseCols = this.db.prepare("PRAGMA table_info(courses)").all() as Array<{ name?: string }>;
+		if (!courseCols.some(c => c.name === "sync_id")) {
+			this.db.exec("ALTER TABLE courses ADD COLUMN sync_id TEXT");
+		}
+		this.db.exec("UPDATE courses SET sync_id = id WHERE sync_id IS NULL OR sync_id = ''");
+		this.db.exec("CREATE INDEX IF NOT EXISTS idx_courses_sync_id ON courses(sync_id)");
 	}
 
 	close(): void {
@@ -293,35 +326,95 @@ export class LibraryStore {
 		return row ? rowToCourse(row) : null;
 	}
 
-	createCourse(input: { id?: string; name: string; description?: string; folderPath?: string }): LibraryCourse {
-		const id = input.id ?? `crs_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+	findCourseBySyncId(syncId: string): LibraryCourse | null {
+		const clean = syncId.trim();
+		if (!clean) return null;
+		const row = this.db.prepare("SELECT * FROM courses WHERE sync_id = ? OR id = ? LIMIT 1").get(clean, clean) as Record<string, unknown> | undefined;
+		return row ? rowToCourse(row) : null;
+	}
+
+	createCourse(input: {
+		id?: string;
+		syncId?: string;
+		name: string;
+		description?: string;
+		folderPath?: string;
+		createdAt?: string;
+		updatedAt?: string;
+	}): LibraryCourse {
+		const id = input.id?.trim() || `crs_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+		const syncId = input.syncId?.trim() || id;
 		const now = nowIso();
+		const createdAt = input.createdAt?.trim() || now;
+		const updatedAt = input.updatedAt?.trim() || createdAt;
 		const name = input.name.trim();
 		if (!name) throw new Error("Course name is required");
 		const description = (input.description ?? "").trim();
 		const folderPath = sanitizeFolderPath(input.folderPath);
 		this.db.prepare(
-			"INSERT INTO courses (id, name, description, folder_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-		).run(id, name, description, folderPath, now, now);
-		return { id, name, description, folderPath, createdAt: now, updatedAt: now };
+			"INSERT INTO courses (id, sync_id, name, description, folder_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		).run(id, syncId, name, description, folderPath, createdAt, updatedAt);
+		this.db.prepare("DELETE FROM deleted_course_tombstones WHERE sync_id = ?").run(syncId);
+		return { id, syncId, name, description, folderPath, createdAt, updatedAt };
 	}
 
-	updateCourse(id: string, patch: { name?: string; description?: string; folderPath?: string }): LibraryCourse | null {
+	updateCourse(
+		id: string,
+		patch: { name?: string; description?: string; folderPath?: string; syncId?: string; updatedAt?: string },
+	): LibraryCourse | null {
 		const current = this.getCourse(id);
 		if (!current) return null;
 		const name = patch.name !== undefined ? patch.name.trim() : current.name;
 		if (!name) throw new Error("Course name cannot be empty");
 		const description = patch.description !== undefined ? patch.description.trim() : current.description;
 		const folderPath = patch.folderPath !== undefined ? sanitizeFolderPath(patch.folderPath) : current.folderPath;
-		const updatedAt = nowIso();
-		this.db.prepare("UPDATE courses SET name = ?, description = ?, folder_path = ?, updated_at = ? WHERE id = ?")
-			.run(name, description, folderPath, updatedAt, id);
-		return { ...current, name, description, folderPath, updatedAt };
+		const syncId = patch.syncId !== undefined ? (patch.syncId.trim() || current.syncId || current.id) : (current.syncId || current.id);
+		const updatedAt = patch.updatedAt?.trim() || nextMonotonicIso(current.updatedAt);
+		this.db.prepare("UPDATE courses SET sync_id = ?, name = ?, description = ?, folder_path = ?, updated_at = ? WHERE id = ?")
+			.run(syncId, name, description, folderPath, updatedAt, id);
+		return { ...current, syncId, name, description, folderPath, updatedAt };
 	}
 
-	deleteCourse(id: string): boolean {
+	deleteCourse(id: string, opts?: { recordTombstone?: boolean; deletedAt?: string }): boolean {
+		const existing = this.getCourse(id);
 		const res = this.db.prepare("DELETE FROM courses WHERE id = ?").run(id);
-		return Number(res.changes) > 0;
+		const deleted = Number(res.changes) > 0;
+		if (deleted && existing && opts?.recordTombstone !== false) {
+			const syncId = existing.syncId || existing.id;
+			const deletedAt = opts?.deletedAt?.trim() || nextMonotonicIso(existing.updatedAt);
+			this.db.prepare(
+				"INSERT INTO deleted_course_tombstones (sync_id, deleted_at) VALUES (?, ?) ON CONFLICT(sync_id) DO UPDATE SET deleted_at = excluded.deleted_at",
+			).run(syncId, deletedAt);
+		}
+		return deleted;
+	}
+
+	listDeletedCourseTombstones(): Record<string, string> {
+		const rows = this.db.prepare("SELECT sync_id, deleted_at FROM deleted_course_tombstones").all() as Array<{ sync_id?: string; deleted_at?: string }>;
+		const out: Record<string, string> = {};
+		for (const row of rows) {
+			if (typeof row.sync_id === "string" && row.sync_id && typeof row.deleted_at === "string" && row.deleted_at) {
+				out[row.sync_id] = row.deleted_at;
+			}
+		}
+		return out;
+	}
+
+	replaceDeletedCourseTombstones(tombstones: Record<string, string>): void {
+		this.db.exec("BEGIN");
+		try {
+			this.db.prepare("DELETE FROM deleted_course_tombstones").run();
+			const insert = this.db.prepare("INSERT INTO deleted_course_tombstones (sync_id, deleted_at) VALUES (?, ?)");
+			for (const [syncId, deletedAt] of Object.entries(tombstones)) {
+				if (syncId.trim() && deletedAt.trim()) {
+					insert.run(syncId.trim(), deletedAt.trim());
+				}
+			}
+			this.db.exec("COMMIT");
+		} catch (err) {
+			this.db.exec("ROLLBACK");
+			throw err;
+		}
 	}
 
 	// ─── Documents ─────────────────────────────────────────────────────────────
@@ -409,10 +502,11 @@ export class LibraryStore {
 		markdownRelPath?: string | null;
 		contentListRelPath?: string | null;
 		pageCount?: number;
+		updatedAt?: string;
 	}): LibraryDocument | null {
 		const current = this.getDocument(id);
 		if (!current) return null;
-		const updatedAt = nowIso();
+		const updatedAt = patch.updatedAt?.trim() || nextMonotonicIso(current.updatedAt);
 		const courseId = patch.courseId !== undefined ? patch.courseId : current.courseId;
 		const folder = patch.folder !== undefined ? sanitizeFolderPath(patch.folder) : current.folder;
 		const title = patch.title !== undefined ? (patch.title.trim() || current.title) : current.title;
@@ -511,6 +605,92 @@ export class LibraryStore {
 				: this.db.prepare("SELECT * FROM documents WHERE sha256 = ? AND course_id = ? ORDER BY updated_at DESC LIMIT 1").get(sha256.toLowerCase(), courseId))
 			: this.db.prepare("SELECT * FROM documents WHERE sha256 = ? ORDER BY updated_at DESC LIMIT 1").get(sha256.toLowerCase());
 		return row ? rowToDocument(row as Record<string, unknown>) : null;
+	}
+
+	// ─── Sync Exclusion & Deletion Tombstones ──────────────────────────────────
+
+	markDocLocallyExcluded(sha256: string, excludedAt?: string): void {
+		const key = sha256.trim().toLowerCase();
+		if (!key) return;
+		const ts = excludedAt?.trim() || nowIso();
+		this.db.prepare(
+			"INSERT INTO local_excluded_docs (sha256, excluded_at) VALUES (?, ?) ON CONFLICT(sha256) DO UPDATE SET excluded_at = excluded.excluded_at",
+		).run(key, ts);
+	}
+
+	clearDocLocallyExcluded(sha256: string): void {
+		const key = sha256.trim().toLowerCase();
+		if (!key) return;
+		this.db.prepare("DELETE FROM local_excluded_docs WHERE sha256 = ?").run(key);
+	}
+
+	isDocLocallyExcluded(sha256: string): boolean {
+		const key = sha256.trim().toLowerCase();
+		if (!key) return false;
+		const row = this.db.prepare("SELECT sha256 FROM local_excluded_docs WHERE sha256 = ?").get(key) as { sha256?: string } | undefined;
+		return Boolean(row?.sha256);
+	}
+
+	listLocalExcludedDocs(): Record<string, string> {
+		const rows = this.db.prepare("SELECT sha256, excluded_at FROM local_excluded_docs").all() as Array<{ sha256?: string; excluded_at?: string }>;
+		const out: Record<string, string> = {};
+		for (const row of rows) {
+			if (typeof row.sha256 === "string" && row.sha256 && typeof row.excluded_at === "string" && row.excluded_at) {
+				out[row.sha256] = row.excluded_at;
+			}
+		}
+		return out;
+	}
+
+	markDocDeletedTombstone(sha256: string, opts?: { deletedAt?: string; docSyncId?: string }): void {
+		const key = sha256.trim().toLowerCase();
+		if (!key) return;
+		const existing = this.getDocDeletedTombstone(key);
+		const ts = opts?.deletedAt?.trim() || nextMonotonicIso(existing?.deletedAt);
+		const docSyncId = opts?.docSyncId?.trim() || existing?.docSyncId || null;
+		this.db.prepare(
+			"INSERT INTO deleted_doc_tombstones (sha256, deleted_at, doc_sync_id) VALUES (?, ?, ?) ON CONFLICT(sha256) DO UPDATE SET deleted_at = excluded.deleted_at, doc_sync_id = COALESCE(excluded.doc_sync_id, deleted_doc_tombstones.doc_sync_id)",
+		).run(key, ts, docSyncId);
+	}
+
+	clearDocDeletedTombstone(sha256: string): void {
+		const key = sha256.trim().toLowerCase();
+		if (!key) return;
+		this.db.prepare("DELETE FROM deleted_doc_tombstones WHERE sha256 = ?").run(key);
+	}
+
+	getDocDeletedTombstone(sha256: string): { sha256: string; deletedAt: string; docSyncId?: string } | null {
+		const key = sha256.trim().toLowerCase();
+		if (!key) return null;
+		const row = this.db.prepare("SELECT sha256, deleted_at, doc_sync_id FROM deleted_doc_tombstones WHERE sha256 = ?").get(key) as {
+			sha256?: string;
+			deleted_at?: string;
+			doc_sync_id?: string | null;
+		} | undefined;
+		if (!row?.sha256 || !row.deleted_at) return null;
+		return {
+			sha256: row.sha256,
+			deletedAt: row.deleted_at,
+			...(row.doc_sync_id ? { docSyncId: row.doc_sync_id } : {}),
+		};
+	}
+
+	listDeletedDocTombstones(): Record<string, { deletedAt: string; docSyncId?: string }> {
+		const rows = this.db.prepare("SELECT sha256, deleted_at, doc_sync_id FROM deleted_doc_tombstones").all() as Array<{
+			sha256?: string;
+			deleted_at?: string;
+			doc_sync_id?: string | null;
+		}>;
+		const out: Record<string, { deletedAt: string; docSyncId?: string }> = {};
+		for (const row of rows) {
+			if (typeof row.sha256 === "string" && row.sha256 && typeof row.deleted_at === "string" && row.deleted_at) {
+				out[row.sha256] = {
+					deletedAt: row.deleted_at,
+					...(row.doc_sync_id ? { docSyncId: row.doc_sync_id } : {}),
+				};
+			}
+		}
+		return out;
 	}
 
 	// ─── Transactional Index Replacement ───────────────────────────────────────

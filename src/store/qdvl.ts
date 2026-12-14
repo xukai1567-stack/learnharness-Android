@@ -10,6 +10,7 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
@@ -19,6 +20,7 @@ import {
 	projectMasteryFromAttempts,
 	type QdvlAttempt,
 	type QdvlCheckpoint,
+	type QdvlCheckpointConflict,
 	type QdvlClaim,
 	type QdvlClaimKind,
 	type QdvlDecision,
@@ -29,9 +31,12 @@ import {
 	type QdvlImportPreview,
 	type QdvlMasteryRecord,
 	type QdvlOption,
+	type QdvlOutboxEvent,
+	type QdvlOutboxEventKind,
 	type QdvlQuestionRecord,
 	type QdvlQuestionStatus,
 	type QdvlQuestionType,
+	type QdvlReadingPosition,
 	type QdvlSourceLabel,
 } from "../core/qdvl/index.ts";
 
@@ -108,12 +113,28 @@ export interface QdvlConfirmImportResult {
 	anomalies: QdvlImportAnomaly[];
 }
 
+export interface QdvlSyncDeviceInfo {
+	deviceId: string;
+	deviceLabel: string;
+}
+
+export interface QdvlImportBundleOptions {
+	overwriteCheckpoint?: boolean;
+}
+
 export interface QdvlImportBundleResult {
 	restoredQuestions: number;
 	restoredDecisions: number;
 	restoredAttempts: number;
 	restoredPinnedEvidence: number;
 	restoredCheckpoint: boolean;
+	checkpointKeptLocal: boolean;
+	checkpointConflict?: QdvlCheckpointConflict;
+}
+
+export interface QdvlApplyRemoteEventResult {
+	applied: boolean;
+	conflict?: boolean;
 }
 
 const SCHEMA_SQL = `
@@ -258,7 +279,54 @@ CREATE TABLE IF NOT EXISTS qdvl_checkpoints (
 	hint_level INTEGER NOT NULL DEFAULT 0,
 	draft_choice_ids_json TEXT NOT NULL DEFAULT '[]',
 	draft_note TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	revision INTEGER NOT NULL DEFAULT 1,
+	device_id TEXT,
+	base_seq INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS qdvl_sync_meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS qdvl_peer_cursors (
+	peer_device_id TEXT PRIMARY KEY,
+	last_seq INTEGER NOT NULL,
+	peer_label TEXT,
 	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS qdvl_outbox (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	event_id TEXT NOT NULL UNIQUE,
+	kind TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	acked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_qdvl_outbox_pending
+	ON qdvl_outbox(acked_at, seq ASC);
+
+CREATE TABLE IF NOT EXISTS qdvl_reading_positions (
+	doc_sha256 TEXT PRIMARY KEY,
+	doc_id TEXT,
+	doc_title TEXT NOT NULL,
+	course_id TEXT,
+	page_no INTEGER NOT NULL,
+	chapter_index INTEGER,
+	scroll_ratio REAL,
+	anchor_text TEXT,
+	updated_at TEXT NOT NULL,
+	device_id TEXT,
+	device_label TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_qdvl_reading_positions_course
+	ON qdvl_reading_positions(course_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS qdvl_applied_events (
+	event_id TEXT PRIMARY KEY,
+	applied_at TEXT NOT NULL
 );
 `;
 
@@ -403,13 +471,57 @@ function rowToCheckpoint(row: Record<string, unknown>): QdvlCheckpoint {
 		draftChoiceIds: parseJsonSafe<string[]>(row.draft_choice_ids_json, []),
 		draftNote: String(row.draft_note ?? ""),
 		updatedAt: String(row.updated_at),
+		revision: row.revision !== null && row.revision !== undefined ? Number(row.revision) : 1,
+		...(row.device_id ? { deviceId: String(row.device_id) } : {}),
+		...(row.base_seq !== null && row.base_seq !== undefined ? { baseSeq: Number(row.base_seq) } : {}),
 	};
+}
+
+function rowToOutboxEvent(row: Record<string, unknown>): QdvlOutboxEvent {
+	return {
+		seq: Number(row.seq),
+		eventId: String(row.event_id),
+		kind: String(row.kind) as QdvlOutboxEventKind,
+		payload: parseJsonSafe<Record<string, unknown>>(row.payload_json, {}),
+		createdAt: String(row.created_at),
+		ackedAt: row.acked_at ? String(row.acked_at) : null,
+	};
+}
+
+function rowToReadingPosition(row: Record<string, unknown>): QdvlReadingPosition {
+	return {
+		docSha256: String(row.doc_sha256),
+		...(row.doc_id ? { docId: String(row.doc_id) } : {}),
+		docTitle: String(row.doc_title),
+		courseId: row.course_id !== null && row.course_id !== undefined ? String(row.course_id) : null,
+		pageNo: Number(row.page_no),
+		...(row.chapter_index !== null && row.chapter_index !== undefined ? { chapterIndex: Number(row.chapter_index) } : {}),
+		...(row.scroll_ratio !== null && row.scroll_ratio !== undefined ? { scrollRatio: Number(row.scroll_ratio) } : {}),
+		...(row.anchor_text !== null && row.anchor_text !== undefined ? { anchorText: String(row.anchor_text) } : {}),
+		updatedAt: String(row.updated_at),
+		...(row.device_id ? { deviceId: String(row.device_id) } : {}),
+		...(row.device_label ? { deviceLabel: String(row.device_label) } : {}),
+	};
+}
+
+function compareIsoTimestamps(a: string, b: string): number {
+	const tsA = Date.parse(a);
+	const tsB = Date.parse(b);
+	if (Number.isFinite(tsA) && Number.isFinite(tsB)) {
+		if (tsA > tsB) return 1;
+		if (tsA < tsB) return -1;
+		return 0;
+	}
+	if (a > b) return 1;
+	if (a < b) return -1;
+	return 0;
 }
 
 export class QdvlStore {
 	readonly rootDir: string;
 	readonly dbPath: string;
 	private readonly db: DatabaseSync;
+	private txDepth = 0;
 
 	constructor(rootDir = LIBRARY_DIR) {
 		this.rootDir = path.resolve(rootDir);
@@ -420,6 +532,32 @@ export class QdvlStore {
 			"PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
 		);
 		this.db.exec(SCHEMA_SQL);
+		this.ensureCheckpointColumns();
+		this.ensureSyncDeviceMeta();
+	}
+
+	private ensureCheckpointColumns(): void {
+		const cols = this.db.prepare("PRAGMA table_info(qdvl_checkpoints)").all() as Array<{ name: string }>;
+		const names = new Set(cols.map((c) => c.name));
+		if (!names.has("revision")) {
+			this.db.exec("ALTER TABLE qdvl_checkpoints ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+		}
+		if (!names.has("device_id")) {
+			this.db.exec("ALTER TABLE qdvl_checkpoints ADD COLUMN device_id TEXT");
+		}
+		if (!names.has("base_seq")) {
+			this.db.exec("ALTER TABLE qdvl_checkpoints ADD COLUMN base_seq INTEGER");
+		}
+	}
+
+	private ensureSyncDeviceMeta(): void {
+		const defaultDeviceId = makeId("dev");
+		const envLabel = process.env.LH_DEVICE_LABEL?.trim();
+		const defaultDeviceLabel =
+			envLabel || (process.platform === "android" ? "Android 设备" : os.hostname() || "LearnHarness 设备");
+		const stmt = this.db.prepare("INSERT OR IGNORE INTO qdvl_sync_meta (key, value) VALUES (?, ?)");
+		stmt.run("device_id", defaultDeviceId);
+		stmt.run("device_label", defaultDeviceLabel);
 	}
 
 	close(): void {
@@ -427,7 +565,29 @@ export class QdvlStore {
 	}
 
 	private inTransaction<T>(fn: () => T): T {
+		if (this.txDepth > 0) {
+			const sp = `sp_qdvl_${this.txDepth}`;
+			this.db.exec(`SAVEPOINT ${sp}`);
+			this.txDepth++;
+			try {
+				const res = fn();
+				this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+				return res;
+			} catch (err) {
+				try {
+					this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+					this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+				} catch {
+					// Ignore rollback errors if savepoint already cleared.
+				}
+				throw err;
+			} finally {
+				this.txDepth--;
+			}
+		}
+
 		this.db.exec("BEGIN IMMEDIATE");
+		this.txDepth = 1;
 		try {
 			const res = fn();
 			this.db.exec("COMMIT");
@@ -439,10 +599,202 @@ export class QdvlStore {
 				// Ignore rollback errors if transaction already aborted.
 			}
 			throw err;
+		} finally {
+			this.txDepth = 0;
 		}
 	}
 
+	// ─── Sync Meta, Outbox & Peer Cursors ──────────────────────────────────────
+
+	getSyncDeviceInfo(): QdvlSyncDeviceInfo {
+		const rows = this.db
+			.prepare("SELECT key, value FROM qdvl_sync_meta WHERE key IN ('device_id', 'device_label')")
+			.all() as Array<{ key: string; value: string }>;
+		const map = new Map(rows.map((r) => [r.key, r.value]));
+		let deviceId = map.get("device_id") ?? "";
+		let deviceLabel = map.get("device_label") ?? "";
+		if (!deviceId || !deviceLabel) {
+			this.ensureSyncDeviceMeta();
+			const refreshed = this.db
+				.prepare("SELECT key, value FROM qdvl_sync_meta WHERE key IN ('device_id', 'device_label')")
+				.all() as Array<{ key: string; value: string }>;
+			const refreshedMap = new Map(refreshed.map((r) => [r.key, r.value]));
+			deviceId = refreshedMap.get("device_id") ?? makeId("dev");
+			deviceLabel = refreshedMap.get("device_label") ?? "LearnHarness 设备";
+		}
+		return { deviceId, deviceLabel };
+	}
+
+	private enqueueOutboxEvent(
+		kind: QdvlOutboxEventKind,
+		payload: Record<string, unknown>,
+		eventId?: string,
+		createdAt?: string,
+	): void {
+		const id = eventId?.trim() || makeId("obx");
+		const ts = createdAt?.trim() || nowIso();
+		this.db
+			.prepare(
+				`INSERT OR IGNORE INTO qdvl_outbox (event_id, kind, payload_json, created_at, acked_at)
+				 VALUES (?, ?, ?, ?, NULL)`,
+			)
+			.run(id, kind, JSON.stringify(payload), ts);
+	}
+
+	listPendingOutboxEvents(limit = 200): QdvlOutboxEvent[] {
+		const safeLimit = Math.max(1, Math.min(2000, Math.round(Number(limit) || 200)));
+		const rows = this.db
+			.prepare("SELECT * FROM qdvl_outbox WHERE acked_at IS NULL ORDER BY seq ASC LIMIT ?")
+			.all(safeLimit) as Record<string, unknown>[];
+		return rows.map(rowToOutboxEvent);
+	}
+
+	countPendingOutboxEvents(): number {
+		const row = this.db
+			.prepare("SELECT COUNT(*) AS cnt FROM qdvl_outbox WHERE acked_at IS NULL")
+			.get() as { cnt?: number } | undefined;
+		return Number(row?.cnt ?? 0);
+	}
+
+	markOutboxAcked(upToSeq: number): void {
+		if (!Number.isFinite(upToSeq) || upToSeq <= 0) return;
+		this.db
+			.prepare("UPDATE qdvl_outbox SET acked_at = ? WHERE acked_at IS NULL AND seq <= ?")
+			.run(nowIso(), Math.floor(upToSeq));
+	}
+
+	getPeerCursor(peerDeviceId: string): number {
+		const normalized = peerDeviceId.trim();
+		if (!normalized) return 0;
+		const row = this.db
+			.prepare("SELECT last_seq FROM qdvl_peer_cursors WHERE peer_device_id = ?")
+			.get(normalized) as { last_seq?: number } | undefined;
+		return Number(row?.last_seq ?? 0);
+	}
+
+	setPeerCursor(peerDeviceId: string, lastSeq: number, peerLabel?: string): void {
+		const normalized = peerDeviceId.trim();
+		if (!normalized) return;
+		const seq = Math.max(0, Math.floor(Number(lastSeq) || 0));
+		const now = nowIso();
+		this.db
+			.prepare(
+				`INSERT INTO qdvl_peer_cursors (peer_device_id, last_seq, peer_label, updated_at)
+				 VALUES (?, ?, ?, ?)
+				 ON CONFLICT(peer_device_id) DO UPDATE SET
+				   last_seq = MAX(qdvl_peer_cursors.last_seq, excluded.last_seq),
+				   peer_label = COALESCE(excluded.peer_label, qdvl_peer_cursors.peer_label),
+				   updated_at = excluded.updated_at`,
+			)
+			.run(normalized, seq, peerLabel?.trim() || null, now);
+	}
+
+	// ─── Persistent Reading Positions ──────────────────────────────────────────
+
+	saveReadingPosition(
+		pos: QdvlReadingPosition,
+		opts?: { fromRemote?: boolean },
+	): QdvlReadingPosition {
+		const docSha256 = pos.docSha256.trim().toLowerCase();
+		if (!docSha256) {
+			throw new Error("docSha256 is required to save reading position");
+		}
+		return this.inTransaction(() => {
+			const deviceInfo = this.getSyncDeviceInfo();
+			const updatedAt = pos.updatedAt?.trim() || nowIso();
+			const deviceId = pos.deviceId?.trim() || deviceInfo.deviceId;
+			const deviceLabel = pos.deviceLabel?.trim() || deviceInfo.deviceLabel;
+			const pageNo = Math.max(1, Math.round(Number(pos.pageNo) || 1));
+			const courseId = pos.courseId && pos.courseId.trim() ? pos.courseId.trim() : null;
+			const docId = pos.docId && pos.docId.trim() ? pos.docId.trim() : undefined;
+			const chapterIndex =
+				pos.chapterIndex !== undefined && pos.chapterIndex !== null && Number.isFinite(pos.chapterIndex)
+					? Math.round(pos.chapterIndex)
+					: undefined;
+			const scrollRatio =
+				pos.scrollRatio !== undefined && pos.scrollRatio !== null && Number.isFinite(pos.scrollRatio)
+					? Number(pos.scrollRatio)
+					: undefined;
+			const anchorText = pos.anchorText !== undefined ? String(pos.anchorText) : undefined;
+
+			this.db
+				.prepare(
+					`INSERT INTO qdvl_reading_positions (
+						doc_sha256, doc_id, doc_title, course_id, page_no,
+						chapter_index, scroll_ratio, anchor_text, updated_at, device_id, device_label
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(doc_sha256) DO UPDATE SET
+						doc_id = COALESCE(excluded.doc_id, qdvl_reading_positions.doc_id),
+						doc_title = excluded.doc_title,
+						course_id = COALESCE(excluded.course_id, qdvl_reading_positions.course_id),
+						page_no = excluded.page_no,
+						chapter_index = excluded.chapter_index,
+						scroll_ratio = excluded.scroll_ratio,
+						anchor_text = excluded.anchor_text,
+						updated_at = excluded.updated_at,
+						device_id = excluded.device_id,
+						device_label = excluded.device_label`,
+				)
+				.run(
+					docSha256,
+					docId ?? null,
+					pos.docTitle,
+					courseId,
+					pageNo,
+					chapterIndex ?? null,
+					scrollRatio ?? null,
+					anchorText ?? null,
+					updatedAt,
+					deviceId,
+					deviceLabel,
+				);
+
+			const saved: QdvlReadingPosition = {
+				docSha256,
+				...(docId ? { docId } : {}),
+				docTitle: pos.docTitle,
+				courseId,
+				pageNo,
+				...(chapterIndex !== undefined ? { chapterIndex } : {}),
+				...(scrollRatio !== undefined ? { scrollRatio } : {}),
+				...(anchorText !== undefined ? { anchorText } : {}),
+				updatedAt,
+				deviceId,
+				deviceLabel,
+			};
+
+			if (!opts?.fromRemote) {
+				this.enqueueOutboxEvent(
+					"reading_pos",
+					saved as unknown as Record<string, unknown>,
+					makeId("rpos"),
+					updatedAt,
+				);
+			}
+
+			return saved;
+		});
+	}
+
+	listReadingPositions(courseId?: string): QdvlReadingPosition[] {
+		const rows = courseId?.trim()
+			? (this.db
+				.prepare("SELECT * FROM qdvl_reading_positions WHERE course_id = ? ORDER BY updated_at DESC")
+				.all(courseId.trim()) as Record<string, unknown>[])
+			: (this.db
+				.prepare("SELECT * FROM qdvl_reading_positions ORDER BY updated_at DESC")
+				.all() as Record<string, unknown>[]);
+		return rows.map(rowToReadingPosition);
+	}
+
 	// ─── Workspaces ────────────────────────────────────────────────────────────
+
+	private countWorkspaceQuestions(workspaceId: string): number {
+		const row = this.db
+			.prepare("SELECT COUNT(*) AS cnt FROM qdvl_questions WHERE workspace_id = ?")
+			.get(workspaceId) as { cnt?: number } | undefined;
+		return Number(row?.cnt ?? 0);
+	}
 
 	getWorkspace(id: string): QdvlWorkspace | null {
 		const row = this.db
@@ -459,26 +811,61 @@ export class QdvlStore {
 		const normalizedExamId = examId && examId.trim() ? examId.trim() : null;
 
 		return this.inTransaction(() => {
-			const existing = this.db
+			// Always prefer the single unified course-level workspace (exam_id IS NULL).
+			const courseRow = this.db
 				.prepare(
-					"SELECT * FROM qdvl_workspaces WHERE course_id = ? AND COALESCE(exam_id, '') = ?",
+					"SELECT * FROM qdvl_workspaces WHERE course_id = ? AND COALESCE(exam_id, '') = ''",
 				)
-				.get(normalizedCourseId, normalizedExamId ?? "") as Record<string, unknown> | undefined;
-			if (existing) {
-				return rowToWorkspace(existing);
+				.get(normalizedCourseId) as Record<string, unknown> | undefined;
+
+			if (courseRow) {
+				const courseWs = rowToWorkspace(courseRow);
+				if (!normalizedExamId || this.countWorkspaceQuestions(courseWs.id) > 0) {
+					return courseWs;
+				}
+				// Legacy fallback: course-level workspace has 0 questions, check if a
+				// legacy (courseId, examId) workspace already holds imported questions.
+				const legacyRow = this.db
+					.prepare(
+						"SELECT * FROM qdvl_workspaces WHERE course_id = ? AND COALESCE(exam_id, '') = ?",
+					)
+					.get(normalizedCourseId, normalizedExamId) as Record<string, unknown> | undefined;
+				if (legacyRow) {
+					const legacyWs = rowToWorkspace(legacyRow);
+					if (this.countWorkspaceQuestions(legacyWs.id) > 0) {
+						return legacyWs;
+					}
+				}
+				return courseWs;
 			}
+
+			// No course-level workspace yet: check legacy (courseId, examId) workspace with questions first.
+			if (normalizedExamId) {
+				const legacyRow = this.db
+					.prepare(
+						"SELECT * FROM qdvl_workspaces WHERE course_id = ? AND COALESCE(exam_id, '') = ?",
+					)
+					.get(normalizedCourseId, normalizedExamId) as Record<string, unknown> | undefined;
+				if (legacyRow) {
+					const legacyWs = rowToWorkspace(legacyRow);
+					if (this.countWorkspaceQuestions(legacyWs.id) > 0) {
+						return legacyWs;
+					}
+				}
+			}
+
 			const id = makeId("qws");
 			const now = nowIso();
 			this.db
 				.prepare(
 					`INSERT INTO qdvl_workspaces (id, course_id, exam_id, title, created_at, updated_at)
-					 VALUES (?, ?, ?, ?, ?, ?)`,
+					 VALUES (?, ?, NULL, ?, ?, ?)`,
 				)
-				.run(id, normalizedCourseId, normalizedExamId, (title ?? "").trim(), now, now);
+				.run(id, normalizedCourseId, (title ?? "").trim(), now, now);
 			return {
 				id,
 				courseId: normalizedCourseId,
-				examId: normalizedExamId,
+				examId: null,
 				title: (title ?? "").trim(),
 				createdAt: now,
 				updatedAt: now,
@@ -839,7 +1226,11 @@ export class QdvlStore {
 
 	// ─── Decisions ─────────────────────────────────────────────────────────────
 
-	upsertDecision(questionId: string, input: QdvlUpsertDecisionInput): QdvlUpsertDecisionResult {
+	upsertDecision(
+		questionId: string,
+		input: QdvlUpsertDecisionInput,
+		opts?: { fromRemote?: boolean },
+	): QdvlUpsertDecisionResult {
 		return this.inTransaction(() => {
 			const question = this.getQuestion(questionId);
 			if (!question) {
@@ -926,6 +1317,29 @@ export class QdvlStore {
 				confirmedAt: now,
 			};
 
+			if (!opts?.fromRemote) {
+				const ws = this.getWorkspace(question.workspaceId);
+				const deviceInfo = this.getSyncDeviceInfo();
+				this.enqueueOutboxEvent(
+					"decision",
+					{
+						courseId: ws?.courseId ?? null,
+						workspaceId: question.workspaceId,
+						questionId,
+						questionFingerprint: question.fingerprint,
+						decisionId,
+						policy: input.policy,
+						claimId: resolvedClaimId,
+						optionIds: resolvedOptionIds,
+						...(resolvedRationale !== undefined ? { rationale: resolvedRationale } : {}),
+						confirmedAt: now,
+						deviceId: deviceInfo.deviceId,
+					},
+					decisionId,
+					now,
+				);
+			}
+
 			return {
 				decision,
 				previousDecision,
@@ -944,7 +1358,10 @@ export class QdvlStore {
 		return rows.map(rowToAttempt);
 	}
 
-	submitAttempt(input: QdvlSubmitAttemptInput): QdvlSubmitAttemptResult {
+	submitAttempt(
+		input: QdvlSubmitAttemptInput,
+		opts?: { fromRemote?: boolean },
+	): QdvlSubmitAttemptResult {
 		const eventId = input.eventId.trim();
 		if (!eventId) {
 			throw new Error("eventId is required for idempotent attempt submission");
@@ -1021,6 +1438,33 @@ export class QdvlStore {
 			const mastery = projectMasteryFromAttempts(question.id, allAttempts, createdAt);
 			this.upsertMasteryRow(mastery);
 
+			if (!opts?.fromRemote) {
+				const ws = this.getWorkspace(workspaceId);
+				const deviceInfo = this.getSyncDeviceInfo();
+				this.enqueueOutboxEvent(
+					"attempt",
+					{
+						courseId: ws?.courseId ?? null,
+						workspaceId,
+						questionId: question.id,
+						questionFingerprint: question.fingerprint,
+						eventId,
+						choiceIds,
+						isCorrect: grade.isCorrect,
+						gradable: grade.gradable,
+						hintLevel,
+						...(input.errorTag ? { errorTag: input.errorTag } : {}),
+						...(input.confidence ? { confidence: input.confidence } : {}),
+						...(input.activeMs !== undefined ? { activeMs: Math.max(0, Math.round(input.activeMs)) } : {}),
+						decisionId,
+						createdAt,
+						deviceId: deviceInfo.deviceId,
+					},
+					eventId,
+					createdAt,
+				);
+			}
+
 			return { attempt, mastery, deduplicated: false };
 		});
 	}
@@ -1071,6 +1515,7 @@ export class QdvlStore {
 			caption: string;
 			sourceLabel: QdvlSourceLabel;
 		},
+		opts?: { fromRemote?: boolean },
 	): QdvlPinnedEvidenceLink {
 		const sha = link.docSha256.trim().toLowerCase();
 		if (!sha) throw new Error("docSha256 is required to pin evidence");
@@ -1092,6 +1537,7 @@ export class QdvlStore {
 				| Record<string, unknown>
 				| undefined;
 
+			let savedLink: QdvlPinnedEvidenceLink;
 			if (existing) {
 				const existingId = String(existing.id);
 				this.db
@@ -1104,44 +1550,74 @@ export class QdvlStore {
 				const updated = this.db
 					.prepare("SELECT * FROM qdvl_evidence_links WHERE id = ?")
 					.get(existingId) as Record<string, unknown>;
-				return rowToPinnedEvidence(updated);
-			}
+				savedLink = rowToPinnedEvidence(updated);
+			} else {
+				const id = makeId("evl");
+				this.db
+					.prepare(
+						`INSERT INTO qdvl_evidence_links (
+							id, workspace_id, question_id, doc_sha256, doc_title,
+							locator_kind, figure_rel_path, page_no, caption, source_label, created_at
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					)
+					.run(
+						id,
+						workspaceId,
+						questionId,
+						sha,
+						link.docTitle,
+						link.locatorKind,
+						relPath,
+						pageNo,
+						link.caption,
+						link.sourceLabel,
+						now,
+					);
 
-			const id = makeId("evl");
-			this.db
-				.prepare(
-					`INSERT INTO qdvl_evidence_links (
-						id, workspace_id, question_id, doc_sha256, doc_title,
-						locator_kind, figure_rel_path, page_no, caption, source_label, created_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				)
-				.run(
+				savedLink = {
 					id,
 					workspaceId,
 					questionId,
-					sha,
-					link.docTitle,
-					link.locatorKind,
-					relPath,
+					docSha256: sha,
+					docTitle: link.docTitle,
+					locatorKind: link.locatorKind,
+					...(relPath ? { figureRelPath: relPath } : {}),
 					pageNo,
-					link.caption,
-					link.sourceLabel,
+					caption: link.caption,
+					sourceLabel: link.sourceLabel,
+					createdAt: now,
+				};
+			}
+
+			if (!opts?.fromRemote) {
+				const ws = this.getWorkspace(workspaceId);
+				const qRow = this.db
+					.prepare("SELECT fingerprint FROM qdvl_questions WHERE id = ?")
+					.get(questionId) as { fingerprint?: string } | undefined;
+				const deviceInfo = this.getSyncDeviceInfo();
+				this.enqueueOutboxEvent(
+					"evidence_pin",
+					{
+						courseId: ws?.courseId ?? null,
+						workspaceId,
+						questionId,
+						questionFingerprint: qRow?.fingerprint ?? null,
+						docSha256: savedLink.docSha256,
+						docTitle: savedLink.docTitle,
+						locatorKind: savedLink.locatorKind,
+						...(savedLink.figureRelPath ? { figureRelPath: savedLink.figureRelPath } : {}),
+						pageNo: savedLink.pageNo,
+						caption: savedLink.caption,
+						sourceLabel: savedLink.sourceLabel,
+						createdAt: savedLink.createdAt,
+						deviceId: deviceInfo.deviceId,
+					},
+					makeId("out_pin"),
 					now,
 				);
+			}
 
-			return {
-				id,
-				workspaceId,
-				questionId,
-				docSha256: sha,
-				docTitle: link.docTitle,
-				locatorKind: link.locatorKind,
-				...(relPath ? { figureRelPath: relPath } : {}),
-				pageNo,
-				caption: link.caption,
-				sourceLabel: link.sourceLabel,
-				createdAt: now,
-			};
+			return savedLink;
 		});
 	}
 
@@ -1165,47 +1641,117 @@ export class QdvlStore {
 
 	// ─── Checkpoints ───────────────────────────────────────────────────────────
 
-	saveCheckpoint(checkpoint: Omit<QdvlCheckpoint, "updatedAt"> & { updatedAt?: string }): QdvlCheckpoint {
-		const updatedAt = checkpoint.updatedAt ?? nowIso();
-		this.db
-			.prepare(
-				`INSERT INTO qdvl_checkpoints (
-					workspace_id, current_question_id, mode, step, masked,
-					hint_level, draft_choice_ids_json, draft_note, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(workspace_id) DO UPDATE SET
-					current_question_id = excluded.current_question_id,
-					mode = excluded.mode,
-					step = excluded.step,
-					masked = excluded.masked,
-					hint_level = excluded.hint_level,
-					draft_choice_ids_json = excluded.draft_choice_ids_json,
-					draft_note = excluded.draft_note,
-					updated_at = excluded.updated_at`,
-			)
-			.run(
-				checkpoint.workspaceId,
-				checkpoint.currentQuestionId ?? null,
-				checkpoint.mode,
-				checkpoint.step,
-				checkpoint.masked ? 1 : 0,
-				Math.max(0, Math.round(checkpoint.hintLevel)),
-				JSON.stringify(checkpoint.draftChoiceIds ?? []),
-				checkpoint.draftNote ?? "",
-				updatedAt,
-			);
+	saveCheckpoint(
+		checkpoint: Omit<QdvlCheckpoint, "updatedAt"> & { updatedAt?: string },
+		opts?: { fromRemote?: boolean },
+	): QdvlCheckpoint {
+		return this.inTransaction(() => {
+			const existingRow = this.db
+				.prepare("SELECT revision FROM qdvl_checkpoints WHERE workspace_id = ?")
+				.get(checkpoint.workspaceId) as { revision?: number } | undefined;
+			const existingRevision = existingRow ? Number(existingRow.revision ?? 1) : 0;
 
-		return {
-			workspaceId: checkpoint.workspaceId,
-			currentQuestionId: checkpoint.currentQuestionId ?? null,
-			mode: checkpoint.mode,
-			step: checkpoint.step,
-			masked: Boolean(checkpoint.masked),
-			hintLevel: Math.max(0, Math.round(checkpoint.hintLevel)),
-			draftChoiceIds: checkpoint.draftChoiceIds ?? [],
-			draftNote: checkpoint.draftNote ?? "",
-			updatedAt,
-		};
+			const deviceInfo = this.getSyncDeviceInfo();
+			const updatedAt = checkpoint.updatedAt ?? nowIso();
+			const deviceId = checkpoint.deviceId?.trim() || deviceInfo.deviceId;
+			const incomingRev =
+				typeof checkpoint.revision === "number" && Number.isFinite(checkpoint.revision)
+					? Math.max(1, Math.round(checkpoint.revision))
+					: undefined;
+			const revision = opts?.fromRemote
+				? (incomingRev ?? Math.max(1, existingRevision + 1))
+				: Math.max(existingRevision + 1, incomingRev ?? 1);
+			const baseSeq =
+				checkpoint.baseSeq !== undefined && checkpoint.baseSeq !== null && Number.isFinite(checkpoint.baseSeq)
+					? Math.floor(checkpoint.baseSeq)
+					: undefined;
+			const hintLevel = Math.max(0, Math.round(checkpoint.hintLevel));
+			const draftChoiceIds = checkpoint.draftChoiceIds ?? [];
+			const draftNote = checkpoint.draftNote ?? "";
+
+			this.db
+				.prepare(
+					`INSERT INTO qdvl_checkpoints (
+						workspace_id, current_question_id, mode, step, masked,
+						hint_level, draft_choice_ids_json, draft_note, updated_at,
+						revision, device_id, base_seq
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(workspace_id) DO UPDATE SET
+						current_question_id = excluded.current_question_id,
+						mode = excluded.mode,
+						step = excluded.step,
+						masked = excluded.masked,
+						hint_level = excluded.hint_level,
+						draft_choice_ids_json = excluded.draft_choice_ids_json,
+						draft_note = excluded.draft_note,
+						updated_at = excluded.updated_at,
+						revision = excluded.revision,
+						device_id = excluded.device_id,
+						base_seq = excluded.base_seq`,
+				)
+				.run(
+					checkpoint.workspaceId,
+					checkpoint.currentQuestionId ?? null,
+					checkpoint.mode,
+					checkpoint.step,
+					checkpoint.masked ? 1 : 0,
+					hintLevel,
+					JSON.stringify(draftChoiceIds),
+					draftNote,
+					updatedAt,
+					revision,
+					deviceId,
+					baseSeq ?? null,
+				);
+
+			const saved: QdvlCheckpoint = {
+				workspaceId: checkpoint.workspaceId,
+				currentQuestionId: checkpoint.currentQuestionId ?? null,
+				mode: checkpoint.mode,
+				step: checkpoint.step,
+				masked: Boolean(checkpoint.masked),
+				hintLevel,
+				draftChoiceIds,
+				draftNote,
+				updatedAt,
+				revision,
+				deviceId,
+				...(baseSeq !== undefined ? { baseSeq } : {}),
+			};
+
+			if (!opts?.fromRemote) {
+				const ws = this.getWorkspace(checkpoint.workspaceId);
+				const qRow = saved.currentQuestionId
+					? (this.db
+						.prepare("SELECT fingerprint, original_no FROM qdvl_questions WHERE id = ?")
+						.get(saved.currentQuestionId) as { fingerprint?: string; original_no?: string } | undefined)
+					: undefined;
+				this.enqueueOutboxEvent(
+					"checkpoint",
+					{
+						courseId: ws?.courseId ?? null,
+						workspaceId: saved.workspaceId,
+						currentQuestionId: saved.currentQuestionId,
+						currentQuestionFingerprint: qRow?.fingerprint ?? null,
+						currentQuestionOriginalNo: qRow?.original_no ?? null,
+						mode: saved.mode,
+						step: saved.step,
+						masked: saved.masked,
+						hintLevel: saved.hintLevel,
+						draftChoiceIds: saved.draftChoiceIds,
+						draftNote: saved.draftNote,
+						updatedAt: saved.updatedAt,
+						revision: saved.revision,
+						deviceId: saved.deviceId,
+						...(saved.baseSeq !== undefined ? { baseSeq: saved.baseSeq } : {}),
+					},
+					makeId("out_cp"),
+					updatedAt,
+				);
+			}
+
+			return saved;
+		});
 	}
 
 	getCheckpoint(workspaceId: string): QdvlCheckpoint | null {
@@ -1287,7 +1833,11 @@ export class QdvlStore {
 		};
 	}
 
-	importBundle(workspaceId: string, bundle: QdvlExportBundle): QdvlImportBundleResult {
+	importBundle(
+		workspaceId: string,
+		bundle: QdvlExportBundle,
+		opts?: QdvlImportBundleOptions,
+	): QdvlImportBundleResult {
 		if (!bundle || bundle.schemaVersion !== 1) {
 			throw new Error("Unsupported or invalid QDVL export bundle (expected schemaVersion === 1)");
 		}
@@ -1536,18 +2086,65 @@ export class QdvlStore {
 				}
 			}
 
-			// Restore checkpoint (re-binding currentQuestionId).
+			// Restore checkpoint (re-binding currentQuestionId) with anti-regression guard.
 			let restoredCheckpoint = false;
+			let checkpointKeptLocal = false;
+			let checkpointConflict: QdvlCheckpointConflict | undefined;
+
 			if (bundle.checkpoint) {
 				const mappedQid = bundle.checkpoint.currentQuestionId
 					? (oldIdToTargetId.get(bundle.checkpoint.currentQuestionId) ?? null)
 					: null;
-				this.saveCheckpoint({
-					...bundle.checkpoint,
-					workspaceId,
-					currentQuestionId: mappedQid,
-				});
-				restoredCheckpoint = true;
+				const localCp = this.getCheckpoint(workspaceId);
+				const incomingRev =
+					typeof bundle.checkpoint.revision === "number" && Number.isFinite(bundle.checkpoint.revision)
+						? Math.max(1, Math.round(bundle.checkpoint.revision))
+						: 1;
+				const incomingUpdatedAt = bundle.checkpoint.updatedAt || now;
+
+				if (localCp && !opts?.overwriteCheckpoint) {
+					const localRev = localCp.revision ?? 1;
+					const tsCmp = compareIsoTimestamps(localCp.updatedAt, incomingUpdatedAt);
+					const localNewerOrEqualTs = tsCmp >= 0;
+					const localNewerOrEqualRev = localRev >= incomingRev;
+
+					if (localNewerOrEqualTs || localNewerOrEqualRev) {
+						checkpointKeptLocal = true;
+						checkpointConflict = {
+							reason: localNewerOrEqualTs ? "local_newer_timestamp" : "local_newer_revision",
+							localUpdatedAt: localCp.updatedAt,
+							incomingUpdatedAt,
+							localRevision: localRev,
+							incomingRevision: incomingRev,
+							localQuestionId: localCp.currentQuestionId,
+							incomingQuestionId: mappedQid,
+						};
+					} else {
+						this.saveCheckpoint(
+							{
+								...bundle.checkpoint,
+								workspaceId,
+								currentQuestionId: mappedQid,
+								revision: incomingRev,
+								updatedAt: incomingUpdatedAt,
+							},
+							{ fromRemote: true },
+						);
+						restoredCheckpoint = true;
+					}
+				} else {
+					this.saveCheckpoint(
+						{
+							...bundle.checkpoint,
+							workspaceId,
+							currentQuestionId: mappedQid,
+							revision: incomingRev,
+							updatedAt: incomingUpdatedAt,
+						},
+						{ fromRemote: true },
+					);
+					restoredCheckpoint = true;
+				}
 			}
 
 			return {
@@ -1556,7 +2153,281 @@ export class QdvlStore {
 				restoredAttempts,
 				restoredPinnedEvidence,
 				restoredCheckpoint,
+				checkpointKeptLocal,
+				...(checkpointConflict ? { checkpointConflict } : {}),
 			};
+		});
+	}
+
+	// ─── Remote Handoff Event Application (Sync 2.0 Phase 2) ───────────────────
+
+	applyRemoteHandoffEvent(event: {
+		eventId: string;
+		kind: string;
+		payload: Record<string, unknown>;
+		deviceId: string;
+		deviceLabel?: string;
+	}): QdvlApplyRemoteEventResult {
+		const eventId = event.eventId?.trim();
+		if (!eventId) {
+			return { applied: false };
+		}
+
+		return this.inTransaction(() => {
+			const alreadyApplied = this.db
+				.prepare("SELECT event_id FROM qdvl_applied_events WHERE event_id = ?")
+				.get(eventId);
+			if (alreadyApplied) {
+				return { applied: false };
+			}
+
+			const payload = event.payload ?? {};
+			const markApplied = () => {
+				this.db
+					.prepare("INSERT OR IGNORE INTO qdvl_applied_events (event_id, applied_at) VALUES (?, ?)")
+					.run(eventId, nowIso());
+			};
+
+			const resolveWorkspace = (): QdvlWorkspace | null => {
+				const courseId = typeof payload.courseId === "string" ? payload.courseId.trim() : "";
+				if (courseId) {
+					return this.getOrCreateWorkspace(courseId);
+				}
+				const workspaceId = typeof payload.workspaceId === "string" ? payload.workspaceId.trim() : "";
+				if (workspaceId) {
+					return this.getWorkspace(workspaceId);
+				}
+				return null;
+			};
+
+			const resolveQuestionId = (workspaceId: string, fpKey = "questionFingerprint", idKey = "questionId"): string | null => {
+				const fp = typeof payload[fpKey] === "string" ? String(payload[fpKey]).trim() : "";
+				if (fp) {
+					const row = this.db
+						.prepare("SELECT id FROM qdvl_questions WHERE workspace_id = ? AND fingerprint = ? LIMIT 1")
+						.get(workspaceId, fp) as { id?: string } | undefined;
+					if (row?.id) return row.id;
+				}
+				const qid = typeof payload[idKey] === "string" ? String(payload[idKey]).trim() : "";
+				if (qid) {
+					const row = this.db
+						.prepare("SELECT id FROM qdvl_questions WHERE id = ? AND workspace_id = ? LIMIT 1")
+						.get(qid, workspaceId) as { id?: string } | undefined;
+					if (row?.id) return row.id;
+				}
+				return null;
+			};
+
+			if (event.kind === "attempt") {
+				const ws = resolveWorkspace();
+				if (!ws) return { applied: false };
+				const targetQid = resolveQuestionId(ws.id);
+				if (!targetQid) return { applied: false };
+
+				const attemptEventId =
+					typeof payload.eventId === "string" && payload.eventId.trim()
+						? payload.eventId.trim()
+						: eventId;
+				const choiceIds = Array.isArray(payload.choiceIds) ? payload.choiceIds.map(String) : [];
+				const hintLevel = typeof payload.hintLevel === "number" ? payload.hintLevel : 0;
+				const errorTag = typeof payload.errorTag === "string" ? (payload.errorTag as QdvlErrorTag) : undefined;
+				const confidence =
+					payload.confidence === "sure" || payload.confidence === "unsure" || payload.confidence === "guess"
+						? payload.confidence
+						: undefined;
+				const activeMs = typeof payload.activeMs === "number" ? payload.activeMs : undefined;
+				const createdAt = typeof payload.createdAt === "string" ? payload.createdAt : undefined;
+
+				const res = this.submitAttempt(
+					{
+						eventId: attemptEventId,
+						workspaceId: ws.id,
+						questionId: targetQid,
+						choiceIds,
+						hintLevel,
+						...(errorTag ? { errorTag } : {}),
+						...(confidence ? { confidence } : {}),
+						...(activeMs !== undefined ? { activeMs } : {}),
+						...(createdAt ? { createdAt } : {}),
+					},
+					{ fromRemote: true },
+				);
+				markApplied();
+				return { applied: !res.deduplicated };
+			}
+
+			if (event.kind === "decision") {
+				const ws = resolveWorkspace();
+				if (!ws) return { applied: false };
+				const targetQid = resolveQuestionId(ws.id);
+				if (!targetQid) return { applied: false };
+
+				const policy = String(payload.policy ?? "") as QdvlDecision["policy"];
+				if (!["school_key", "personal_review", "custom", "practice_only"].includes(policy)) {
+					return { applied: false };
+				}
+				const optionIds = Array.isArray(payload.optionIds) ? payload.optionIds.map(String) : undefined;
+				const claimId = typeof payload.claimId === "string" ? payload.claimId : null;
+				const rationale = typeof payload.rationale === "string" ? payload.rationale : undefined;
+
+				this.upsertDecision(
+					targetQid,
+					{
+						policy,
+						claimId,
+						...(optionIds ? { optionIds } : {}),
+						...(rationale !== undefined ? { rationale } : {}),
+					},
+					{ fromRemote: true },
+				);
+				markApplied();
+				return { applied: true };
+			}
+
+			if (event.kind === "evidence_pin") {
+				const ws = resolveWorkspace();
+				if (!ws) return { applied: false };
+				const targetQid = resolveQuestionId(ws.id);
+				if (!targetQid) return { applied: false };
+
+				const docSha256 = typeof payload.docSha256 === "string" ? payload.docSha256.trim() : "";
+				if (!docSha256) return { applied: false };
+				const locatorKind = payload.locatorKind === "page" ? "page" : "figure";
+				const figureRelPath = typeof payload.figureRelPath === "string" ? payload.figureRelPath : undefined;
+				const pageNo = typeof payload.pageNo === "number" ? payload.pageNo : null;
+				const docTitle = typeof payload.docTitle === "string" ? payload.docTitle : "未命名文档";
+				const caption = typeof payload.caption === "string" ? payload.caption : "";
+				const sourceLabel = (typeof payload.sourceLabel === "string" ? payload.sourceLabel : "教材原图") as QdvlSourceLabel;
+
+				this.pinEvidenceLink(
+					ws.id,
+					targetQid,
+					{
+						docSha256,
+						docTitle,
+						locatorKind,
+						...(figureRelPath ? { figureRelPath } : {}),
+						pageNo,
+						caption,
+						sourceLabel,
+					},
+					{ fromRemote: true },
+				);
+				markApplied();
+				return { applied: true };
+			}
+
+			if (event.kind === "checkpoint") {
+				const ws = resolveWorkspace();
+				if (!ws) return { applied: false };
+
+				const targetQid = resolveQuestionId(ws.id, "currentQuestionFingerprint", "currentQuestionId");
+				const incomingUpdatedAt =
+					typeof payload.updatedAt === "string" && payload.updatedAt.trim()
+						? payload.updatedAt.trim()
+						: nowIso();
+				const incomingRev =
+					typeof payload.revision === "number" && Number.isFinite(payload.revision)
+						? Math.max(1, Math.round(payload.revision))
+						: 1;
+				const localCp = this.getCheckpoint(ws.id);
+
+				if (localCp) {
+					const localRev = localCp.revision ?? 1;
+					const tsCmp = compareIsoTimestamps(localCp.updatedAt, incomingUpdatedAt);
+					const localHasDraft = localCp.draftNote.trim().length > 0 || localCp.draftChoiceIds.length > 0;
+					const differentDevice = Boolean(localCp.deviceId && event.deviceId && localCp.deviceId !== event.deviceId);
+					if (
+						localRev > incomingRev
+						|| tsCmp >= 0
+						|| (localRev >= incomingRev && localHasDraft && differentDevice)
+					) {
+						markApplied();
+						return { applied: false, conflict: true };
+					}
+				}
+
+				const mode: QdvlCheckpoint["mode"] =
+					payload.mode === "question_first" ? "question_first" : "visual_first";
+				const step: QdvlCheckpoint["step"] =
+					["explore", "recall", "answer", "feedback"].includes(String(payload.step))
+						? (String(payload.step) as QdvlCheckpoint["step"])
+						: "explore";
+
+				this.saveCheckpoint(
+					{
+						workspaceId: ws.id,
+						currentQuestionId: targetQid,
+						mode,
+						step,
+						masked: Boolean(payload.masked),
+						hintLevel: typeof payload.hintLevel === "number" ? payload.hintLevel : 0,
+						draftChoiceIds: Array.isArray(payload.draftChoiceIds) ? payload.draftChoiceIds.map(String) : [],
+						draftNote: typeof payload.draftNote === "string" ? payload.draftNote : "",
+						updatedAt: incomingUpdatedAt,
+						revision: incomingRev,
+						deviceId: event.deviceId,
+						...(typeof payload.baseSeq === "number" ? { baseSeq: payload.baseSeq } : {}),
+					},
+					{ fromRemote: true },
+				);
+				markApplied();
+				return { applied: true };
+			}
+
+			if (event.kind === "reading_pos") {
+				const docSha256 = typeof payload.docSha256 === "string" ? payload.docSha256.trim().toLowerCase() : "";
+				if (!docSha256) return { applied: false };
+				const incomingUpdatedAt =
+					typeof payload.updatedAt === "string" && payload.updatedAt.trim()
+						? payload.updatedAt.trim()
+						: nowIso();
+
+				const existingRow = this.db
+					.prepare("SELECT updated_at FROM qdvl_reading_positions WHERE doc_sha256 = ?")
+					.get(docSha256) as { updated_at?: string } | undefined;
+				if (existingRow?.updated_at && compareIsoTimestamps(existingRow.updated_at, incomingUpdatedAt) >= 0) {
+					markApplied();
+					return { applied: false, conflict: true };
+				}
+
+				const pageNo = Math.max(1, Math.round(Number(payload.pageNo ?? 1) || 1));
+				const docTitle = typeof payload.docTitle === "string" ? payload.docTitle : "未命名文档";
+				const courseId = typeof payload.courseId === "string" ? payload.courseId : null;
+				const docId = typeof payload.docId === "string" ? payload.docId : undefined;
+				const chapterIndex = typeof payload.chapterIndex === "number" ? payload.chapterIndex : undefined;
+				const scrollRatio = typeof payload.scrollRatio === "number" ? payload.scrollRatio : undefined;
+				const anchorText = typeof payload.anchorText === "string" ? payload.anchorText : undefined;
+				const deviceLabel =
+					event.deviceLabel
+					?? (typeof payload.deviceLabel === "string" ? payload.deviceLabel : undefined);
+
+				this.saveReadingPosition(
+					{
+						docSha256,
+						...(docId ? { docId } : {}),
+						docTitle,
+						courseId,
+						pageNo,
+						...(chapterIndex !== undefined ? { chapterIndex } : {}),
+						...(scrollRatio !== undefined ? { scrollRatio } : {}),
+						...(anchorText !== undefined ? { anchorText } : {}),
+						updatedAt: incomingUpdatedAt,
+						deviceId: event.deviceId,
+						...(deviceLabel ? { deviceLabel } : {}),
+					},
+					{ fromRemote: true },
+				);
+				markApplied();
+				return { applied: true };
+			}
+
+			if (event.kind === "bank_ref") {
+				markApplied();
+				return { applied: true };
+			}
+
+			return { applied: false };
 		});
 	}
 }

@@ -77,6 +77,7 @@ export interface ExamReviewTargetDeps {
 	now?: () => Date;
 	listExams?: () => ExamRecord[];
 	listCourseDocuments?: (courseId: string) => LibraryDocument[];
+	findCourseBySyncId?: (syncId: string) => { id: string } | null;
 	findLinkedLearningPathNodes?: (doc: LibraryDocument) => LearningPathLinkSummary;
 	isLearningPathEnabled?: () => boolean;
 	clientHistory?: ExamReviewClientHistory;
@@ -272,6 +273,9 @@ export function resolveExamReviewTarget(
 		const listCourseDocuments =
 			deps.listCourseDocuments ??
 			((courseId: string) => getLibraryManager().store.listDocuments({ courseId }));
+		const findCourseBySyncId =
+			deps.findCourseBySyncId ??
+			(deps.listCourseDocuments ? undefined : (syncId: string) => getLibraryManager().store.findCourseBySyncId(syncId));
 		const findLinks =
 			deps.findLinkedLearningPathNodes ??
 			((doc: LibraryDocument) => {
@@ -285,12 +289,22 @@ export function resolveExamReviewTarget(
 					? true
 					: defaultIsLearningPathEnabled();
 
+		let resolvedCourseId = examCourseId;
 		let courseDocs: LibraryDocument[] = [];
 		try {
 			// Enforce strict course ownership even if a custom provider returns extra documents.
 			courseDocs = sortCourseDocuments(
 				listCourseDocuments(examCourseId).filter((doc) => doc.courseId === examCourseId),
 			);
+			if (courseDocs.length === 0 && findCourseBySyncId) {
+				const matchedCourse = findCourseBySyncId(examCourseId);
+				if (matchedCourse && matchedCourse.id !== examCourseId) {
+					resolvedCourseId = matchedCourse.id;
+					courseDocs = sortCourseDocuments(
+						listCourseDocuments(matchedCourse.id).filter((doc) => doc.courseId === matchedCourse.id),
+					);
+				}
+			}
 		} catch {
 			courseDocs = [];
 		}
@@ -336,7 +350,7 @@ export function resolveExamReviewTarget(
 			if (lpEnabled && clientHistory?.lpVisits && clientHistory.lpVisits.length > 0 && candidateNodes.length > 0) {
 				const sortedVisits = [...clientHistory.lpVisits].sort((a, b) => b.visitedAt - a.visitedAt);
 				for (const visit of sortedVisits) {
-					if (visit.courseId && visit.courseId !== examCourseId) continue;
+					if (visit.courseId && visit.courseId !== examCourseId && visit.courseId !== resolvedCourseId) continue;
 					if (visit.docId && !courseDocsById.has(visit.docId)) continue;
 
 					let verifiedNode: LinkedLearningPathNode | null = null;
@@ -375,7 +389,7 @@ export function resolveExamReviewTarget(
 				for (const doc of courseDocs) {
 					const pos = clientHistory.readingPositions[doc.id];
 					if (!pos) continue;
-					if (pos.courseId && pos.courseId !== examCourseId) continue;
+					if (pos.courseId && pos.courseId !== examCourseId && pos.courseId !== resolvedCourseId) continue;
 					const readAt = typeof pos.updatedAt === "number" && Number.isFinite(pos.updatedAt) ? pos.updatedAt : 0;
 					if (readAt <= 0) continue;
 					if (readAt > bestReadAt) {

@@ -169,6 +169,46 @@ export function QdvlStudyView() {
 	const bankMenuRef = useRef<HTMLDivElement>(null);
 	const restoreInputRef = useRef<HTMLInputElement>(null);
 	const saveCheckpointTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const handoffPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+	const pushHandoffNow = useCallback((keepalive = false) => {
+		if (handoffPushTimerRef.current) {
+			clearTimeout(handoffPushTimerRef.current);
+			handoffPushTimerRef.current = null;
+		}
+		void fetch("/api/sync/handoff", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ action: "sync", direction: "push" }),
+			...(keepalive ? { keepalive: true } : {}),
+		}).catch(() => {});
+	}, []);
+
+	const scheduleHandoffPush = useCallback(() => {
+		if (handoffPushTimerRef.current) {
+			clearTimeout(handoffPushTimerRef.current);
+		}
+		handoffPushTimerRef.current = setTimeout(() => {
+			handoffPushTimerRef.current = null;
+			pushHandoffNow(false);
+		}, 2_000);
+	}, [pushHandoffNow]);
+
+	useEffect(() => {
+		const onVisibilityChange = () => {
+			if (document.visibilityState === "hidden") {
+				pushHandoffNow(true);
+			}
+		};
+		document.addEventListener("visibilitychange", onVisibilityChange);
+		return () => {
+			document.removeEventListener("visibilitychange", onVisibilityChange);
+			if (handoffPushTimerRef.current) {
+				clearTimeout(handoffPushTimerRef.current);
+				handoffPushTimerRef.current = null;
+			}
+		};
+	}, [pushHandoffNow]);
 
 	// Dismiss 题库 dropdown on outside click or Escape
 	useEffect(() => {
@@ -404,7 +444,11 @@ export function QdvlStudyView() {
 					draftChoiceIds: selectedChoiceIds,
 					draftNote: "",
 				}),
-			}).catch(() => {});
+			})
+				.then((res) => {
+					if (res.ok) scheduleHandoffPush();
+				})
+				.catch(() => {});
 		}, 350);
 		return () => {
 			if (saveCheckpointTimerRef.current) {
@@ -421,6 +465,7 @@ export function QdvlStudyView() {
 		step,
 		masked,
 		selectedChoiceIds,
+		scheduleHandoffPush,
 	]);
 
 	// Switch question helper
@@ -512,6 +557,7 @@ export function QdvlStudyView() {
 					),
 				);
 			}
+			scheduleHandoffPush();
 		} catch (err) {
 			setNotice({
 				kind: "err",
@@ -553,6 +599,7 @@ export function QdvlStudyView() {
 					),
 				);
 				setNotice({ kind: "ok", text: "已记录本题错因标签。" });
+				scheduleHandoffPush();
 			}
 		} finally {
 			setTaggingBusy(false);
@@ -623,6 +670,7 @@ export function QdvlStudyView() {
 							? "已采纳个人复核答案，现在可以正常评分。"
 							: "已标为仅练习题（不计入错题扣分）。",
 			});
+			scheduleHandoffPush();
 		} catch (err) {
 			setNotice({
 				kind: "err",
@@ -661,6 +709,7 @@ export function QdvlStudyView() {
 			return;
 		}
 		setNotice({ kind: "ok", text: "已固定为本题教材原图。" });
+		scheduleHandoffPush();
 		await loadEvidence(selectedCourseId, activeQuestion.id);
 	};
 
@@ -673,6 +722,7 @@ export function QdvlStudyView() {
 		);
 		if (res.ok) {
 			setNotice({ kind: "ok", text: "已取消固定原图。" });
+			scheduleHandoffPush();
 			await loadEvidence(selectedCourseId, activeQuestion.id);
 		}
 	};
@@ -697,44 +747,23 @@ export function QdvlStudyView() {
 			return;
 		}
 		setNotice({ kind: "ok", text: "已手动固定本题教材原图/原页。" });
+		scheduleHandoffPush();
 		await loadEvidence(selectedCourseId, activeQuestion.id);
 	};
 
-	// Export / Restore JSON bundle
-	const handleExportJson = async () => {
+	// Export / Restore JSON bundle (direct HTTP download for Android WebView DownloadListener compatibility)
+	const handleExportJson = () => {
 		if (!selectedCourseId) return;
 		setBankMenuOpen(false);
-		try {
-			const res = await fetch(
-				`/api/qdvl/export?courseId=${encodeURIComponent(selectedCourseId)}`,
-				{ cache: "no-store" },
-			);
-			const data = (await res.json().catch(() => null)) as
-				| { bundle?: QdvlExportBundle; error?: string }
-				| QdvlExportBundle
-				| null;
-			if (!res.ok) {
-				throw new Error(
-					(data && "error" in data && data.error) || `导出失败 (HTTP ${res.status})`,
-				);
-			}
-			const bundle = data && "bundle" in data && data.bundle ? data.bundle : data;
-			const blob = new Blob([JSON.stringify(bundle, null, 2)], {
-				type: "application/json",
-			});
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement("a");
-			a.href = url;
-			a.download = `qdvl-${activeCourse?.name || selectedCourseId}-${new Date().toISOString().slice(0, 10)}.json`;
-			a.click();
-			URL.revokeObjectURL(url);
-			setNotice({ kind: "ok", text: "已导出学习记录与固定图证 JSON 备份。" });
-		} catch (err) {
-			setNotice({
-				kind: "err",
-				text: err instanceof Error ? err.message : "导出失败",
-			});
-		}
+		const url = `/api/qdvl/export?courseId=${encodeURIComponent(selectedCourseId)}&download=1`;
+		const a = document.createElement("a");
+		a.href = url;
+		a.download = "";
+		a.rel = "noopener";
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+		setNotice({ kind: "ok", text: "已开始下载学习记录与固定图证 JSON 备份。" });
 	};
 
 	const handleRestoreJson = async (file: File | undefined) => {

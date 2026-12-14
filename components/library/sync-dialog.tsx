@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangleIcon, CheckCircle2Icon, CloudIcon, Loader2Icon, RefreshCwIcon, UploadIcon, XIcon } from "lucide-react";
+import { AlertTriangleIcon, CheckCircle2Icon, CloudIcon, Loader2Icon, RefreshCwIcon, SmartphoneIcon, UploadIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -21,6 +21,16 @@ interface SyncReportClient {
 	errors: string[];
 	warnings?: string[];
 	syncedAt: string;
+}
+
+interface HandoffStatusClient {
+	deviceId: string;
+	deviceLabel: string;
+	pendingOutboxCount: number;
+	lastCheckedAt: string | null;
+	pushedEvents?: number;
+	pulledEvents?: number;
+	errors?: string[];
 }
 
 export interface SyncDialogProps {
@@ -47,9 +57,23 @@ export function SyncDialog({
 	const [hasPassword, setHasPassword] = useState(false);
 	const [clearPassword, setClearPassword] = useState(false);
 	const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
-	const [busy, setBusy] = useState<"load" | "test" | "save" | "sync" | "import" | null>(null);
+	const [busy, setBusy] = useState<"load" | "test" | "save" | "sync" | "handoff" | "import" | null>(null);
 	const [report, setReport] = useState<SyncReportClient | null>(null);
+	const [handoffStatus, setHandoffStatus] = useState<HandoffStatusClient | null>(null);
 	const bundleInputRef = useRef<HTMLInputElement>(null);
+
+	const loadHandoffStatus = useCallback(async () => {
+		try {
+			const res = await fetch("/api/sync/handoff", { cache: "no-store" });
+			if (!res.ok) return;
+			const data = (await res.json().catch(() => null)) as HandoffStatusClient | null;
+			if (data && typeof data.deviceId === "string") {
+				setHandoffStatus(data);
+			}
+		} catch {
+			// Ignore transient error.
+		}
+	}, []);
 
 	const loadConfig = useCallback(async () => {
 		setBusy("load");
@@ -70,8 +94,11 @@ export function SyncDialog({
 	}, []);
 
 	useEffect(() => {
-		if (open) void loadConfig();
-	}, [open, loadConfig]);
+		if (open) {
+			void loadConfig();
+			void loadHandoffStatus();
+		}
+	}, [open, loadConfig, loadHandoffStatus]);
 
 	if (!open) return null;
 
@@ -163,6 +190,37 @@ export function SyncDialog({
 			onSuccess(data.message || "连接成功");
 		} catch (e) {
 			onError(e instanceof Error ? e.message : "WebDAV 连接测试失败");
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const handleHandoffSync = async () => {
+		setBusy("handoff");
+		try {
+			const res = await fetch("/api/sync/handoff", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ action: "sync", direction: "both" }),
+			});
+			const data = (await res.json().catch(() => ({}))) as HandoffStatusClient & { error?: string };
+			if (typeof data.deviceId === "string") {
+				setHandoffStatus(data);
+			}
+			if (!res.ok || (data.errors && data.errors.length > 0)) {
+				const detail =
+					data.errors && data.errors.length > 0
+						? data.errors.join("；")
+						: data.error || `学习进度同步失败 (HTTP ${res.status})`;
+				onError(`学习进度同步失败：${detail}`);
+				return;
+			}
+			onSuccess(
+				`学习进度已同步：上传 ${data.pushedEvents ?? 0} 条，拉取 ${data.pulledEvents ?? 0} 条`,
+			);
+			onChanged();
+		} catch (e) {
+			onError(e instanceof Error ? e.message : "学习进度同步失败");
 		} finally {
 			setBusy(null);
 		}
@@ -317,6 +375,54 @@ export function SyncDialog({
 								{busy === "sync" ? <Loader2Icon className="mr-1.5 size-3.5 animate-spin" /> : <RefreshCwIcon className="mr-1.5 size-3.5" />}
 								双向同步（推送 + 拉取）
 							</Button>
+						</div>
+
+						<div className="rounded-md border border-border/80 bg-muted/30 p-2.5 space-y-2">
+							<div className="flex items-center justify-between gap-2">
+								<div className="flex items-center gap-1.5 font-medium text-foreground">
+									<SmartphoneIcon className="size-3.5 text-primary" />
+									<span>Sync 2.0 学习进度与跨设备接力</span>
+								</div>
+								<Button
+									type="button"
+									size="sm"
+									variant="outline"
+									disabled={busy !== null}
+									onClick={() => void handleHandoffSync()}
+									className="h-7 px-2.5 text-[11px]"
+								>
+									{busy === "handoff" ? (
+										<Loader2Icon className="mr-1.5 size-3 animate-spin" />
+									) : (
+										<RefreshCwIcon className="mr-1.5 size-3" />
+									)}
+									立即同步学习进度
+								</Button>
+							</div>
+							<div className="grid grid-cols-1 gap-1 text-[11px] text-muted-foreground sm:grid-cols-3">
+								<div className="truncate">
+									设备 ID：
+									<span className="font-mono text-foreground" title={handoffStatus?.deviceId ?? ""}>
+										{handoffStatus?.deviceId
+											? handoffStatus.deviceId.slice(0, 12)
+											: "—"}
+									</span>
+								</div>
+								<div>
+									待上传：
+									<span className="font-mono font-medium text-foreground">
+										{handoffStatus ? `${handoffStatus.pendingOutboxCount} 条` : "—"}
+									</span>
+								</div>
+								<div className="truncate">
+									上次检查：
+									<span className="text-foreground">
+										{handoffStatus?.lastCheckedAt
+											? new Date(handoffStatus.lastCheckedAt).toLocaleString()
+											: "尚未检查"}
+									</span>
+								</div>
+							</div>
 						</div>
 
 						{report && (() => {
