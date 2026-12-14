@@ -80,24 +80,28 @@ jobs:
         run: android/gradlew -p android testDebugUnitTest assembleDebug lintDebug
       - name: Verify APK
         run: |
+          tag="${GITHUB_REF_NAME:-${GITHUB_SHA::7}}"
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
             apk=android/app/build/outputs/apk/release/app-release.apk
+            named_apk="LearnHarness-${tag}-arm64-release.apk"
           else
             apk=android/app/build/outputs/apk/debug/app-debug.apk
+            named_apk="LearnHarness-${tag}-arm64-debug.apk"
           fi
           test "$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id "$apk")" = "ai.learnharness.android"
           python3 android/verify_apk.py --application-id ai.learnharness.android "$apk"
           python3 -m unittest android.tests.test_verify_apk
-          apk_sha256=$(sha256sum "$apk" | awk '{print $1}')
+          cp "$apk" "$named_apk"
+          apk_sha256=$(sha256sum "$named_apk" | awk '{print $1}')
           {
             echo "## Android Release Verification"
             echo "- Commit SHA: \`${GITHUB_SHA}\`"
-            echo "- APK Path: \`$apk\`"
+            echo "- APK Path: \`$named_apk\`"
             echo "- APK SHA-256: \`$apk_sha256\`"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "$apk_sha256  $(basename "$apk")" > "${apk}.sha256"
-          echo "APK_PATH=$apk" >> "$GITHUB_ENV"
-          echo "APK_SHA256_PATH=${apk}.sha256" >> "$GITHUB_ENV"
+          echo "$apk_sha256  $named_apk" > "${named_apk}.sha256"
+          echo "APK_PATH=$named_apk" >> "$GITHUB_ENV"
+          echo "APK_SHA256_PATH=${named_apk}.sha256" >> "$GITHUB_ENV"
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:

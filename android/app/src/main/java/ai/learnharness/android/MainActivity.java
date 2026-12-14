@@ -800,4 +800,21 @@ public class MainActivity extends Activity {
         if (web != null) { root.removeView(web); web.destroy(); }
         super.onDestroy();
     }
+
+    public static final int REQ_LAN_QR_SCAN = 4102;
+
+    public void launchLanQrScan() {
+        Intent intent = new Intent(this, ai.learnharness.android.lan.LanQrActivity.class);
+        intent.putExtra(ai.learnharness.android.lan.LanQrActivity.EXTRA_MODE,
+                ai.learnharness.android.lan.LanQrActivity.MODE_SCAN);
+        startActivityForResult(intent, REQ_LAN_QR_SCAN);
+    }
+
+    public void launchLanQrShow(String qrPayload) {
+        Intent intent = new Intent(this, ai.learnharness.android.lan.LanQrActivity.class);
+        intent.putExtra(ai.learnharness.android.lan.LanQrActivity.EXTRA_MODE,
+                ai.learnharness.android.lan.LanQrActivity.MODE_SHOW);
+        intent.putExtra(ai.learnharness.android.lan.LanQrActivity.EXTRA_QR_PAYLOAD, qrPayload);
+        startActivity(intent);
+    }
 }

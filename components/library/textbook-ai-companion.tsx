@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { MessageResponse } from "@/components/ai-elements/message";
+import { EvidenceCard, type VisualEvidenceSnapshotItem } from "@/components/visual/evidence-card";
 import { MarkdownDisplayOnlyContext } from "@/components/md-blocks";
 import { SessionModel } from "@/components/session-core";
 import { Button } from "@/components/ui/button";
@@ -433,6 +434,12 @@ function CompanionMessageItem({
 					>
 						<MarkdownDisplayOnlyContext.Provider value={true}>
 							<MessageResponse streaming={isStreaming}>{part.text ?? ""}</MessageResponse>
+							{Array.isArray((part as { visualEvidence?: VisualEvidenceSnapshotItem[] }).visualEvidence) &&
+							(part as { visualEvidence?: VisualEvidenceSnapshotItem[] }).visualEvidence!.length > 0 ? (
+								<EvidenceCard
+									items={(part as { visualEvidence?: VisualEvidenceSnapshotItem[] }).visualEvidence!}
+								/>
+							) : null}
 						</MarkdownDisplayOnlyContext.Provider>
 					</div>
 				);

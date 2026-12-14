@@ -40,6 +40,39 @@ import {
 	type QdvlSourceLabel,
 } from "../core/qdvl/index.ts";
 
+export interface QdvlReadingPositionV2 extends QdvlReadingPosition {
+	courseSyncId?: string;
+	originKeyId?: string;
+	revision?: number;
+}
+
+export interface QdvlPeerDeliveryAck {
+	peerKeyId: string;
+	originKeyId: string;
+	courseSyncId: string;
+	docSha256: string;
+	ackedRevision: number;
+	ackedAt: string;
+}
+
+export interface LanPeerRecord {
+	peerKeyId: string;
+	displayName: string;
+	certSha256: string;
+	paused: boolean;
+	revokedAt: string | null;
+	lastSeenAt: string | null;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface LanCourseGrantRecord {
+	peerKeyId: string;
+	courseSyncId: string;
+	allowed: boolean;
+	updatedAt: string;
+}
+
 export interface QdvlWorkspace {
 	id: string;
 	courseId: string;
@@ -313,6 +346,9 @@ CREATE TABLE IF NOT EXISTS qdvl_reading_positions (
 	doc_id TEXT,
 	doc_title TEXT NOT NULL,
 	course_id TEXT,
+	course_sync_id TEXT NOT NULL DEFAULT '',
+	origin_key_id TEXT NOT NULL DEFAULT '',
+	revision INTEGER NOT NULL DEFAULT 1,
 	page_no INTEGER NOT NULL,
 	chapter_index INTEGER,
 	scroll_ratio REAL,
@@ -323,6 +359,35 @@ CREATE TABLE IF NOT EXISTS qdvl_reading_positions (
 );
 CREATE INDEX IF NOT EXISTS idx_qdvl_reading_positions_course
 	ON qdvl_reading_positions(course_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS qdvl_peer_delivery_acks (
+	peer_key_id TEXT NOT NULL,
+	origin_key_id TEXT NOT NULL DEFAULT '',
+	course_sync_id TEXT NOT NULL DEFAULT '',
+	doc_sha256 TEXT NOT NULL,
+	acked_revision INTEGER NOT NULL DEFAULT 1,
+	acked_at TEXT NOT NULL,
+	PRIMARY KEY (peer_key_id, origin_key_id, course_sync_id, doc_sha256)
+);
+
+CREATE TABLE IF NOT EXISTS lan_peers (
+	peer_key_id TEXT PRIMARY KEY,
+	display_name TEXT NOT NULL,
+	cert_sha256 TEXT NOT NULL,
+	paused INTEGER NOT NULL DEFAULT 0,
+	revoked_at TEXT,
+	last_seen_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lan_course_grants (
+	peer_key_id TEXT NOT NULL,
+	course_sync_id TEXT NOT NULL,
+	allowed INTEGER NOT NULL DEFAULT 1,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (peer_key_id, course_sync_id)
+);
 
 CREATE TABLE IF NOT EXISTS qdvl_applied_events (
 	event_id TEXT PRIMARY KEY,
@@ -488,12 +553,15 @@ function rowToOutboxEvent(row: Record<string, unknown>): QdvlOutboxEvent {
 	};
 }
 
-function rowToReadingPosition(row: Record<string, unknown>): QdvlReadingPosition {
+function rowToReadingPosition(row: Record<string, unknown>): QdvlReadingPositionV2 {
 	return {
 		docSha256: String(row.doc_sha256),
 		...(row.doc_id ? { docId: String(row.doc_id) } : {}),
 		docTitle: String(row.doc_title),
 		courseId: row.course_id !== null && row.course_id !== undefined ? String(row.course_id) : null,
+		...(row.course_sync_id ? { courseSyncId: String(row.course_sync_id) } : {}),
+		...(row.origin_key_id ? { originKeyId: String(row.origin_key_id) } : {}),
+		...(row.revision !== null && row.revision !== undefined ? { revision: Number(row.revision) } : {}),
 		pageNo: Number(row.page_no),
 		...(row.chapter_index !== null && row.chapter_index !== undefined ? { chapterIndex: Number(row.chapter_index) } : {}),
 		...(row.scroll_ratio !== null && row.scroll_ratio !== undefined ? { scrollRatio: Number(row.scroll_ratio) } : {}),
@@ -547,6 +615,17 @@ export class QdvlStore {
 		}
 		if (!names.has("base_seq")) {
 			this.db.exec("ALTER TABLE qdvl_checkpoints ADD COLUMN base_seq INTEGER");
+		}
+		const rposCols = this.db.prepare("PRAGMA table_info(qdvl_reading_positions)").all() as Array<{ name: string }>;
+		const rposNames = new Set(rposCols.map((c) => c.name));
+		if (!rposNames.has("course_sync_id")) {
+			this.db.exec("ALTER TABLE qdvl_reading_positions ADD COLUMN course_sync_id TEXT NOT NULL DEFAULT ''");
+		}
+		if (!rposNames.has("origin_key_id")) {
+			this.db.exec("ALTER TABLE qdvl_reading_positions ADD COLUMN origin_key_id TEXT NOT NULL DEFAULT ''");
+		}
+		if (!rposNames.has("revision")) {
+			this.db.exec("ALTER TABLE qdvl_reading_positions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
 		}
 	}
 
@@ -692,18 +771,52 @@ export class QdvlStore {
 	// ─── Persistent Reading Positions ──────────────────────────────────────────
 
 	saveReadingPosition(
-		pos: QdvlReadingPosition,
+		pos: QdvlReadingPositionV2,
 		opts?: { fromRemote?: boolean },
-	): QdvlReadingPosition {
+	): QdvlReadingPositionV2 {
 		const docSha256 = pos.docSha256.trim().toLowerCase();
 		if (!docSha256) {
 			throw new Error("docSha256 is required to save reading position");
 		}
 		return this.inTransaction(() => {
+			const existing = this.db
+				.prepare("SELECT * FROM qdvl_reading_positions WHERE doc_sha256 = ?")
+				.get(docSha256) as Record<string, unknown> | undefined;
+			const existingRev = existing && typeof existing.revision === "number" ? Number(existing.revision) : 0;
+			const existingUpdatedAt = existing && typeof existing.updated_at === "string" ? existing.updated_at : "";
+
 			const deviceInfo = this.getSyncDeviceInfo();
 			const updatedAt = pos.updatedAt?.trim() || nowIso();
 			const deviceId = pos.deviceId?.trim() || deviceInfo.deviceId;
 			const deviceLabel = pos.deviceLabel?.trim() || deviceInfo.deviceLabel;
+			const originKeyId =
+				pos.originKeyId?.trim() ||
+				(existing && typeof existing.origin_key_id === "string" && existing.origin_key_id
+					? existing.origin_key_id
+					: deviceId);
+			const courseSyncId =
+				pos.courseSyncId?.trim() ||
+				(existing && typeof existing.course_sync_id === "string" ? existing.course_sync_id : "");
+
+			let revision: number;
+			if (opts?.fromRemote) {
+				const incomingRev =
+					typeof pos.revision === "number" && Number.isFinite(pos.revision)
+						? Math.max(1, Math.floor(pos.revision))
+						: 1;
+				if (existing) {
+					if (incomingRev < existingRev) {
+						return rowToReadingPosition(existing);
+					}
+					if (incomingRev === existingRev && updatedAt <= existingUpdatedAt) {
+						return rowToReadingPosition(existing);
+					}
+				}
+				revision = incomingRev;
+			} else {
+				revision = existingRev + 1;
+			}
+
 			const pageNo = Math.max(1, Math.round(Number(pos.pageNo) || 1));
 			const courseId = pos.courseId && pos.courseId.trim() ? pos.courseId.trim() : null;
 			const docId = pos.docId && pos.docId.trim() ? pos.docId.trim() : undefined;
@@ -720,13 +833,22 @@ export class QdvlStore {
 			this.db
 				.prepare(
 					`INSERT INTO qdvl_reading_positions (
-						doc_sha256, doc_id, doc_title, course_id, page_no,
-						chapter_index, scroll_ratio, anchor_text, updated_at, device_id, device_label
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+						doc_sha256, doc_id, doc_title, course_id, course_sync_id, origin_key_id, revision,
+						page_no, chapter_index, scroll_ratio, anchor_text, updated_at, device_id, device_label
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(doc_sha256) DO UPDATE SET
 						doc_id = COALESCE(excluded.doc_id, qdvl_reading_positions.doc_id),
 						doc_title = excluded.doc_title,
 						course_id = COALESCE(excluded.course_id, qdvl_reading_positions.course_id),
+						course_sync_id = CASE
+							WHEN excluded.course_sync_id != '' THEN excluded.course_sync_id
+							ELSE qdvl_reading_positions.course_sync_id
+						END,
+						origin_key_id = CASE
+							WHEN excluded.origin_key_id != '' THEN excluded.origin_key_id
+							ELSE qdvl_reading_positions.origin_key_id
+						END,
+						revision = excluded.revision,
 						page_no = excluded.page_no,
 						chapter_index = excluded.chapter_index,
 						scroll_ratio = excluded.scroll_ratio,
@@ -740,6 +862,9 @@ export class QdvlStore {
 					docId ?? null,
 					pos.docTitle,
 					courseId,
+					courseSyncId,
+					originKeyId,
+					revision,
 					pageNo,
 					chapterIndex ?? null,
 					scrollRatio ?? null,
@@ -749,11 +874,14 @@ export class QdvlStore {
 					deviceLabel,
 				);
 
-			const saved: QdvlReadingPosition = {
+			const saved: QdvlReadingPositionV2 = {
 				docSha256,
 				...(docId ? { docId } : {}),
 				docTitle: pos.docTitle,
 				courseId,
+				...(courseSyncId ? { courseSyncId } : {}),
+				originKeyId,
+				revision,
 				pageNo,
 				...(chapterIndex !== undefined ? { chapterIndex } : {}),
 				...(scrollRatio !== undefined ? { scrollRatio } : {}),
@@ -776,7 +904,7 @@ export class QdvlStore {
 		});
 	}
 
-	listReadingPositions(courseId?: string): QdvlReadingPosition[] {
+	listReadingPositions(courseId?: string): QdvlReadingPositionV2[] {
 		const rows = courseId?.trim()
 			? (this.db
 				.prepare("SELECT * FROM qdvl_reading_positions WHERE course_id = ? ORDER BY updated_at DESC")
@@ -785,6 +913,216 @@ export class QdvlStore {
 				.prepare("SELECT * FROM qdvl_reading_positions ORDER BY updated_at DESC")
 				.all() as Record<string, unknown>[]);
 		return rows.map(rowToReadingPosition);
+	}
+
+	// ─── Per-Peer Delivery Acks & LAN Peers (Phase 2A/3) ───────────────────────
+
+	ackPeerDelivery(input: {
+		peerKeyId: string;
+		originKeyId?: string;
+		courseSyncId?: string;
+		docSha256: string;
+		ackedRevision: number;
+		ackedAt?: string;
+	}): QdvlPeerDeliveryAck {
+		const peerKeyId = input.peerKeyId.trim();
+		const originKeyId = (input.originKeyId ?? "").trim();
+		const courseSyncId = (input.courseSyncId ?? "").trim();
+		const docSha256 = input.docSha256.trim().toLowerCase();
+		const ackedRevision = Math.max(1, Math.floor(input.ackedRevision));
+		const ackedAt = input.ackedAt?.trim() || nowIso();
+		if (!peerKeyId || !docSha256) {
+			throw new Error("peerKeyId and docSha256 are required for peer delivery ack");
+		}
+		this.db
+			.prepare(
+				`INSERT INTO qdvl_peer_delivery_acks (
+					peer_key_id, origin_key_id, course_sync_id, doc_sha256, acked_revision, acked_at
+				) VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT(peer_key_id, origin_key_id, course_sync_id, doc_sha256) DO UPDATE SET
+					acked_revision = MAX(qdvl_peer_delivery_acks.acked_revision, excluded.acked_revision),
+					acked_at = CASE
+						WHEN excluded.acked_revision >= qdvl_peer_delivery_acks.acked_revision THEN excluded.acked_at
+						ELSE qdvl_peer_delivery_acks.acked_at
+					END`,
+			)
+			.run(peerKeyId, originKeyId, courseSyncId, docSha256, ackedRevision, ackedAt);
+		return { peerKeyId, originKeyId, courseSyncId, docSha256, ackedRevision, ackedAt };
+	}
+
+	getPeerDeliveryAck(
+		peerKeyId: string,
+		originKeyId: string,
+		courseSyncId: string,
+		docSha256: string,
+	): QdvlPeerDeliveryAck | null {
+		const row = this.db
+			.prepare(
+				`SELECT * FROM qdvl_peer_delivery_acks
+				 WHERE peer_key_id = ? AND origin_key_id = ? AND course_sync_id = ? AND doc_sha256 = ?`,
+			)
+			.get(peerKeyId.trim(), originKeyId.trim(), courseSyncId.trim(), docSha256.trim().toLowerCase()) as
+			| Record<string, unknown>
+			| undefined;
+		if (!row) return null;
+		return {
+			peerKeyId: String(row.peer_key_id),
+			originKeyId: String(row.origin_key_id),
+			courseSyncId: String(row.course_sync_id),
+			docSha256: String(row.doc_sha256),
+			ackedRevision: Number(row.acked_revision),
+			ackedAt: String(row.acked_at),
+		};
+	}
+
+	listPeerDeliveryAcks(peerKeyId?: string): QdvlPeerDeliveryAck[] {
+		const rows = peerKeyId?.trim()
+			? (this.db
+				.prepare("SELECT * FROM qdvl_peer_delivery_acks WHERE peer_key_id = ? ORDER BY acked_at DESC")
+				.all(peerKeyId.trim()) as Record<string, unknown>[])
+			: (this.db
+				.prepare("SELECT * FROM qdvl_peer_delivery_acks ORDER BY acked_at DESC")
+				.all() as Record<string, unknown>[]);
+		return rows.map((row) => ({
+			peerKeyId: String(row.peer_key_id),
+			originKeyId: String(row.origin_key_id),
+			courseSyncId: String(row.course_sync_id),
+			docSha256: String(row.doc_sha256),
+			ackedRevision: Number(row.acked_revision),
+			ackedAt: String(row.acked_at),
+		}));
+	}
+
+	upsertLanPeer(input: {
+		peerKeyId: string;
+		displayName: string;
+		certSha256: string;
+		paused?: boolean;
+		revokedAt?: string | null;
+		lastSeenAt?: string | null;
+	}): LanPeerRecord {
+		const peerKeyId = input.peerKeyId.trim();
+		const displayName = input.displayName.trim();
+		const certSha256 = input.certSha256.trim();
+		if (!peerKeyId || !displayName || !certSha256) {
+			throw new Error("peerKeyId, displayName, and certSha256 are required");
+		}
+		const now = nowIso();
+		this.db
+			.prepare(
+				`INSERT INTO lan_peers (
+					peer_key_id, display_name, cert_sha256, paused, revoked_at, last_seen_at, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(peer_key_id) DO UPDATE SET
+					display_name = excluded.display_name,
+					cert_sha256 = excluded.cert_sha256,
+					paused = COALESCE(excluded.paused, lan_peers.paused),
+					revoked_at = excluded.revoked_at,
+					last_seen_at = COALESCE(excluded.last_seen_at, lan_peers.last_seen_at),
+					updated_at = excluded.updated_at`,
+			)
+			.run(
+				peerKeyId,
+				displayName,
+				certSha256,
+				input.paused ? 1 : 0,
+				input.revokedAt ?? null,
+				input.lastSeenAt ?? null,
+				now,
+				now,
+			);
+		return this.getLanPeer(peerKeyId)!;
+	}
+
+	getLanPeer(peerKeyId: string): LanPeerRecord | null {
+		const row = this.db
+			.prepare("SELECT * FROM lan_peers WHERE peer_key_id = ?")
+			.get(peerKeyId.trim()) as Record<string, unknown> | undefined;
+		if (!row) return null;
+		return {
+			peerKeyId: String(row.peer_key_id),
+			displayName: String(row.display_name),
+			certSha256: String(row.cert_sha256),
+			paused: Number(row.paused) === 1,
+			revokedAt: row.revoked_at ? String(row.revoked_at) : null,
+			lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+			createdAt: String(row.created_at),
+			updatedAt: String(row.updated_at),
+		};
+	}
+
+	listLanPeers(opts?: { includeRevoked?: boolean }): LanPeerRecord[] {
+		const rows = opts?.includeRevoked
+			? (this.db.prepare("SELECT * FROM lan_peers ORDER BY updated_at DESC").all() as Record<string, unknown>[])
+			: (this.db
+				.prepare("SELECT * FROM lan_peers WHERE revoked_at IS NULL ORDER BY updated_at DESC")
+				.all() as Record<string, unknown>[]);
+		return rows.map((row) => ({
+			peerKeyId: String(row.peer_key_id),
+			displayName: String(row.display_name),
+			certSha256: String(row.cert_sha256),
+			paused: Number(row.paused) === 1,
+			revokedAt: row.revoked_at ? String(row.revoked_at) : null,
+			lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+			createdAt: String(row.created_at),
+			updatedAt: String(row.updated_at),
+		}));
+	}
+
+	setLanPeerPaused(peerKeyId: string, paused: boolean): LanPeerRecord | null {
+		this.db
+			.prepare("UPDATE lan_peers SET paused = ?, updated_at = ? WHERE peer_key_id = ?")
+			.run(paused ? 1 : 0, nowIso(), peerKeyId.trim());
+		return this.getLanPeer(peerKeyId);
+	}
+
+	revokeLanPeer(peerKeyId: string, revokedAt = nowIso()): LanPeerRecord | null {
+		this.db
+			.prepare("UPDATE lan_peers SET revoked_at = ?, updated_at = ? WHERE peer_key_id = ?")
+			.run(revokedAt, nowIso(), peerKeyId.trim());
+		return this.getLanPeer(peerKeyId);
+	}
+
+	setLanCourseGrant(peerKeyId: string, courseSyncId: string, allowed: boolean): LanCourseGrantRecord {
+		const now = nowIso();
+		this.db
+			.prepare(
+				`INSERT INTO lan_course_grants (peer_key_id, course_sync_id, allowed, updated_at)
+				 VALUES (?, ?, ?, ?)
+				 ON CONFLICT(peer_key_id, course_sync_id) DO UPDATE SET
+					allowed = excluded.allowed,
+					updated_at = excluded.updated_at`,
+			)
+			.run(peerKeyId.trim(), courseSyncId.trim(), allowed ? 1 : 0, now);
+		return {
+			peerKeyId: peerKeyId.trim(),
+			courseSyncId: courseSyncId.trim(),
+			allowed,
+			updatedAt: now,
+		};
+	}
+
+	listLanCourseGrants(peerKeyId?: string): LanCourseGrantRecord[] {
+		const rows = peerKeyId?.trim()
+			? (this.db
+				.prepare("SELECT * FROM lan_course_grants WHERE peer_key_id = ? ORDER BY course_sync_id ASC")
+				.all(peerKeyId.trim()) as Record<string, unknown>[])
+			: (this.db
+				.prepare("SELECT * FROM lan_course_grants ORDER BY peer_key_id ASC, course_sync_id ASC")
+				.all() as Record<string, unknown>[]);
+		return rows.map((row) => ({
+			peerKeyId: String(row.peer_key_id),
+			courseSyncId: String(row.course_sync_id),
+			allowed: Number(row.allowed) === 1,
+			updatedAt: String(row.updated_at),
+		}));
+	}
+
+	isLanCourseAllowed(peerKeyId: string, courseSyncId: string): boolean {
+		const row = this.db
+			.prepare("SELECT allowed FROM lan_course_grants WHERE peer_key_id = ? AND course_sync_id = ?")
+			.get(peerKeyId.trim(), courseSyncId.trim()) as { allowed?: number } | undefined;
+		return row ? Number(row.allowed) === 1 : false;
 	}
 
 	// ─── Workspaces ────────────────────────────────────────────────────────────

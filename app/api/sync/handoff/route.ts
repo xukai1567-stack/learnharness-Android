@@ -4,11 +4,12 @@ import {
 	getHandoffStatus,
 	getLibraryManager,
 	getQdvlStore,
+	getSyncMode,
 	readWebDavSyncSettings,
 	syncHandoffWithWebDav,
+	WebdavBlockedError,
 } from "@/src/server";
 
-export const dynamic = "force-dynamic";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 
@@ -43,7 +44,9 @@ export async function GET(request: Request) {
 		const qdvlStore = getQdvlStore(mgr.rootDir);
 		const settings = readWebDavSyncSettings(mgr.rootDir);
 
-		if (pull && settings.baseUrl) {
+		const syncMode = getSyncMode(mgr.rootDir);
+
+		if (pull && settings.baseUrl && syncMode === "webdav") {
 			const report = await syncHandoffWithWebDav({
 				direction: "pull",
 				qdvlStore,
@@ -92,6 +95,14 @@ export async function POST(request: Request) {
 		const action = body.action ?? "sync";
 
 		if (action === "sync") {
+			const syncMode = getSyncMode(mgr.rootDir);
+			if (syncMode !== "webdav") {
+				const err = new WebdavBlockedError(syncMode, "handoff sync");
+				return NextResponse.json(
+					{ error: err.message, code: err.code, mode: err.mode },
+					{ status: err.statusCode, headers: NO_STORE },
+				);
+			}
 			const direction =
 				body.direction === "push" || body.direction === "pull" || body.direction === "both"
 					? body.direction
@@ -115,7 +126,7 @@ export async function POST(request: Request) {
 			}
 			const saved = qdvlStore.saveReadingPosition(pos);
 			const settings = readWebDavSyncSettings(mgr.rootDir);
-			if (body.backgroundPush !== false && settings.baseUrl) {
+			if (body.backgroundPush !== false && settings.baseUrl && getSyncMode(mgr.rootDir) === "webdav") {
 				void syncHandoffWithWebDav({
 					direction: "push",
 					qdvlStore,

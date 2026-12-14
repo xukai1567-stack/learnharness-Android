@@ -812,3 +812,104 @@ export function scoreAndRankEvidenceCandidates(
 
 	return unique;
 }
+
+export interface GeneralEvidenceQuery {
+	query: string;
+	selectedText?: string;
+	currentPage?: number | null;
+	chapter?: string;
+	terms?: string[];
+	customAliases?: Record<string, string[]>;
+	maxResults?: number;
+}
+
+/**
+ * Decoupled bilingual query group extractor for general Q&A, text selection,
+ * current page, chapter context, and explicit bilingual terms (e.g. 嵴 <-> cristae).
+ */
+export function extractGeneralBilingualQueryGroups(
+	input: GeneralEvidenceQuery,
+): string[][] {
+	const primary = [input.query, input.selectedText].filter(Boolean).join(" ");
+	const contextParts = [input.chapter, ...(input.terms ?? [])].filter(
+		(v): v is string => Boolean(v && v.trim()),
+	);
+	return extractBilingualQueryGroups(
+		primary,
+		contextParts.length > 0 ? contextParts : undefined,
+		input.customAliases,
+	);
+}
+
+/**
+ * Decoupled evidence ranking for general Q&A / companion reading without requiring a questionId.
+ * Applies optional proximity boost for currentPage and chapter context.
+ */
+export function rankGeneralEvidenceCandidates(
+	input: GeneralEvidenceQuery,
+	rawCandidates: QdvlRawEvidenceCandidate[],
+): QdvlEvidenceCandidate[] {
+	const queryGroups = extractGeneralBilingualQueryGroups(input);
+	const ranked = scoreAndRankEvidenceCandidates(queryGroups, rawCandidates);
+
+	const hasPageContext =
+		typeof input.currentPage === "number" && Number.isFinite(input.currentPage);
+	const normalizedChapter = input.chapter ? normalizeText(input.chapter) : "";
+
+	if (!hasPageContext && !normalizedChapter) {
+		return typeof input.maxResults === "number"
+			? ranked.slice(0, Math.max(0, input.maxResults))
+			: ranked;
+	}
+
+	const boosted = ranked.map((cand) => {
+		let bonus = 0;
+		const reasons = [...cand.reasons];
+		if (hasPageContext && cand.pageNo !== null) {
+			const diff = Math.abs(cand.pageNo - (input.currentPage as number));
+			if (diff === 0) {
+				bonus += 0.12;
+				reasons.push("当前页命中");
+			} else if (diff <= 2) {
+				bonus += 0.05;
+				reasons.push("邻近页命中");
+			}
+		}
+		if (normalizedChapter && cand.heading) {
+			const normHeading = normalizeText(cand.heading);
+			if (
+				normHeading.includes(normalizedChapter) ||
+				normalizedChapter.includes(normHeading)
+			) {
+				bonus += 0.08;
+				if (!reasons.some((r) => r.startsWith("章节命中"))) {
+					reasons.push(`章节匹配: ${cand.heading}`);
+				}
+			}
+		}
+		if (bonus === 0) return cand;
+		const score = Math.round(Math.min(1, cand.score + bonus) * 1000) / 1000;
+		const confidence: "high" | "medium" | "low" =
+			cand.pinned || score >= 0.55
+				? "high"
+				: score >= 0.28
+					? "medium"
+					: "low";
+		return { ...cand, score, confidence, reasons };
+	});
+
+	boosted.sort((a, b) => {
+		const aPinned = a.pinned ? 1 : 0;
+		const bPinned = b.pinned ? 1 : 0;
+		if (aPinned !== bPinned) return bPinned - aPinned;
+		if (a.score !== b.score) return b.score - a.score;
+		const aPage = a.pageNo ?? Number.MAX_SAFE_INTEGER;
+		const bPage = b.pageNo ?? Number.MAX_SAFE_INTEGER;
+		if (aPage !== bPage) return aPage - bPage;
+		return a.id.localeCompare(b.id);
+	});
+
+	return typeof input.maxResults === "number"
+		? boosted.slice(0, Math.max(0, input.maxResults))
+		: boosted;
+}

@@ -776,28 +776,53 @@ export function LibraryView() {
 		const scrollRatio =
 			readProgress > 0 ? Math.min(1, Math.max(0, Number((readProgress / 100).toFixed(4)))) : undefined;
 
-		readingSyncTimerRef.current = setTimeout(() => {
+		const positionPayload = {
+			docSha256: activeDoc.sha256,
+			docId: activeDoc.id,
+			docTitle: activeDoc.title,
+			courseId: activeDoc.courseId ?? null,
+			pageNo,
+			chapterIndex: activeChapterIdx,
+			...(typeof scrollRatio === "number" ? { scrollRatio } : {}),
+			...(anchorText ? { anchorText } : {}),
+			updatedAt: new Date().toISOString(),
+		};
+
+		// 翻页立即本地落盘（不依赖 3 秒防抖定时器）
+		try {
+			localStorage.setItem(`lh:reading:${activeDoc.id}`, JSON.stringify(positionPayload));
+		} catch {
+			// Ignore storage quota errors.
+		}
+
+		const flushNetworkSave = (keepalive = false) => {
 			void fetch("/api/sync/handoff", {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
+				keepalive,
 				body: JSON.stringify({
 					action: "save_reading",
-					position: {
-						docSha256: activeDoc.sha256,
-						docId: activeDoc.id,
-						docTitle: activeDoc.title,
-						courseId: activeDoc.courseId ?? null,
-						pageNo,
-						chapterIndex: activeChapterIdx,
-						...(typeof scrollRatio === "number" ? { scrollRatio } : {}),
-						...(anchorText ? { anchorText } : {}),
-						updatedAt: new Date().toISOString(),
-					},
+					position: positionPayload,
 				}),
 			}).catch(() => {});
+		};
+
+		const onPageHide = () => flushNetworkSave(true);
+		const onVisHide = () => {
+			if (document.visibilityState === "hidden") {
+				flushNetworkSave(true);
+			}
+		};
+		window.addEventListener("pagehide", onPageHide);
+		document.addEventListener("visibilitychange", onVisHide);
+
+		readingSyncTimerRef.current = setTimeout(() => {
+			flushNetworkSave(false);
 		}, 3_000);
 
 		return () => {
+			window.removeEventListener("pagehide", onPageHide);
+			document.removeEventListener("visibilitychange", onVisHide);
 			if (readingSyncTimerRef.current) {
 				clearTimeout(readingSyncTimerRef.current);
 			}
@@ -1408,9 +1433,10 @@ export function LibraryView() {
 						variant="outline"
 						onClick={() => router.push(studyHref)}
 						className="h-8 shrink-0 whitespace-nowrap px-2.5 text-xs"
+						title="更多 / 管理：已有题库"
 					>
 						<ImageIcon className="mr-1.5 size-3.5" />
-						按题看图学
+						已有题库
 					</Button>
 
 					{/* Consolidated "+ 导入 ▾" Dropdown */}

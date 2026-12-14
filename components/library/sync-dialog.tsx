@@ -1,9 +1,27 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangleIcon, CheckCircle2Icon, CloudIcon, Loader2Icon, RefreshCwIcon, SmartphoneIcon, UploadIcon, XIcon } from "lucide-react";
+import { AlertTriangleIcon, CheckCircle2Icon, CloudIcon, Loader2Icon, QrCodeIcon, RefreshCwIcon, ScanLineIcon, SmartphoneIcon, UploadIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+
+type SyncModeClient = "off" | "lan_only" | "webdav";
+
+interface LanPeerClient {
+	peerKeyId: string;
+	deviceName: string;
+	fingerprint: string;
+	paused: boolean;
+	revokedAt: string | null;
+}
+
+interface WebdavSwitchPreviewClient {
+	currentMode: SyncModeClient;
+	targetMode: "webdav";
+	pendingOutboxCount: number;
+	readingPositionCount: number;
+	privateLanRecordsNote: string;
+}
 
 interface WebDavSettingsClient {
 	baseUrl: string;
@@ -60,7 +78,95 @@ export function SyncDialog({
 	const [busy, setBusy] = useState<"load" | "test" | "save" | "sync" | "handoff" | "import" | null>(null);
 	const [report, setReport] = useState<SyncReportClient | null>(null);
 	const [handoffStatus, setHandoffStatus] = useState<HandoffStatusClient | null>(null);
+	const [syncMode, setSyncMode] = useState<SyncModeClient>("off");
+	const [lanPeers, setLanPeers] = useState<LanPeerClient[]>([]);
+	const [webdavPreview, setWebdavPreview] = useState<WebdavSwitchPreviewClient | null>(null);
+	const [showQrPanel, setShowQrPanel] = useState(false);
+	const [pairInput, setPairInput] = useState("");
 	const bundleInputRef = useRef<HTMLInputElement>(null);
+
+	const loadLanAndMode = useCallback(async () => {
+		try {
+			const [modeRes, peersRes] = await Promise.all([
+				fetch("/api/sync/mode", { cache: "no-store" }),
+				fetch("/api/lan/peers", { cache: "no-store" }),
+			]);
+			if (modeRes.ok) {
+				const modeData = (await modeRes.json().catch(() => null)) as { mode?: SyncModeClient } | null;
+				if (modeData?.mode) setSyncMode(modeData.mode);
+			}
+			if (peersRes.ok) {
+				const peersData = (await peersRes.json().catch(() => null)) as { peers?: LanPeerClient[] } | null;
+				if (Array.isArray(peersData?.peers)) setLanPeers(peersData.peers);
+			}
+		} catch {
+			// Ignore transient error.
+		}
+	}, []);
+
+	const handleSwitchSyncMode = async (target: SyncModeClient, confirmed = false) => {
+		if (target === "webdav" && !confirmed) {
+			try {
+				const res = await fetch("/api/sync/mode?preview=webdav", { cache: "no-store" });
+				if (res.ok) {
+					const data = (await res.json().catch(() => null)) as WebdavSwitchPreviewClient | null;
+					if (data) {
+						setWebdavPreview(data);
+						return;
+					}
+				}
+			} catch {
+				// Fall through
+			}
+		}
+		try {
+			const res = await fetch("/api/sync/mode", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ mode: target }),
+			});
+			if (!res.ok) throw new Error("切换同步模式失败");
+			setSyncMode(target);
+			setWebdavPreview(null);
+			onSuccess(`已切换为：${target === "off" ? "关闭" : target === "lan_only" ? "仅局域网" : "WebDAV"}`);
+			onChanged();
+		} catch (err) {
+			onError(err instanceof Error ? err.message : String(err));
+		}
+	};
+
+	const handlePeerAction = async (peerKeyId: string, action: "pause" | "resume" | "revoke") => {
+		try {
+			const res = await fetch("/api/lan/peers", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ peerKeyId, action }),
+			});
+			if (!res.ok) throw new Error("设备操作失败");
+			await loadLanAndMode();
+		} catch (err) {
+			onError(err instanceof Error ? err.message : String(err));
+		}
+	};
+
+	const handlePairSubmit = async () => {
+		if (!pairInput.trim()) return;
+		try {
+			const parsed = JSON.parse(pairInput.trim()) as { peerKeyId?: string; deviceName?: string; fingerprint?: string };
+			const res = await fetch("/api/lan/pair", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(parsed),
+			});
+			if (!res.ok) throw new Error("配对失败");
+			setPairInput("");
+			setShowQrPanel(false);
+			await loadLanAndMode();
+			onSuccess("局域网设备配对成功");
+		} catch (err) {
+			onError(err instanceof Error ? err.message : "配对 JSON 格式无效");
+		}
+	};
 
 	const loadHandoffStatus = useCallback(async () => {
 		try {
@@ -97,8 +203,9 @@ export function SyncDialog({
 		if (open) {
 			void loadConfig();
 			void loadHandoffStatus();
+			void loadLanAndMode();
 		}
-	}, [open, loadConfig, loadHandoffStatus]);
+	}, [open, loadConfig, loadHandoffStatus, loadLanAndMode]);
 
 	if (!open) return null;
 
@@ -273,6 +380,150 @@ export function SyncDialog({
 				</div>
 
 				<div className="flex-1 space-y-5 overflow-y-auto p-4 text-xs">
+					<section className="space-y-2.5 rounded-md border border-border p-3">
+						<div className="flex flex-wrap items-center justify-between gap-2">
+							<span className="font-medium text-foreground">0. 同步模式与局域网直连（LAN）</span>
+							<div className="flex items-center gap-1 rounded-md border border-border p-0.5 text-[11px]">
+								{(
+									[
+										{ id: "off", label: "关闭" },
+										{ id: "lan_only", label: "仅局域网" },
+										{ id: "webdav", label: "WebDAV" },
+									] as const
+								).map((opt) => (
+									<button
+										key={opt.id}
+										type="button"
+										onClick={() => void handleSwitchSyncMode(opt.id)}
+										className={`rounded px-2 py-0.5 font-medium transition-colors ${
+											syncMode === opt.id
+												? "bg-primary text-primary-foreground"
+												: "text-muted-foreground hover:text-foreground"
+										}`}
+									>
+										{opt.label}
+									</button>
+								))}
+							</div>
+						</div>
+
+						{webdavPreview && (
+							<div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px]">
+								<div className="font-medium text-amber-700 dark:text-amber-300">
+									确认切换回 WebDAV？待同步范围：
+								</div>
+								<div className="text-muted-foreground">
+									待上传事件 {webdavPreview.pendingOutboxCount} 条 · 阅读进度{" "}
+									{webdavPreview.readingPositionCount} 条。{webdavPreview.privateLanRecordsNote}
+								</div>
+								<div className="flex items-center gap-2">
+									<Button
+										type="button"
+										size="sm"
+										className="h-7 text-[11px]"
+										onClick={() => void handleSwitchSyncMode("webdav", true)}
+									>
+										确认切换至 WebDAV
+									</Button>
+									<Button
+										type="button"
+										size="sm"
+										variant="outline"
+										className="h-7 text-[11px]"
+										onClick={() => setWebdavPreview(null)}
+									>
+										取消
+									</Button>
+								</div>
+							</div>
+						)}
+
+						<div className="flex flex-wrap items-center gap-2">
+							<Button
+								type="button"
+								size="sm"
+								variant="outline"
+								className="h-7 text-[11px]"
+								onClick={() => setShowQrPanel((v) => !v)}
+							>
+								<QrCodeIcon className="mr-1 size-3.5" />
+								局域网配对二维码 / 扫码
+							</Button>
+							<Button
+								type="button"
+								size="sm"
+								variant="outline"
+								className="h-7 text-[11px]"
+								onClick={() => setShowQrPanel(true)}
+							>
+								<ScanLineIcon className="mr-1 size-3.5" />
+								扫码配对
+							</Button>
+						</div>
+
+						{showQrPanel && (
+							<div className="space-y-2 rounded-md border border-border bg-muted/30 p-2.5 text-[11px]">
+								<div className="text-muted-foreground">
+									粘贴对方设备的配对二维码 JSON（含 peerKeyId、deviceName、fingerprint）：
+								</div>
+								<div className="flex items-center gap-2">
+									<Input
+										value={pairInput}
+										onChange={(e) => setPairInput(e.target.value)}
+										placeholder='{"peerKeyId":"...","deviceName":"Phone","fingerprint":"..."}'
+										className="h-7 text-[11px]"
+									/>
+									<Button type="button" size="sm" className="h-7 text-[11px]" onClick={() => void handlePairSubmit()}>
+										配对
+									</Button>
+								</div>
+							</div>
+						)}
+
+						{lanPeers.length > 0 && (
+							<div className="space-y-1.5">
+								<div className="text-[11px] font-medium text-muted-foreground">已配对设备</div>
+								{lanPeers.map((peer) => (
+									<div
+										key={peer.peerKeyId}
+										className="flex items-center justify-between gap-2 rounded border border-border px-2 py-1 text-[11px]"
+									>
+										<div className="min-w-0 truncate">
+											<span className="font-medium text-foreground">{peer.deviceName}</span>
+											<span className="ml-1.5 text-muted-foreground">
+												({peer.revokedAt ? "已撤销" : peer.paused ? "已暂停" : "已连接"})
+											</span>
+										</div>
+										{!peer.revokedAt && (
+											<div className="flex shrink-0 items-center gap-1">
+												<Button
+													type="button"
+													size="sm"
+													variant="outline"
+													className="h-6 px-2 text-[10px]"
+													onClick={() =>
+														void handlePeerAction(peer.peerKeyId, peer.paused ? "resume" : "pause")
+													}
+												>
+													{peer.paused ? "恢复" : "暂停"}
+												</Button>
+												<Button
+													type="button"
+													size="sm"
+													variant="outline"
+													className="h-6 px-2 text-[10px] text-destructive"
+													onClick={() => void handlePeerAction(peer.peerKeyId, "revoke")}
+												>
+													撤销
+												</Button>
+											</div>
+										)}
+									</div>
+								))}
+							</div>
+						)}
+					</section>
+
 					<section className="space-y-2 rounded-md border border-border p-3">
 						<div className="font-medium text-foreground">1. 离线迁移包（.lhdoc.zip）</div>
 						<p className="text-[11px] text-muted-foreground">

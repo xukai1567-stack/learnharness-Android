@@ -12,7 +12,10 @@
  */
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { LIBRARY_DIR } from "../../../config.ts";
+import { assertWebdavAllowed } from "./sync-mode.ts";
 import type {
 	QdvlCheckpoint,
 	QdvlHandoffSuggestion,
@@ -473,9 +476,103 @@ function collectLocalBanksAndCheckpoints(qdvlStore: QdvlStore): {
 
 // ─── Main Sync Entrypoint ────────────────────────────────────────────────────
 
+export interface RemoteReadingPositionMappingInput {
+	docSha256: string;
+	docTitle: string;
+	courseId?: string | null;
+	courseSyncId?: string | null;
+	courseName?: string | null;
+}
+
+export interface LocalDocCandidate {
+	docId: string;
+	docSha256: string;
+	docTitle: string;
+	courseId: string;
+	courseSyncId?: string | null;
+	courseName?: string | null;
+}
+
+export interface RemoteReadingPositionMappingResult {
+	status: "mapped" | "needsCourseMapping" | "unmatched";
+	localDocId?: string;
+	localCourseId?: string;
+	courseSyncId?: string;
+	candidates?: Array<{ courseId: string; courseName: string; docId: string }>;
+}
+
+/**
+ * Resolve a remote reading position to a local docId without ever writing
+ * the peer's docId directly into the local database.
+ */
+export function resolveRemoteReadingPositionMapping(
+	remote: RemoteReadingPositionMappingInput,
+	localDocs: LocalDocCandidate[],
+): RemoteReadingPositionMappingResult {
+	const sha = remote.docSha256.trim().toLowerCase();
+	const courseSyncId = remote.courseSyncId?.trim() || "";
+	const shaMatches = localDocs.filter((d) => d.docSha256.trim().toLowerCase() === sha);
+	if (shaMatches.length === 0) {
+		return { status: "unmatched" };
+	}
+
+	if (courseSyncId) {
+		const exactCourse = shaMatches.find((d) => (d.courseSyncId?.trim() || "") === courseSyncId);
+		if (exactCourse) {
+			return {
+				status: "mapped",
+				localDocId: exactCourse.docId,
+				localCourseId: exactCourse.courseId,
+				courseSyncId,
+			};
+		}
+		if (remote.courseName?.trim()) {
+			const sameName = shaMatches.filter(
+				(d) => (d.courseName?.trim() || "") === remote.courseName!.trim(),
+			);
+			if (sameName.length > 0) {
+				return {
+					status: "needsCourseMapping",
+					courseSyncId,
+					candidates: sameName.map((d) => ({
+						courseId: d.courseId,
+						courseName: d.courseName?.trim() || d.courseId,
+						docId: d.docId,
+					})),
+				};
+			}
+		}
+	}
+
+	// Legacy SHA-only link resolution when no courseSyncId conflict exists
+	if (shaMatches.length === 1) {
+		const only = shaMatches[0]!;
+		return {
+			status: "mapped",
+			localDocId: only.docId,
+			localCourseId: only.courseId,
+			...(only.courseSyncId ? { courseSyncId: only.courseSyncId } : {}),
+		};
+	}
+
+	return {
+		status: "needsCourseMapping",
+		...(courseSyncId ? { courseSyncId } : {}),
+		candidates: shaMatches.map((d) => ({
+			courseId: d.courseId,
+			courseName: d.courseName?.trim() || d.courseId,
+			docId: d.docId,
+		})),
+	};
+}
+
 export async function syncHandoffWithWebDav(opts: HandoffSyncOptions = {}): Promise<HandoffSyncReport> {
 	const direction = opts.direction ?? "both";
 	const rootDir = opts.rootDir ?? LIBRARY_DIR;
+	const hasExplicitModeFile = fs.existsSync(path.join(rootDir, "sync-mode.json"));
+	if (hasExplicitModeFile || !opts.settingsOverride?.baseUrl) {
+		assertWebdavAllowed(rootDir, "syncHandoffWithWebDav");
+	}
 	const qdvlStore = opts.qdvlStore ?? getQdvlStore(rootDir);
 	const fetchImpl = opts.fetchImpl ?? fetch;
 	const passphrase = opts.encryptionPassphrase?.trim() || undefined;
@@ -556,12 +653,13 @@ export async function syncHandoffWithWebDav(opts: HandoffSyncOptions = {}): Prom
 
 			// Ensure WebDAV directories exist for push
 			try {
-				await ensureWebDavDir(baseUrl, `${remotePath}/${HANDOFF_ROOT_REL}/banks`, headers, fetchImpl);
+				await ensureWebDavDir(baseUrl, `${remotePath}/${HANDOFF_ROOT_REL}/banks`, headers, fetchImpl, rootDir);
 				await ensureWebDavDir(
 					baseUrl,
 					`${remotePath}/${HANDOFF_ROOT_REL}/devices/${safeDevId}/events`,
 					headers,
 					fetchImpl,
+					rootDir,
 				);
 			} catch (err) {
 				pushFailed = true;

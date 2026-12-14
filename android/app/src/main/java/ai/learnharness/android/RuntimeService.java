@@ -765,6 +765,8 @@ public class RuntimeService extends Service {
             env.put("LD_LIBRARY_PATH", nativeDir);
             env.put("LH_NATIVE_DIR", nativeDir);
             env.put("LH_ANDROID_TOKEN", token);
+            String lanToken = java.util.UUID.randomUUID().toString().replace("-", "");
+            env.put("LH_LAN_INTERNAL_TOKEN", lanToken);
             env.put("LH_ANDROID_DEMO_SOCKET", demoSocket);
             env.put("HOSTNAME", "127.0.0.1");
             env.put("PORT", Integer.toString(port));
@@ -780,6 +782,7 @@ public class RuntimeService extends Service {
                 if (stopping) return;
                 process = builder.start();
             }
+            startLanSyncService(port, lanToken);
             Log.i(TAG, "Spawned local Node server on port " + port);
             long deadline = System.currentTimeMillis() + 90000;
             while (!stopping && process.isAlive() && System.currentTimeMillis() < deadline) {
@@ -891,7 +894,30 @@ public class RuntimeService extends Service {
             }, "learnharness-stop").start();
         }
         try { if (demos != null) demos.close(); } catch (IOException ignored) { }
+        stopLanSyncService();
         token = null;
         super.onDestroy();
+    }
+
+    private ai.learnharness.android.lan.LanSyncService lanSyncService;
+
+    public synchronized ai.learnharness.android.lan.LanSyncService getLanSyncService() {
+        return lanSyncService;
+    }
+
+    private synchronized void startLanSyncService(int nodePort, String lanToken) {
+        stopLanSyncService();
+        try {
+            lanSyncService = new ai.learnharness.android.lan.LanSyncService(this, nodePort, lanToken);
+            lanSyncService.start(0);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private synchronized void stopLanSyncService() {
+        if (lanSyncService != null) {
+            lanSyncService.stop();
+            lanSyncService = null;
+        }
     }
 }

@@ -8,8 +8,8 @@ android {
         applicationId 'ai.learnharness.android'
         minSdk 33
         targetSdk 36
-        versionCode 25
-        versionName '0.8.0-android.24'
+        versionCode 26
+        versionName '0.8.0-android.25'
         ndk { abiFilters 'arm64-v8a' }
     }
     signingConfigs {
@@ -35,4 +35,7 @@ android {
     androidResources { noCompress += 'zip' }
 }
 
-dependencies { testImplementation 'junit:junit:4.13.2' }
+dependencies {
+    implementation 'com.google.zxing:core:3.5.3'
+    testImplementation 'junit:junit:4.13.2'
+}

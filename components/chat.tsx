@@ -30,6 +30,7 @@ import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ai-e
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { BrailleSpinner } from "@/components/braille-spinner";
 import { ToolPartRenderer } from "@/components/plugin-renderers";
+import { EvidenceCard, type VisualEvidenceSnapshotItem } from "@/components/visual/evidence-card";
 import { Separator } from "@/components/ui/separator";
 import { AnsweredCard } from "@/components/answered-card";
 import { MalformedQuestion } from "@/components/malformed-question";
@@ -2005,6 +2006,9 @@ export function Chat({
 												}
 											})}
 										</MessageContent>
+										{m.role === "assistant" && (
+											<ChatVisualEvidenceSlot chatId={chatId} messageId={m.id} />
+										)}
 										{m.role === "assistant" && renderSideEntry(sideEntries.get(m.id)?.get(m.parts.length))}
 									</Message>
 									)}
@@ -2142,7 +2146,8 @@ export function Chat({
 						)
 					}
 					composer={
-						<ChatSessionComposer
+						<>
+							<ChatSessionComposer
 							// Stop aborts ANY in-flight turn (stream-reattach wave): the
 							// square renders while a reattached/wake turn runs too — the
 							// abort channel kills it server-side; stop() alone would
@@ -2165,6 +2170,8 @@ export function Chat({
 							onNext={sendNext}
 							placeholder={nextReady ? "Ask anything, or press Enter for the next one." : undefined}
 						/>
+						<ChatVisualScopeBar chatId={chatId} />
+						</>
 					}
 					onSubmitAnswer={(output) => {
 						if (!pending) return;
@@ -3088,4 +3095,84 @@ export function DockOverlay({
 			</div>
 		</div>
 	);
+}
+
+type ChatVisualScopeMode = "off" | "course" | "doc";
+
+function readChatVisualScope(chatId: string): ChatVisualScopeMode {
+	if (typeof window === "undefined") return "off";
+	const raw = window.localStorage.getItem(`lh:visual-scope:${chatId}`);
+	return raw === "course" || raw === "doc" ? raw : "off";
+}
+
+function ChatVisualScopeBar({ chatId }: { chatId: string }) {
+	const [mode, setMode] = useState<ChatVisualScopeMode>(() => readChatVisualScope(chatId));
+
+	const updateMode = (next: ChatVisualScopeMode) => {
+		setMode(next);
+		if (typeof window !== "undefined") {
+			window.localStorage.setItem(`lh:visual-scope:${chatId}`, next);
+		}
+	};
+
+	return (
+		<div
+			data-lhzh-skip="true"
+			className="mt-1.5 flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground"
+		>
+			<span>引用教材原图:</span>
+			{(["off", "course", "doc"] as const).map((opt) => (
+				<button
+					key={opt}
+					type="button"
+					onClick={() => updateMode(opt)}
+					className={cn(
+						"rounded px-1.5 py-0.5 transition-colors",
+						mode === opt
+							? "bg-primary/15 font-medium text-primary"
+							: "hover:bg-muted",
+					)}
+				>
+					{opt === "off" ? "关闭" : opt === "course" ? "课程" : "单本教材"}
+				</button>
+			))}
+		</div>
+	);
+}
+
+function ChatVisualEvidenceSlot({
+	chatId,
+	messageId,
+}: {
+	chatId: string;
+	messageId: string;
+}) {
+	const [items, setItems] = useState<VisualEvidenceSnapshotItem[]>(() => {
+		if (typeof window === "undefined") return [];
+		try {
+			const raw = window.localStorage.getItem(`lh:visual-snapshots:${chatId}`);
+			if (!raw) return [];
+			const parsed = JSON.parse(raw) as Record<string, VisualEvidenceSnapshotItem[]>;
+			return Array.isArray(parsed[messageId]) ? parsed[messageId] : [];
+		} catch {
+			return [];
+		}
+	});
+
+	useEffect(() => {
+		if (typeof window === "undefined") return;
+		try {
+			const raw = window.localStorage.getItem(`lh:visual-snapshots:${chatId}`);
+			if (!raw) return;
+			const parsed = JSON.parse(raw) as Record<string, VisualEvidenceSnapshotItem[]>;
+			if (Array.isArray(parsed[messageId])) {
+				setItems(parsed[messageId]);
+			}
+		} catch {
+			// ignore malformed storage
+		}
+	}, [chatId, messageId]);
+
+	if (items.length === 0) return null;
+	return <EvidenceCard items={items} />;
 }

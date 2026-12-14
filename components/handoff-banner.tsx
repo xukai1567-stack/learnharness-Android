@@ -32,6 +32,11 @@ export interface HandoffBannerProps {
 	compact?: boolean;
 	courseId?: string;
 	hasUnsavedDraft?: boolean;
+	isReading?: boolean;
+	isOffline?: boolean;
+	isCampusHotspotIsolated?: boolean;
+	isMissingDoc?: boolean;
+	onReceiveMissingDoc?: (suggestion: HandoffSuggestion) => void;
 	className?: string;
 }
 
@@ -81,6 +86,11 @@ export function HandoffBanner({
 	compact = false,
 	courseId,
 	hasUnsavedDraft = false,
+	isReading = false,
+	isOffline = false,
+	isCampusHotspotIsolated = false,
+	isMissingDoc = false,
+	onReceiveMissingDoc,
 	className,
 }: HandoffBannerProps) {
 	const router = useRouter();
@@ -190,9 +200,18 @@ export function HandoffBanner({
 		[router],
 	);
 
-	if (!activeSuggestion && pendingOutboxCount <= 0) {
+	// 当前正在阅读时不抢焦点
+	if (isReading && !compact) {
 		return null;
 	}
+
+	if (!activeSuggestion && pendingOutboxCount <= 0 && !isOffline && !isCampusHotspotIsolated) {
+		return null;
+	}
+
+	const handoffHeadline = activeSuggestion
+		? `继续手机上的《${activeSuggestion.title}》`
+		: null;
 
 	if (compact) {
 		if (activeSuggestion) {
@@ -305,6 +324,33 @@ export function HandoffBanner({
 							)}
 						</div>
 						<div className="min-w-0 flex-1">
+							{handoffHeadline && (
+								<div className="truncate font-medium text-foreground">{handoffHeadline}</div>
+							)}
+							{isOffline && (
+								<div className="text-[11px] text-amber-600 dark:text-amber-400">
+									已保存在本机，等待另一台设备上线
+								</div>
+							)}
+							{isCampusHotspotIsolated && (
+								<div className="text-[11px] text-amber-600 dark:text-amber-400">
+									校园网可能隔离设备间直连，可开启手机热点后重试
+								</div>
+							)}
+							{isMissingDoc && activeSuggestion && (
+								<div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
+									<span>本地缺少该书籍</span>
+									{onReceiveMissingDoc && (
+										<button
+											type="button"
+											onClick={() => onReceiveMissingDoc(activeSuggestion)}
+											className="rounded-full bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90"
+										>
+											一键接收
+										</button>
+									)}
+								</div>
+							)}
 							<div className="flex flex-wrap items-center gap-1.5">
 								<span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
 									<SmartphoneIcon className="size-3 shrink-0" />

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { LIBRARY_DIR, PATHS } from "../../../config.ts";
+import { assertWebdavAllowed } from "./sync-mode.ts";
 import { parseExamsFile, type DocumentParseStatus, type ExamRecord, type LibraryCourse } from "../../core/index.ts";
 import { readWebDavAuth, writeWebDavAuth, type WebDavAuth } from "../../store/auth.ts";
 export { readWebDavAuth, writeWebDavAuth };
@@ -375,7 +376,11 @@ export async function ensureWebDavDir(
 	remotePath: string,
 	headers: Record<string, string>,
 	fetchImpl: typeof fetch = fetch,
+	rootDir = LIBRARY_DIR,
 ): Promise<void> {
+	if (fs.existsSync(path.join(rootDir, "sync-mode.json")) || rootDir === LIBRARY_DIR) {
+		assertWebdavAllowed(rootDir, "ensureWebDavDir");
+	}
 	const segments = remotePath.split("/").filter(Boolean);
 	let acc = "";
 	for (const seg of segments) {
@@ -394,7 +399,12 @@ export async function testWebDavConnection(opts: {
 	username: string;
 	password: string;
 	fetchImpl?: typeof fetch;
+	rootDir?: string;
 }): Promise<{ ok: boolean; message: string }> {
+	const rootDir = opts.rootDir ?? LIBRARY_DIR;
+	if (fs.existsSync(path.join(rootDir, "sync-mode.json")) || !opts.baseUrl?.trim()) {
+		assertWebdavAllowed(rootDir, "testWebDavConnection");
+	}
 	const baseUrl = normalizeWebDavBaseUrl(opts.baseUrl);
 	if (!baseUrl) throw new Error("请填写 WebDAV 服务器地址");
 	const remotePath = sanitizeWebDavRemotePath(opts.remotePath);
@@ -653,6 +663,9 @@ export async function syncLibraryWithWebDav(
 		dataDir?: string;
 	},
 ): Promise<WebDavSyncReport> {
+	if (fs.existsSync(path.join(mgr.rootDir, "sync-mode.json")) || !opts?.settingsOverride?.baseUrl) {
+		assertWebdavAllowed(mgr.rootDir, "syncLibraryWithWebDav");
+	}
 	const dataDir = opts?.dataDir ?? PATHS.data;
 	const saved = readWebDavSyncSettings(mgr.rootDir);
 	const settings: WebDavSyncSettings = { ...saved, ...opts?.settingsOverride };
@@ -676,8 +689,8 @@ export async function syncLibraryWithWebDav(
 	const warnings: string[] = [];
 
 	if (canPush) {
-		await ensureWebDavDir(baseUrl, remotePath, headers, fetchImpl);
-		await ensureWebDavDir(baseUrl, `${remotePath}/bundles`, headers, fetchImpl);
+		await ensureWebDavDir(baseUrl, remotePath, headers, fetchImpl, mgr.rootDir);
+		await ensureWebDavDir(baseUrl, `${remotePath}/bundles`, headers, fetchImpl, mgr.rootDir);
 		try {
 			await fetchImpl(joinWebDavUrl(baseUrl, remotePath, "meta"), { method: "MKCOL", headers });
 		} catch {

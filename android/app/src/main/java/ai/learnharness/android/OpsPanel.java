@@ -647,17 +647,29 @@ final class OpsPanel {
                     String tag = json.optString("tag_name", "");
                     String htmlUrl = json.optString("html_url", RELEASES_PAGE);
                     String apkUrl = "";
+                    String arm64Fallback = "";
                     org.json.JSONArray assets = json.optJSONArray("assets");
                     if (assets != null) {
                         for (int i = 0; i < assets.length(); i++) {
                             JSONObject a = assets.optJSONObject(i);
                             if (a == null) continue;
                             String name = a.optString("name", "");
-                            if (name.endsWith(".apk")) {
-                                apkUrl = a.optString("browser_download_url", "");
+                            String lower = name.toLowerCase(java.util.Locale.ROOT);
+                            if (!lower.endsWith(".apk")) continue;
+                            boolean isArm64 = lower.contains("arm64-v8a") || lower.contains("arm64");
+                            if (!isArm64) continue;
+                            String urlCandidate = a.optString("browser_download_url", "");
+                            if (!tag.isEmpty() && name.contains(tag)) {
+                                apkUrl = urlCandidate;
                                 break;
                             }
+                            if (arm64Fallback.isEmpty()) {
+                                arm64Fallback = urlCandidate;
+                            }
                         }
+                    }
+                    if (apkUrl.isEmpty()) {
+                        apkUrl = arm64Fallback;
                     }
                     if (apkUrl.isEmpty() && !tag.isEmpty()) {
                         apkUrl = RELEASES_PAGE + "/download/" + tag + "/LearnHarness-" + tag + "-arm64-release.apk";
