@@ -4,8 +4,20 @@ const http = require('node:http');
 const { timingSafeEqual } = require('node:crypto');
 
 // The capability lives only for this service run; other apps cannot use the local API.
-function authorized(request, port, token) {
+function authorized(request, port, token, lanToken = process.env.LH_LAN_INTERNAL_TOKEN) {
     if (!token || token.length !== 64 || request.headers.host !== `127.0.0.1:${port}`) return false;
+    const reqUrl = String(request.url || '');
+    if (lanToken && reqUrl.startsWith('/api/lan/internal/') && !reqUrl.includes('..')) {
+        const authHeader = String(request.headers.authorization || '');
+        const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const xToken = String(request.headers['x-lh-internal-token'] || '').trim();
+        const candidate = bearer || xToken;
+        const actualLan = Buffer.from(candidate);
+        const expectedLan = Buffer.from(lanToken);
+        if (actualLan.length === expectedLan.length && timingSafeEqual(actualLan, expectedLan)) {
+            return true;
+        }
+    }
     const origin = request.headers.origin;
     if (origin && origin !== `http://127.0.0.1:${port}`) return false;
     const cookie = (request.headers.cookie || '').split(';').map(x => x.trim()).find(x => x.startsWith('lh_android='));

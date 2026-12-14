@@ -85,6 +85,22 @@ export async function POST(req: NextRequest) {
 			}
 		}
 
+		if (syncedPeers === 0 && errors.length > 0) {
+			return NextResponse.json(
+				{
+					ok: false,
+					syncedPeers: 0,
+					appliedPositions: 0,
+					appliedExams: 0,
+					appliedQdvlEvents: 0,
+					missingBooks: allMissingBooks,
+					errors,
+					error: errors.join("；"),
+				},
+				{ status: 502 },
+			);
+		}
+
 		return NextResponse.json({
 			ok: errors.length === 0 || syncedPeers > 0,
 			syncedPeers,

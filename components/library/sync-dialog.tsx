@@ -174,6 +174,19 @@ export function SyncDialog({
 			setLocalAddress(data.localAddress ?? null);
 			if (Array.isArray(data.peers)) {
 				setLanPeers(data.peers);
+				setPeerStatuses((prev) => {
+					const next = { ...prev };
+					for (const p of data.peers!) {
+						if (typeof p.online === "boolean") {
+							next[p.peerKeyId] = {
+								online: p.online,
+								latencyMs: p.rttMs ?? p.latencyMs ?? null,
+								error: p.online ? undefined : (p.diagnostic ?? undefined),
+							};
+						}
+					}
+					return next;
+				});
 			}
 		} catch {
 			// Ignore transient error.
@@ -209,7 +222,7 @@ export function SyncDialog({
 		}
 	};
 
-	const triggerSyncWithPeer = async (peer: LanPeerClient, silent = false) => {
+	const triggerSyncWithPeer = async (peer: LanPeerClient, silent = false): Promise<boolean> => {
 		const peerName = peer.deviceName || peer.displayName || peer.peerKeyId;
 		setSyncingPeerId(peer.peerKeyId);
 		if (!silent) setDiagnosticError(null);
@@ -229,14 +242,16 @@ export function SyncDialog({
 			const data = (await res.json().catch(() => ({}))) as {
 				ok?: boolean;
 				error?: string;
+				errors?: string[];
 				appliedPositions?: number;
 				appliedExams?: number;
 				appliedQdvlEvents?: number;
 				missingBooks?: Array<{ docId: string; title?: string; totalBytes?: number; missingBytes?: number }>;
 			};
 
-			if (!res.ok) {
-				const errMsg = data.error || `与 ${peerName} 同步失败（设备离线或不可达）`;
+			const hasErrors = Array.isArray(data.errors) && data.errors.length > 0;
+			if (!res.ok || data.ok === false || hasErrors) {
+				const errMsg = data.error || (hasErrors ? data.errors!.join("；") : `与 ${peerName} 同步失败（设备离线或不可达）`);
 				setPeerStatuses((prev) => ({
 					...prev,
 					[peer.peerKeyId]: {
@@ -249,7 +264,7 @@ export function SyncDialog({
 				if (!silent) {
 					onError(errMsg);
 				}
-				return;
+				return false;
 			}
 
 			setPeerStatuses((prev) => ({
@@ -279,6 +294,7 @@ export function SyncDialog({
 					`已与 ${peerName} 完成双向同步（进度 ${data.appliedPositions ?? 0}，考试 ${data.appliedExams ?? 0}）`,
 				);
 			}
+			return true;
 		} catch (err) {
 			const errMsg = err instanceof Error ? err.message : "网络连接失败";
 			setPeerStatuses((prev) => ({
@@ -293,6 +309,7 @@ export function SyncDialog({
 			if (!silent) {
 				onError(errMsg);
 			}
+			return false;
 		} finally {
 			setSyncingPeerId(null);
 		}
@@ -306,10 +323,17 @@ export function SyncDialog({
 		}
 		setBusy("sync");
 		try {
+			let successCount = 0;
 			for (const peer of targets) {
-				await triggerSyncWithPeer(peer, true);
+				if (await triggerSyncWithPeer(peer, true)) {
+					successCount++;
+				}
 			}
-			onSuccess(`已完成 ${targets.length} 台设备的局域网双向同步`);
+			if (successCount === 0) {
+				onError("全部设备同步失败，请确认对方 App 在前台且处于同一 Wi-Fi/热点");
+			} else {
+				onSuccess(`已完成 ${successCount}/${targets.length} 台设备的局域网双向同步`);
+			}
 		} finally {
 			setBusy(null);
 		}
