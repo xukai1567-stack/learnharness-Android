@@ -3,7 +3,7 @@ import path from "node:path";
 import { LIBRARY_DIR } from "../../../config.ts";
 import type { QdvlStore } from "../../store/qdvl.ts";
 
-export type SyncMode = "off" | "lan_only" | "webdav";
+export type SyncMode = "off" | "lan_only";
 
 export interface SyncModeState {
 	mode: SyncMode;
@@ -34,18 +34,7 @@ const SYNC_MODE_FILENAME = "sync-mode.json";
 const WEBDAV_SETTINGS_FILENAME = "webdav-settings.json";
 
 function isValidSyncMode(value: unknown): value is SyncMode {
-	return value === "off" || value === "lan_only" || value === "webdav";
-}
-
-function hasExistingWebdavConfig(rootDir: string): boolean {
-	const webdavFile = path.join(rootDir, WEBDAV_SETTINGS_FILENAME);
-	try {
-		if (!fs.existsSync(webdavFile)) return false;
-		const raw = JSON.parse(fs.readFileSync(webdavFile, "utf8")) as Record<string, unknown>;
-		return typeof raw.baseUrl === "string" && raw.baseUrl.trim().length > 0;
-	} catch {
-		return false;
-	}
+	return value === "off" || value === "lan_only";
 }
 
 export function getSyncMode(rootDir = LIBRARY_DIR): SyncMode {
@@ -56,11 +45,14 @@ export function getSyncMode(rootDir = LIBRARY_DIR): SyncMode {
 			if (isValidSyncMode(raw.mode)) {
 				return raw.mode;
 			}
+			if (raw.mode === "webdav") {
+				return "lan_only";
+			}
 		}
 	} catch {
-		// Fall through to legacy detection
+		// Fall through
 	}
-	return hasExistingWebdavConfig(rootDir) ? "webdav" : "off";
+	return "off";
 }
 
 export function setSyncMode(mode: SyncMode, rootDir = LIBRARY_DIR): SyncMode {
@@ -79,9 +71,7 @@ export function setSyncMode(mode: SyncMode, rootDir = LIBRARY_DIR): SyncMode {
 
 export function assertWebdavAllowed(rootDir = LIBRARY_DIR, operation = "WebDAV request"): void {
 	const mode = getSyncMode(rootDir);
-	if (mode !== "webdav") {
-		throw new WebdavBlockedError(mode, operation);
-	}
+	throw new WebdavBlockedError(mode, operation);
 }
 
 export function getWebdavSwitchPreview(opts?: {

@@ -6,7 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { MenuShell } from "@/components/menu-shell";
 import { DeleteFolderDialog, DeleteSessionDialog, folderDeleteCopy, type DeleteDialogCopy } from "@/components/delete-session-dialog";
 import type { ChatDeleteMode, ThemeMode } from "@/src/core";
-import { BookOpenIcon, CalendarDaysIcon, DumbbellIcon, FolderPlusIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
+import { BookOpenIcon, CalendarDaysIcon, ChevronRightIcon, DumbbellIcon, FolderPlusIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
 import { ActivitySection } from "@/components/activity-dock";
 import { CoverageMenuBlock } from "@/components/extraction-coverage";
 import { LhMark } from "@/components/lh-mark";
@@ -370,7 +370,7 @@ export function SessionRow({
 			data-testid={kbdSelected ? "session-row-kbd" : "session-row"}
 			data-session-id={chat.id}
 			className={cn(
-				"relative flex w-full items-center gap-2 pr-3 text-left hover:bg-accent",
+				"lh-notion-row group relative flex w-full items-center gap-2 pr-2.5 text-left",
 				compact ? SIDEBAR_COMPACT_ROW : "py-2",
 				active && "bg-accent",
 				kbdSelected && !active && "bg-accent/60 ring-1 ring-inset ring-border",
@@ -385,8 +385,14 @@ export function SessionRow({
 			{/* The dumbbell rides the FAR RIGHT (owner round 6, 2026-10-05) —
 			    was left of the name; right-aligned keeps the titles flush with
 			    the teaching rows and reads cleaner. */}
-			{(chat.kind ?? "teach") === "practice" && (
-				<DumbbellIcon className="size-3.5 shrink-0 text-muted-foreground/70" aria-label="Practice session" />
+			{(chat.kind ?? "teach") === "practice" ? (
+				<DumbbellIcon strokeWidth={1.5} className="size-3.5 shrink-0 text-muted-foreground/70" aria-label="Practice session" />
+			) : (
+				<ChevronRightIcon
+					strokeWidth={1.5}
+					aria-hidden="true"
+					className="size-3.5 shrink-0 text-muted-foreground/50 opacity-0 transition-opacity group-hover:opacity-100"
+				/>
 			)}
 		</button>
 	);
@@ -920,9 +926,9 @@ function SessionsSidebar() {
 						data-testid="new-session"
 						title="Teaching"
 						onClick={() => void newSession()}
-						className="flex min-w-0 w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs uppercase tracking-wider text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+						className="lh-notion-row min-w-0 w-full text-xs uppercase tracking-wider text-muted-foreground hover:text-foreground"
 					>
-						<PlusIcon className="size-3 shrink-0" />
+						<PlusIcon strokeWidth={1.5} className="size-3.5 shrink-0" />
 						<span className="min-w-0 truncate">Teaching</span>
 						<span className="sr-only">create a new teaching session</span>
 					</button>
@@ -931,9 +937,9 @@ function SessionsSidebar() {
 						data-testid="new-session-practice"
 						title="Practice"
 						onClick={() => router.push("/chat/new?mode=practice")}
-						className="flex min-w-0 w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs uppercase tracking-wider text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+						className="lh-notion-row min-w-0 w-full text-xs uppercase tracking-wider text-muted-foreground hover:text-foreground"
 					>
-						<DumbbellIcon className="size-3 shrink-0" />
+						<DumbbellIcon strokeWidth={1.5} className="size-3.5 shrink-0" />
 						<span className="min-w-0 truncate">Practice</span>
 						<span className="sr-only">create a new practice session</span>
 					</button>
@@ -943,11 +949,11 @@ function SessionsSidebar() {
 						title="Course Library"
 						onClick={() => router.push("/library")}
 						className={cn(
-							"flex min-w-0 w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs uppercase tracking-wider transition-colors hover:bg-accent hover:text-foreground",
+							"lh-notion-row min-w-0 w-full text-xs uppercase tracking-wider hover:text-foreground",
 							pathname === "/library" ? "bg-accent text-foreground font-medium" : "text-muted-foreground",
 						)}
 					>
-						<BookOpenIcon className="size-3 shrink-0" />
+						<BookOpenIcon strokeWidth={1.5} className="size-3.5 shrink-0" />
 						<span className="min-w-0 truncate">Library</span>
 						<span className="sr-only">open course library</span>
 					</button>
@@ -957,11 +963,11 @@ function SessionsSidebar() {
 						title="Exams"
 						onClick={() => router.push("/exams")}
 						className={cn(
-							"flex min-w-0 w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs uppercase tracking-wider transition-colors hover:bg-accent hover:text-foreground",
+							"lh-notion-row min-w-0 w-full text-xs uppercase tracking-wider hover:text-foreground",
 							pathname === "/exams" ? "bg-accent text-foreground font-medium" : "text-muted-foreground",
 						)}
 					>
-						<CalendarDaysIcon className="size-3 shrink-0" />
+						<CalendarDaysIcon strokeWidth={1.5} className="size-3.5 shrink-0" />
 						<span className="min-w-0 truncate">Exams</span>
 						<span className="sr-only">open exam calendar</span>
 					</button>
@@ -1037,7 +1043,7 @@ function SessionsSidebar() {
 								onClick={() => setCreatingFolder({ parentId: null })}
 								className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 							>
-								<FolderPlusIcon className="size-3.5" />
+								<FolderPlusIcon strokeWidth={1.5} className="size-3.5" />
 							</button>
 						</Hint>
 					)}
@@ -1123,7 +1129,7 @@ function SessionsSidebar() {
 								data-testid="settings-entry"
 								className="lh-glass-pill flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs uppercase tracking-wider text-foreground/85 hover:text-foreground"
 							>
-								<SettingsIcon className="size-3" />
+								<SettingsIcon strokeWidth={1.5} className="size-3" />
 								Settings
 							</button>
 						</Hint>

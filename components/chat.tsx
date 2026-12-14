@@ -43,6 +43,7 @@ import { clearOpeningPrompt, readOpeningPromptEntry, stashOpeningPrompt, OPENING
 import { forwardDockWheel, useDockHeight } from "@/components/dock-height";
 import { createDockMorph, createDockWidthMorph } from "@/components/dock-morph";
 import { useAppearance } from "@/components/settings/appearance";
+import { BookOpen, EyeOff, FileImage, Image as ImageIcon } from "lucide-react";
 import { dockContainerMax, layoutFontKey, questionCardGeometry, rootRem, type QuestionLayout } from "@/components/question-layout";
 import { QueuedSteersBody, type QueuedSteerLine } from "@/components/queued-steers";
 import { DictationBar, finishDictation, joinDictation, useDictation, type Dictation } from "@/components/dictation";
@@ -3115,27 +3116,44 @@ function ChatVisualScopeBar({ chatId }: { chatId: string }) {
 		}
 	};
 
+	const options = [
+		{ id: "off" as const, label: "关闭", title: "关闭教材原图引用", icon: EyeOff },
+		{ id: "course" as const, label: "课程", title: "在当前课程范围内引用教材原图", icon: BookOpen },
+		{ id: "doc" as const, label: "单本教材", title: "仅在当前单本教材内引用原图", icon: FileImage },
+	];
+
 	return (
 		<div
 			data-lhzh-skip="true"
-			className="mt-1.5 flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground"
+			className="mt-1.5 flex items-center gap-1.5 overflow-x-auto px-1 text-[11px] text-muted-foreground"
 		>
-			<span>引用教材原图:</span>
-			{(["off", "course", "doc"] as const).map((opt) => (
-				<button
-					key={opt}
-					type="button"
-					onClick={() => updateMode(opt)}
-					className={cn(
-						"rounded px-1.5 py-0.5 transition-colors",
-						mode === opt
-							? "bg-primary/15 font-medium text-primary"
-							: "hover:bg-muted",
-					)}
-				>
-					{opt === "off" ? "关闭" : opt === "course" ? "课程" : "单本教材"}
-				</button>
-			))}
+			<div className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-muted/40 p-0.5 whitespace-nowrap shrink-0">
+				<span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] text-muted-foreground whitespace-nowrap shrink-0">
+					<ImageIcon className="h-3 w-3 shrink-0" strokeWidth={1.5} />
+					<span>引用教材原图</span>
+				</span>
+				{options.map(({ id, label, title, icon: Icon }) => {
+					const active = mode === id;
+					return (
+						<button
+							key={id}
+							type="button"
+							title={title}
+							aria-label={title}
+							onClick={() => updateMode(id)}
+							className={cn(
+								"inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer",
+								active
+									? "bg-background text-foreground shadow-xs font-medium"
+									: "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+							)}
+						>
+							<Icon className="h-3 w-3 shrink-0" strokeWidth={1.5} />
+							<span>{label}</span>
+						</button>
+					);
+				})}
+			</div>
 		</div>
 	);
 }

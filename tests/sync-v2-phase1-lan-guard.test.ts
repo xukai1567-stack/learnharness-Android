@@ -36,7 +36,8 @@ test("Sync 2.0 Phase 1: syncMode defaults, legacy preservation, and WebDAV switc
 		JSON.stringify({ baseUrl: "https://dav.example.com/lh", remotePath: "/lh" }),
 		"utf8",
 	);
-	assert.equal(getSyncMode(legacyDir), "webdav");
+	// Legacy webdav-settings.json no longer enables webdav
+	assert.equal(getSyncMode(legacyDir), "off");
 
 	setSyncMode("lan_only", freshDir);
 	assert.equal(getSyncMode(freshDir), "lan_only");

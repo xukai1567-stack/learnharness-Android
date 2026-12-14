@@ -899,7 +899,18 @@ public class RuntimeService extends Service {
         super.onDestroy();
     }
 
+    private static volatile ai.learnharness.android.lan.LanSyncService activeLanSyncService;
+    private static volatile String lastLanSyncError;
+
     private ai.learnharness.android.lan.LanSyncService lanSyncService;
+
+    public static ai.learnharness.android.lan.LanSyncService getActiveLanSyncService() {
+        return activeLanSyncService;
+    }
+
+    public static String getLastLanSyncError() {
+        return lastLanSyncError;
+    }
 
     public synchronized ai.learnharness.android.lan.LanSyncService getLanSyncService() {
         return lanSyncService;
@@ -907,14 +918,21 @@ public class RuntimeService extends Service {
 
     private synchronized void startLanSyncService(int nodePort, String lanToken) {
         stopLanSyncService();
+        lastLanSyncError = null;
         try {
             lanSyncService = new ai.learnharness.android.lan.LanSyncService(this, nodePort, lanToken);
             lanSyncService.start(0);
-        } catch (Throwable ignored) {
+            activeLanSyncService = lanSyncService;
+        } catch (Throwable error) {
+            android.util.Log.e(TAG, "Failed to start LanSyncService", error);
+            lastLanSyncError = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
+            lanSyncService = null;
+            activeLanSyncService = null;
         }
     }
 
     private synchronized void stopLanSyncService() {
+        activeLanSyncService = null;
         if (lanSyncService != null) {
             lanSyncService.stop();
             lanSyncService = null;

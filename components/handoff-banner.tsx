@@ -14,6 +14,7 @@ import {
 	XIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { NotionIconBadge } from "@/components/ui/notion-icons";
 import type { QdvlHandoffSuggestion } from "@/src/core";
 
 export type HandoffSuggestion = QdvlHandoffSuggestion;
@@ -225,7 +226,7 @@ export function HandoffBanner({
 						className,
 					)}
 				>
-					<SmartphoneIcon className="size-3.5 shrink-0 text-primary" />
+					<NotionIconBadge icon={SmartphoneIcon} tone="blue" size="xs" />
 					<span className="truncate">
 						<span className="text-muted-foreground">
 							{activeSuggestion.deviceLabel} · {relTime} ·{" "}
@@ -296,12 +297,12 @@ export function HandoffBanner({
 				)}
 			>
 				{syncing ? (
-					<Loader2Icon className="size-3.5 shrink-0 animate-spin text-primary" />
+					<NotionIconBadge icon={Loader2Icon} tone="blue" size="xs" iconClassName="animate-spin" />
 				) : (
-					<CloudUploadIcon className="size-3.5 shrink-0 text-primary" />
+					<NotionIconBadge icon={CloudUploadIcon} tone="blue" size="xs" />
 				)}
-				<span>待上传 {pendingOutboxCount} 条</span>
-				<span className="text-[11px] text-primary">立即同步</span>
+				<span className="whitespace-nowrap">待上传 {pendingOutboxCount} 条</span>
+				<span className="whitespace-nowrap text-[11px] text-primary">立即同步</span>
 			</button>
 		);
 	}
@@ -312,17 +313,15 @@ export function HandoffBanner({
 			<div
 				role="region"
 				aria-label="跨设备接力与同步状态"
-				className="lh-glass-menu flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-xs text-foreground"
+				className="lh-glass-menu flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/70 px-3.5 py-2.5 text-xs text-foreground"
 			>
 				{activeSuggestion ? (
 					<div className="flex min-w-0 flex-1 items-center gap-2.5">
-						<div className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary/12 text-primary">
-							{activeSuggestion.kind === "qdvl" ? (
-								<ImageIcon className="size-3.5" />
-							) : (
-								<BookOpenIcon className="size-3.5" />
-							)}
-						</div>
+						<NotionIconBadge
+							icon={activeSuggestion.kind === "qdvl" ? ImageIcon : BookOpenIcon}
+							tone={activeSuggestion.kind === "qdvl" ? "violet" : "blue"}
+							size="md"
+						/>
 						<div className="min-w-0 flex-1">
 							{handoffHeadline && (
 								<div className="truncate font-medium text-foreground">{handoffHeadline}</div>
@@ -380,9 +379,9 @@ export function HandoffBanner({
 						</div>
 					</div>
 				) : (
-					<div className="flex min-w-0 flex-1 items-center gap-2 text-muted-foreground">
-						<CloudUploadIcon className="size-4 shrink-0 text-primary" />
-						<span>本机有 {pendingOutboxCount} 条学习进度待同步至云端</span>
+					<div className="flex min-w-0 flex-1 items-center gap-2.5 text-muted-foreground">
+						<NotionIconBadge icon={CloudUploadIcon} tone="blue" size="md" />
+						<span className="truncate">本机有 {pendingOutboxCount} 条学习进度待同步至云端</span>
 					</div>
 				)}
 

@@ -859,7 +859,7 @@ export function TextbookAiCompanion({
 						{chatId && (
 							<Link
 								href={`/chat/${encodeURIComponent(chatId)}`}
-								className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+								className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
 								title="在主聊天页展开当前伴读会话"
 							>
 								<ExternalLinkIcon className="size-3 shrink-0" />
@@ -873,7 +873,7 @@ export function TextbookAiCompanion({
 							size="sm"
 							onClick={handleNewChat}
 							disabled={busy}
-							className="h-7 whitespace-nowrap px-2 text-xs text-muted-foreground hover:text-foreground"
+							className="h-7 shrink-0 whitespace-nowrap px-2 text-xs text-muted-foreground hover:text-foreground"
 							title="开始新对话"
 						>
 							<MessageSquarePlusIcon className="size-3.5 sm:mr-1" />

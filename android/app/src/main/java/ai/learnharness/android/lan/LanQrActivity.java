@@ -107,6 +107,17 @@ public final class LanQrActivity extends Activity {
             } catch (Exception e) {
                 title.setText("生成二维码失败: " + e.getMessage());
             }
+
+            Button copyBtn = new Button(this);
+            copyBtn.setText("复制配对码");
+            copyBtn.setOnClickListener(v -> {
+                android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("LearnHarness LAN Pair", payload));
+                    Toast.makeText(this, "配对码已复制", Toast.LENGTH_SHORT).show();
+                }
+            });
+            root.addView(copyBtn);
         }
 
         Button closeBtn = new Button(this);
@@ -114,6 +125,7 @@ public final class LanQrActivity extends Activity {
         closeBtn.setOnClickListener(v -> finish());
         root.addView(closeBtn);
         setContentView(root);
+        requestCameraAndStart();
     }
 
     private void buildScanUi() {
@@ -170,6 +182,7 @@ public final class LanQrActivity extends Activity {
         root.addView(row);
 
         setContentView(root);
+        requestCameraAndStart();
     }
 
     private void requestCameraAndStart() {

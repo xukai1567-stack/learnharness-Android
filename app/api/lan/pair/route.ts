@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { QdvlStore } from "@/src/server";
+import { QdvlStore, setSyncMode } from "@/src/server";
 
 export const runtime = "nodejs";
 
@@ -9,20 +9,23 @@ export async function POST(req: NextRequest) {
 		deviceName?: string;
 		fingerprint?: string;
 	};
-	if (!body.peerKeyId || !body.fingerprint) {
+	const peerKeyId = body.peerKeyId?.trim();
+	const fingerprint = (body.fingerprint || peerKeyId)?.trim();
+	if (!peerKeyId || !fingerprint) {
 		return NextResponse.json(
-			{ error: "peerKeyId and fingerprint are required" },
+			{ error: "peerKeyId is required" },
 			{ status: 400 },
 		);
 	}
 	const store = new QdvlStore();
 	try {
 		const peer = store.upsertLanPeer({
-			peerKeyId: body.peerKeyId,
+			peerKeyId,
 			displayName: body.deviceName || "Android Device",
-			certSha256: body.fingerprint,
+			certSha256: fingerprint,
 		});
-		return NextResponse.json({ peer });
+		setSyncMode("lan_only");
+		return NextResponse.json({ peer, syncMode: "lan_only" });
 	} finally {
 		store.close();
 	}

@@ -175,7 +175,7 @@ describe("QDVL zh-cn-ui data-lhzh-skip protection & entry wiring", () => {
 	it("wires non-intrusive 按题看图学 entry points in LibraryView and ExamsView without altering 考前复习", async () => {
 		const librarySrc = await fsp.readFile(path.join(REPO_ROOT, "components/library/library-view.tsx"), "utf8");
 		assert.match(librarySrc, /\/library\/study\?courseId=\$\{encodeURIComponent\(/);
-		assert.match(librarySrc, /按题看图学/);
+		assert.match(librarySrc, /已有题库/);
 
 		const examsSrc = await fsp.readFile(path.join(REPO_ROOT, "components/exams/exams-view.tsx"), "utf8");
 		assert.match(examsSrc, /考前复习/);

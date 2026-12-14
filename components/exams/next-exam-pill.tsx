@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { BellRingIcon, CalendarDaysIcon } from "lucide-react";
+import { NotionIconBadge, getCourseNotionIcon } from "@/components/ui/notion-icons";
 import { findNextUpcomingExam, type ExamRecord } from "@/src/core";
 import { HandoffBanner } from "@/components/handoff-banner";
 
@@ -45,6 +45,7 @@ export function NextExamPill() {
 
 	const next = findNextUpcomingExam(exams, now);
 
+	const courseSpec = next ? getCourseNotionIcon(next.exam.courseName || next.exam.title) : null;
 	const inReminderWindow = next ? next.daysLeft <= next.exam.reminderDays : false;
 	const countdownText = !next
 		? ""
@@ -70,13 +71,24 @@ export function NextExamPill() {
 							: "pointer-events-auto inline-flex max-w-[calc(100vw-68px)] items-center gap-1.5 rounded-full border border-border bg-card/90 px-3 py-1 text-xs font-medium text-foreground shadow-sm backdrop-blur transition-colors hover:bg-accent sm:max-w-[260px]"
 					}
 				>
-					{inReminderWindow ? (
-						<BellRingIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
-					) : (
-						<CalendarDaysIcon className="size-3.5 shrink-0 text-muted-foreground" />
-					)}
+					{courseSpec ? (
+						<NotionIconBadge
+							icon={courseSpec.icon}
+							tone={inReminderWindow ? "amber" : courseSpec.tone}
+							size="xs"
+							strokeWidth={1.5}
+						/>
+					) : null}
 					<span data-lhzh-skip="" className="truncate">{next.exam.title}</span>
-					<span className="shrink-0 font-mono text-[11px] opacity-85">· {countdownText}</span>
+					<span
+						className={
+							inReminderWindow
+								? "shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+								: "shrink-0 font-mono text-[11px] opacity-85"
+						}
+					>
+						{inReminderWindow ? countdownText : `· ${countdownText}`}
+					</span>
 				</button>
 			)}
 		</div>

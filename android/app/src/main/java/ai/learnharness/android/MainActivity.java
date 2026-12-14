@@ -517,6 +517,20 @@ public class MainActivity extends Activity {
                                 runOnUiThread(() -> launchFolderPicker(reqId));
                                 return;
                             }
+                            if ("lanShowQr".equals(payload.optString("type"))) {
+                                final String reqId = payload.optString("reqId");
+                                handleLanShowQrRequest(reqId);
+                                return;
+                            }
+                            if ("lanScanQr".equals(payload.optString("type"))) {
+                                final String reqId = payload.optString("reqId");
+                                runOnUiThread(() -> launchLanQrScanWithReq(reqId));
+                                return;
+                            }
+                            if ("lanPeerAction".equals(payload.optString("type"))) {
+                                handleLanPeerAction(payload.optString("action"), payload.optString("peerKeyId"));
+                                return;
+                            }
                             String name = payload.getString("name");
                             String mime = payload.optString("mime", "application/octet-stream");
                             byte[] bytes;
@@ -538,11 +552,14 @@ public class MainActivity extends Activity {
                         + "window.removeEventListener('message', receive); "
                         + "const port=e.ports[0]; "
                         + "const pending=new Map(); "
-                        + "port.onmessage=ev=>{ try{ const msg=JSON.parse(ev.data); if(msg.type==='folderResult'&&pending.has(msg.reqId)){ const cb=pending.get(msg.reqId); pending.delete(msg.reqId); if(msg.error) cb.reject(new Error(msg.error)); else cb.resolve(msg.path||null); } }catch{} }; "
+                        + "port.onmessage=ev=>{ try{ const msg=JSON.parse(ev.data); if((msg.type==='folderResult'||msg.type==='bridgeResult')&&pending.has(msg.reqId)){ const cb=pending.get(msg.reqId); pending.delete(msg.reqId); if(msg.error) cb.reject(new Error(msg.error)); else cb.resolve(msg.result!==undefined?msg.result:(msg.path||null)); } }catch{} }; "
                         + "window.lhAndroidSaveText=(name,text,mime)=>port.postMessage(JSON.stringify({name,text,mime})); "
                         + "window.lhAndroidSaveBase64=(name,base64,mime)=>port.postMessage(JSON.stringify({name,base64,mime})); "
                         + "window.lhAndroidOpenOps=()=>port.postMessage(JSON.stringify({type:'openOps'})); "
                         + "window.lhAndroidPickFolder=()=>new Promise((resolve,reject)=>{ const reqId=String(Date.now())+'-'+Math.random().toString(36).slice(2); pending.set(reqId,{resolve,reject}); port.postMessage(JSON.stringify({type:'pickFolder',reqId})); }); "
+                        + "window.lhAndroidLanShowQr=()=>new Promise((resolve,reject)=>{ const reqId=String(Date.now())+'-'+Math.random().toString(36).slice(2); pending.set(reqId,{resolve,reject}); port.postMessage(JSON.stringify({type:'lanShowQr',reqId})); }); "
+                        + "window.lhAndroidLanScanQr=()=>new Promise((resolve,reject)=>{ const reqId=String(Date.now())+'-'+Math.random().toString(36).slice(2); pending.set(reqId,{resolve,reject}); port.postMessage(JSON.stringify({type:'lanScanQr',reqId})); }); "
+                        + "window.lhAndroidLanPeerAction=(action,peerKeyId)=>port.postMessage(JSON.stringify({type:'lanPeerAction',action,peerKeyId})); "
                         + "});",
                     ignored -> view.postWebMessage(new WebMessage(nonce, new WebMessagePort[]{ports[1]}), Uri.parse(RuntimeService.origin)));
             }
@@ -716,6 +733,42 @@ public class MainActivity extends Activity {
                 }
             }, "learnharness-folder-import").start();
         }
+        if (code == REQ_LAN_QR_SCAN && pendingLanScanReqId != null) {
+            final String reqId = pendingLanScanReqId;
+            pendingLanScanReqId = null;
+            if (result != RESULT_OK || data == null) {
+                replyBridgeResult(reqId, null, null);
+                return;
+            }
+            String raw = data.getStringExtra(ai.learnharness.android.lan.LanQrActivity.EXTRA_QR_PAYLOAD);
+            if (raw == null || raw.trim().isEmpty()) {
+                replyBridgeResult(reqId, null, "未识别到有效的配对二维码");
+                return;
+            }
+            try {
+                JSONObject parsed = new JSONObject(raw.trim());
+                String peerKeyId = parsed.optString("peerKeyId", "").trim();
+                if (peerKeyId.isEmpty()) {
+                    replyBridgeResult(reqId, null, "配对码缺少 peerKeyId");
+                    return;
+                }
+                ai.learnharness.android.lan.LanSyncService svc = RuntimeService.getActiveLanSyncService();
+                if (svc != null) {
+                    svc.getPairingManager().addPairedPeer(peerKeyId);
+                }
+                JSONObject normalized = new JSONObject();
+                normalized.put("peerKeyId", peerKeyId);
+                normalized.put("deviceName", parsed.optString("deviceName", "Android"));
+                normalized.put("fingerprint", parsed.optString("fingerprint", peerKeyId));
+                normalized.put("host", parsed.optString("host", ""));
+                normalized.put("port", parsed.optInt("port", 0));
+                normalized.put("token", parsed.optString("token", ""));
+                replyBridgeResult(reqId, normalized.toString(), null);
+            } catch (Exception error) {
+                replyBridgeResult(reqId, null, "配对码格式无效: " + error.getMessage());
+            }
+            return;
+        }
         if (code == exportPickerRequest && code == REQ_CREATE_DOCUMENT) {
             File staged = exportPath == null ? null : new File(exportPath);
             exportPath = null;
@@ -802,6 +855,60 @@ public class MainActivity extends Activity {
     }
 
     public static final int REQ_LAN_QR_SCAN = 4102;
+    private String pendingLanScanReqId;
+
+    private void replyBridgeResult(String reqId, String result, String error) {
+        if (exportPort == null || reqId == null) return;
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "bridgeResult");
+            msg.put("reqId", reqId);
+            if (result != null) msg.put("result", result);
+            if (error != null) msg.put("error", error);
+            exportPort.postMessage(new WebMessage(msg.toString()));
+        } catch (Exception ignored) {}
+    }
+
+    private void handleLanShowQrRequest(String reqId) {
+        new Thread(() -> {
+            ai.learnharness.android.lan.LanSyncService svc = RuntimeService.getActiveLanSyncService();
+            if (svc == null) {
+                String err = RuntimeService.getLastLanSyncError();
+                replyBridgeResult(reqId, null, "局域网服务未就绪" + (err != null ? " (" + err + ")" : ""));
+                return;
+            }
+            try {
+                String qrPayload = svc.createPairingQrJson();
+                runOnUiThread(() -> launchLanQrShow(qrPayload));
+                replyBridgeResult(reqId, qrPayload, null);
+            } catch (Exception error) {
+                replyBridgeResult(reqId, null, "生成配对二维码失败: " + error.getMessage());
+            }
+        }, "learnharness-lan-qr").start();
+    }
+
+    private void handleLanPeerAction(String action, String peerKeyId) {
+        ai.learnharness.android.lan.LanSyncService svc = RuntimeService.getActiveLanSyncService();
+        if (svc == null) return;
+        if ("pause".equals(action)) svc.pause();
+        else if ("resume".equals(action)) svc.resume();
+        else if ("revoke".equals(action)) {
+            if (peerKeyId != null && !peerKeyId.isEmpty()) {
+                svc.getPairingManager().removePairedPeer(peerKeyId);
+            } else {
+                svc.revokeAll();
+            }
+        }
+    }
+
+    private void launchLanQrScanWithReq(String reqId) {
+        if (isFinishing() || isDestroyed()) {
+            replyBridgeResult(reqId, null, "Activity unavailable");
+            return;
+        }
+        pendingLanScanReqId = reqId;
+        launchLanQrScan();
+    }
 
     public void launchLanQrScan() {
         Intent intent = new Intent(this, ai.learnharness.android.lan.LanQrActivity.class);

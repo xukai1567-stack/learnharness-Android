@@ -33,6 +33,7 @@ import {
 import { SidebarToggle } from "@/components/sidebar";
 import { ExamImportModal } from "@/components/exams/exam-import-modal";
 import { Button } from "@/components/ui/button";
+import { NotionIconBadge, getCourseNotionIcon } from "@/components/ui/notion-icons";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
@@ -574,13 +575,18 @@ export function ExamsView() {
 							{selectedDayExams.map((exam) => {
 								const dLeft = daysUntilExam(exam.date, today);
 								const badge = countdownBadge(dLeft);
+								const courseSpec = getCourseNotionIcon(exam.courseName || exam.title);
+								const CourseIcon = courseSpec.icon;
 								return (
 									<div key={exam.id} className="rounded-lg border border-border bg-card p-3.5 text-xs">
 										{/* Title + Countdown Badge */}
 										<div className="flex items-start justify-between gap-2">
-											<h3 data-lhzh-skip="" className="min-w-0 flex-1 break-words text-sm font-semibold leading-snug text-foreground">
-												{exam.title}
-											</h3>
+											<div className="flex min-w-0 flex-1 items-center gap-2">
+												<NotionIconBadge icon={courseSpec.icon} tone={courseSpec.tone} size="sm" strokeWidth={1.5} />
+												<h3 data-lhzh-skip="" className="min-w-0 flex-1 break-words text-sm font-semibold leading-snug text-foreground">
+													{exam.title}
+												</h3>
+											</div>
 											<span className={cn("shrink-0 rounded-full px-2 py-0.5 text-[10px]", badge.cls)}>
 												{badge.text}
 											</span>
@@ -610,7 +616,7 @@ export function ExamsView() {
 													onClick={() => router.push(exam.courseId ? `/library?courseId=${encodeURIComponent(exam.courseId)}` : "/library")}
 													className="inline-flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground hover:underline"
 												>
-													<BookOpenIcon className="size-3 shrink-0" />
+													<CourseIcon className="size-3 shrink-0" strokeWidth={1.5} />
 													<span data-lhzh-skip="">{exam.courseName}</span>
 												</button>
 											)}
@@ -689,10 +695,11 @@ export function ExamsView() {
 															size="sm"
 															variant="ghost"
 															onClick={() => openEditForm(exam)}
+															title="编辑考试"
 															aria-label="编辑考试"
 															className="h-7 gap-1 whitespace-nowrap px-2 text-[11px] text-muted-foreground hover:text-foreground"
 														>
-															<PencilIcon className="size-3" />
+															<PencilIcon className="size-3" strokeWidth={1.5} />
 															<span>编辑</span>
 														</Button>
 														<Button

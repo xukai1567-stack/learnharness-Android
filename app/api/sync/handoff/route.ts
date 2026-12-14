@@ -44,31 +44,6 @@ export async function GET(request: Request) {
 		const qdvlStore = getQdvlStore(mgr.rootDir);
 		const settings = readWebDavSyncSettings(mgr.rootDir);
 
-		const syncMode = getSyncMode(mgr.rootDir);
-
-		if (pull && settings.baseUrl && syncMode === "webdav") {
-			const report = await syncHandoffWithWebDav({
-				direction: "pull",
-				qdvlStore,
-				rootDir: mgr.rootDir,
-			});
-			return NextResponse.json(
-				{
-					configured: true,
-					ok: report.ok,
-					deviceId: report.deviceId,
-					deviceLabel: report.deviceLabel,
-					pendingOutboxCount: report.pendingOutboxCount,
-					suggestions: report.suggestions,
-					lastCheckedAt: report.lastCheckedAt,
-					pulledEvents: report.pulledEvents,
-					downloadedBanks: report.downloadedBanks,
-					errors: report.errors,
-				},
-				{ headers: NO_STORE },
-			);
-		}
-
 		const status = getHandoffStatus({ qdvlStore, rootDir: mgr.rootDir });
 		return NextResponse.json(status, { headers: NO_STORE });
 	} catch (error) {
@@ -96,24 +71,11 @@ export async function POST(request: Request) {
 
 		if (action === "sync") {
 			const syncMode = getSyncMode(mgr.rootDir);
-			if (syncMode !== "webdav") {
-				const err = new WebdavBlockedError(syncMode, "handoff sync");
-				return NextResponse.json(
-					{ error: err.message, code: err.code, mode: err.mode },
-					{ status: err.statusCode, headers: NO_STORE },
-				);
-			}
-			const direction =
-				body.direction === "push" || body.direction === "pull" || body.direction === "both"
-					? body.direction
-					: "both";
-			const report = await syncHandoffWithWebDav({
-				direction,
-				qdvlStore,
-				rootDir: mgr.rootDir,
-				encryptionPassphrase: typeof body.passphrase === "string" ? body.passphrase : undefined,
-			});
-			return NextResponse.json(report, { status: report.ok ? 200 : 502, headers: NO_STORE });
+			const err = new WebdavBlockedError(syncMode, "handoff sync");
+			return NextResponse.json(
+				{ error: err.message, code: err.code, mode: err.mode },
+				{ status: err.statusCode, headers: NO_STORE },
+			);
 		}
 
 		if (action === "save_reading") {
@@ -125,16 +87,6 @@ export async function POST(request: Request) {
 				);
 			}
 			const saved = qdvlStore.saveReadingPosition(pos);
-			const settings = readWebDavSyncSettings(mgr.rootDir);
-			if (body.backgroundPush !== false && settings.baseUrl && getSyncMode(mgr.rootDir) === "webdav") {
-				void syncHandoffWithWebDav({
-					direction: "push",
-					qdvlStore,
-					rootDir: mgr.rootDir,
-				}).catch(() => {
-					// Background push failures keep events in outbox for retry.
-				});
-			}
 			return NextResponse.json(
 				{
 					ok: true,

@@ -43,6 +43,12 @@ import {
 import { ImageLightbox } from "./image-lightbox";
 import { LibraryMarkdown } from "./library-markdown";
 import { PdfPageCompare } from "./pdf-page-compare";
+import {
+	NotionIconBadge,
+	NotionIconButton,
+	getCourseNotionIcon,
+	getDocNotionIcon,
+} from "@/components/ui/notion-icons";
 import { StorageDialog } from "./storage-dialog";
 import { SyncDialog } from "./sync-dialog";
 import { CourseImportModal } from "./course-import-modal";
@@ -1426,18 +1432,38 @@ export function LibraryView() {
 					</span>
 				</div>
 
-				<div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-					<Button
-						type="button"
-						size="sm"
-						variant="outline"
+				<div className="lh-notion-toolbar flex shrink-0 items-center gap-1">
+					<NotionIconButton
+						icon={ImageIcon}
+						title="已有题库"
+						aria-label="已有题库"
 						onClick={() => router.push(studyHref)}
-						className="h-8 shrink-0 whitespace-nowrap px-2.5 text-xs"
-						title="更多 / 管理：已有题库"
-					>
-						<ImageIcon className="mr-1.5 size-3.5" />
-						已有题库
-					</Button>
+					/>
+					<NotionIconButton
+						icon={CheckSquareIcon}
+						title={batchMode ? "退出批量选择" : "批量管理"}
+						aria-label={batchMode ? "退出批量选择" : "批量管理"}
+						active={batchMode}
+						onClick={() => setBatchMode((v) => !v)}
+					/>
+					<NotionIconButton
+						icon={CloudIcon}
+						title="WebDAV 同步 / 迁移"
+						aria-label="WebDAV 同步 / 迁移"
+						onClick={() => setSyncOpen(true)}
+					/>
+					<NotionIconButton
+						icon={HardDriveIcon}
+						title="存储管理"
+						aria-label="存储管理"
+						onClick={() => setStorageOpen(true)}
+					/>
+					<NotionIconButton
+						icon={SettingsIcon}
+						title="解析设置"
+						aria-label="解析设置"
+						onClick={() => settingsDialog.open("library")}
+					/>
 
 					{/* Consolidated "+ 导入 ▾" Dropdown */}
 					<div ref={importMenuRef} className="relative shrink-0">
@@ -1452,7 +1478,7 @@ export function LibraryView() {
 								setManageMenuOpen(false);
 								setImportMenuOpen((v) => !v);
 							}}
-							className="lh-glass-pill h-8 shrink-0 whitespace-nowrap rounded-full px-3 text-xs font-medium text-foreground"
+							className="lh-glass-pill h-7 shrink-0 whitespace-nowrap rounded-full px-2.5 text-xs font-medium text-foreground"
 						>
 							{importing ? (
 								<Loader2Icon className="mr-1 size-3.5 animate-spin" />
@@ -1525,25 +1551,18 @@ export function LibraryView() {
 
 					{/* Consolidated "管理 ▾" Dropdown */}
 					<div ref={manageMenuRef} className="relative shrink-0">
-						<Button
-							type="button"
-							size="sm"
-							variant="ghost"
+						<NotionIconButton
+							icon={SlidersHorizontalIcon}
+							title="解析引擎与更多"
+							aria-label="解析引擎与更多"
 							aria-haspopup="menu"
 							aria-expanded={manageMenuOpen}
+							active={manageMenuOpen}
 							onClick={() => {
 								setImportMenuOpen(false);
 								setManageMenuOpen((v) => !v);
 							}}
-							className={cn(
-								"lh-glass-pill h-8 shrink-0 whitespace-nowrap rounded-full px-3 text-xs font-medium text-foreground",
-								batchMode && "ring-1 ring-primary/40",
-							)}
-						>
-							<SlidersHorizontalIcon className="mr-1 size-3.5" />
-							管理
-							<ChevronDownIcon className="ml-1 size-3 opacity-80" />
-						</Button>
+						/>
 						{manageMenuOpen && (
 							<div
 								role="menu"
@@ -1731,19 +1750,23 @@ export function LibraryView() {
 						>
 							未分类
 						</button>
-						{courses.map((c) => (
-							<button
-								key={c.id}
-								type="button"
-								onClick={() => selectCourseTab(c.id)}
-								className={cn(
-									"shrink-0 rounded-full px-2.5 py-1 text-[11px] transition-colors",
-									selectedCourseId === c.id ? "bg-foreground text-background font-medium" : "bg-muted text-muted-foreground",
-								)}
-							>
-								{c.name}
-							</button>
-						))}
+						{courses.map((c) => {
+							const courseSpec = getCourseNotionIcon(c.name);
+							return (
+								<button
+									key={c.id}
+									type="button"
+									onClick={() => selectCourseTab(c.id)}
+									className={cn(
+										"inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] transition-colors",
+										selectedCourseId === c.id ? "bg-foreground text-background font-medium" : "bg-muted text-muted-foreground",
+									)}
+								>
+									<NotionIconBadge icon={courseSpec.icon} tone={courseSpec.tone} size="xs" />
+									<span>{c.name}</span>
+								</button>
+							);
+						})}
 						<button
 							type="button"
 							onClick={() => setShowMobileCourseInput((v) => !v)}
@@ -2227,7 +2250,14 @@ export function LibraryView() {
 												onClick={() => setActiveDocId(doc.id)}
 											>
 												<div className="flex flex-wrap items-center gap-1.5">
-													<FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
+													{(() => {
+														const docSpec = getDocNotionIcon({
+															fileName: doc.originalFilename,
+															mimeType: doc.mimeType,
+															parseStatus: doc.parseStatus,
+														});
+														return <NotionIconBadge icon={docSpec.icon} tone={docSpec.tone} size="sm" />;
+													})()}
 													<span data-lhzh-skip="" className="truncate text-xs font-medium text-foreground">{doc.title}</span>
 													<span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium", badge.cls)}>
 														{badge.label}
@@ -2248,13 +2278,28 @@ export function LibraryView() {
 												</div>
 											</div>
 
-											<div className="flex shrink-0 items-center gap-1">
+											<div className="flex shrink-0 items-center gap-0.5">
+												<NotionIconButton
+													icon={BookOpenIcon}
+													title="阅读"
+													aria-label="阅读"
+													onClick={() => setActiveDocId(doc.id)}
+												/>
+												<NotionIconButton
+													icon={SparklesIcon}
+													title="AI 伴读"
+													aria-label="AI 伴读"
+													onClick={() => {
+														setActiveDocId(doc.id);
+														setCompanionOpen(true);
+													}}
+												/>
 												<Button
 													type="button"
 													size="sm"
 													variant="secondary"
 													onClick={() => requestParseDocs([doc], doc.parseStatus === "parsed")}
-													className="h-7 px-2 text-[11px]"
+													className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
 												>
 													<PlayIcon className="mr-1 size-3" />
 													{doc.parseStatus === "parsed" ? "重新解析" : "解析"}
@@ -2265,7 +2310,7 @@ export function LibraryView() {
 													variant="ghost"
 													onClick={() => setConfirmAction({ kind: "delete_single", doc })}
 													aria-label="删除资料"
-													className="h-7 px-1.5 text-muted-foreground hover:text-destructive"
+													className="h-7 shrink-0 px-1.5 text-muted-foreground hover:text-destructive"
 												>
 													<Trash2Icon className="size-3.5" />
 												</Button>
@@ -2299,11 +2344,11 @@ export function LibraryView() {
 									size="sm"
 									variant="ghost"
 									onClick={() => setActiveDocId(null)}
-									className="h-7 shrink-0 px-1.5 text-xs"
+									className="h-7 shrink-0 whitespace-nowrap px-1.5 text-xs"
 									aria-label="返回资料列表"
 								>
-									<ArrowLeftIcon className="size-4" />
-									<span className="ml-0.5 hidden sm:inline">返回</span>
+									<ArrowLeftIcon className="size-4 shrink-0" />
+									<span className="ml-0.5 whitespace-nowrap">返回</span>
 								</Button>
 								<div className="min-w-0">
 									<div className="flex items-center gap-1.5">
@@ -2406,15 +2451,14 @@ export function LibraryView() {
 										</div>
 									)}
 								</div>
-								<Button
-									type="button"
-									size="sm"
-									variant={companionOpen ? "default" : "secondary"}
+								<NotionIconButton
+									icon={SparklesIcon}
+									title="AI 伴读"
+									aria-label="AI 伴读"
+									aria-pressed={companionOpen}
+									active={companionOpen}
 									onClick={() => setCompanionOpen((v) => !v)}
-									className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
-								>
-									<SparklesIcon className="mr-1 size-3" /> AI 伴读
-								</Button>
+								/>
 								<div ref={moreMenuRef} className="relative shrink-0">
 									<Button
 										type="button"

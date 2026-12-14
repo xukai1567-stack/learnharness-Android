@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { ExternalLink, Maximize2, Sparkles, X } from "lucide-react";
+import { BookOpen, Crop, ExternalLink, Globe, Maximize2, Presentation, Sparkles, X } from "lucide-react";
 
 export interface VisualEvidenceSnapshotItem {
 	id: string;
@@ -34,18 +34,18 @@ export interface EvidenceCardProps {
 	onJumpToSource?: (item: VisualEvidenceSnapshotItem) => void;
 }
 
-function sourceKindLabel(kind: VisualEvidenceSnapshotItem["sourceKind"]): string {
+function sourceKindMeta(kind: VisualEvidenceSnapshotItem["sourceKind"]) {
 	switch (kind) {
 		case "textbook":
-			return "教材原图";
+			return { label: "教材原图", icon: BookOpen, toneClass: "bg-blue-500/12 text-blue-600 dark:bg-blue-400/15 dark:text-blue-300" };
 		case "slides":
-			return "课件原图";
+			return { label: "课件原图", icon: Presentation, toneClass: "bg-amber-500/12 text-amber-600 dark:bg-amber-400/15 dark:text-amber-300" };
 		case "page_crop":
-			return "原页裁图";
+			return { label: "原页裁图", icon: Crop, toneClass: "bg-emerald-500/12 text-emerald-600 dark:bg-emerald-400/15 dark:text-emerald-300" };
 		case "wikimedia":
-			return "Wikimedia 参考图";
+			return { label: "Wikimedia 参考图", icon: Globe, toneClass: "bg-violet-500/12 text-violet-600 dark:bg-violet-400/15 dark:text-violet-300" };
 		case "web_search":
-			return "联网参考图";
+			return { label: "联网参考图", icon: Globe, toneClass: "bg-slate-500/12 text-slate-600 dark:bg-slate-400/15 dark:text-slate-300" };
 	}
 }
 
@@ -81,6 +81,8 @@ export function EvidenceCard({
 							item.sourceKind === "textbook" ||
 							item.sourceKind === "slides" ||
 							item.sourceKind === "page_crop";
+						const sourceMeta = sourceKindMeta(item.sourceKind);
+						const SourceIcon = sourceMeta.icon;
 
 						return (
 							<div
@@ -98,15 +100,19 @@ export function EvidenceCard({
 										alt={item.caption || item.docTitle}
 										className="h-full w-full object-contain transition-transform group-hover:scale-[1.02]"
 									/>
-									<span className="absolute right-1.5 top-1.5 rounded bg-background/80 p-1 text-muted-foreground shadow-sm">
-										<Maximize2 className="h-3 w-3" />
+									<span
+										className="absolute right-1.5 top-1.5 inline-flex h-6 w-6 items-center justify-center rounded-md bg-background/85 text-muted-foreground shadow-sm transition-colors group-hover:text-foreground"
+										aria-hidden="true"
+									>
+										<Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
 									</span>
 								</button>
 
 								<div className="flex flex-1 flex-col gap-1.5 p-2">
 									<div className="flex flex-wrap items-center gap-1">
-										<span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-											{sourceKindLabel(item.sourceKind)}
+										<span className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 ${sourceMeta.toneClass}`}>
+											<SourceIcon className="h-3 w-3 shrink-0" strokeWidth={1.5} />
+											<span>{sourceMeta.label}</span>
 										</span>
 										{item.page !== null ? (
 											<span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
@@ -140,7 +146,7 @@ export function EvidenceCard({
 												onClick={() => onJumpToSource(item)}
 												className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
 											>
-												<ExternalLink className="h-3 w-3" />
+												<ExternalLink className="h-3 w-3 shrink-0" strokeWidth={1.5} />
 												{item.docTitle}
 												{item.page !== null ? ` · 第 ${item.page} 页` : ""}
 											</button>
@@ -151,7 +157,7 @@ export function EvidenceCard({
 												rel="noreferrer"
 												className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline"
 											>
-												<ExternalLink className="h-3 w-3" />
+												<ExternalLink className="h-3 w-3 shrink-0" strokeWidth={1.5} />
 												{item.docTitle}
 											</a>
 										) : (
@@ -167,7 +173,7 @@ export function EvidenceCard({
 												title="即将支持（需生图模型）"
 												className="inline-flex cursor-not-allowed items-center gap-1 rounded border border-border/60 px-1.5 py-0.5 text-[10px] text-muted-foreground opacity-60"
 											>
-												<Sparkles className="h-2.5 w-2.5" />
+												<Sparkles className="h-2.5 w-2.5 shrink-0" strokeWidth={1.5} />
 												AI 重绘（即将支持/需生图模型）
 											</button>
 										) : null}
@@ -223,7 +229,7 @@ export function EvidenceCard({
 							className="absolute right-2 top-2 rounded-full bg-muted p-1 text-foreground hover:bg-muted/80"
 							aria-label="关闭大图"
 						>
-							<X className="h-4 w-4" />
+							<X className="h-4 w-4" strokeWidth={1.5} />
 						</button>
 						<img
 							src={lightboxItem.cachedUrl || lightboxItem.imageUrl}
