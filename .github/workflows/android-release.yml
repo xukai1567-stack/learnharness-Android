@@ -42,6 +42,13 @@ jobs:
           if ! command -v rustup >/dev/null; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1; fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustup" toolchain install 1.99.1 --profile minimal --target aarch64-linux-android
+      - name: Cache Termux runtime packages
+        uses: actions/cache@v4
+        with:
+          path: android/runtime/cache
+          key: android-termux-cache-${{ hashFiles('android/runtime/termux-lock.json') }}
+          restore-keys: |
+            android-termux-cache-
       - run: python3 android/prepare.py
       - name: Decode release keystore (if configured)
         id: signing

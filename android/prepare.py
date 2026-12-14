@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import subprocess
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -19,6 +20,11 @@ CACHE = ROOT / "runtime/cache"
 NATIVE = ROOT / "app/src/main/jniLibs/arm64-v8a"
 ASSETS = ROOT / "app/src/main/assets"
 BASE = "https://packages.termux.dev/apt/termux-main/"
+TERMUX_MIRRORS = (
+    "https://packages.termux.dev/apt/termux-main/",
+    "https://grimler.se/termux/termux-main/",
+    "https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main/",
+)
 RESVG_REV = "9ca058462ac529120c8cc84ddcd6fef644cc5406"
 RESVG_SHA256 = "7ce8697451237577d473361aa688917a48cba00c4a8f3302a833455c9c2013fa"
 HOST_NATIVE_MAGICS = (
@@ -43,6 +49,27 @@ def download(url, file, algorithm, expected):
         temporary.rename(file)
     if hashlib.new(algorithm, file.read_bytes()).digest() != expected:
         raise RuntimeError(f"Checksum mismatch: {file.name}")
+
+
+def download_from_mirrors(urls, file, algorithm, expected):
+    if file.exists() and hashlib.new(algorithm, file.read_bytes()).digest() == expected:
+        return
+    last_error = None
+    for url in urls:
+        temporary = file.with_suffix(".part")
+        try:
+            urllib.request.urlretrieve(url, temporary)
+            if hashlib.new(algorithm, temporary.read_bytes()).digest() != expected:
+                temporary.unlink(missing_ok=True)
+                raise RuntimeError(f"Checksum mismatch from {url}: {file.name}")
+            temporary.rename(file)
+            return
+        except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError) as exc:
+            temporary.unlink(missing_ok=True)
+            last_error = exc
+    raise RuntimeError(
+        f"Failed to download {file.name} from all Termux mirrors; run python3 android/update_termux_lock.py ({last_error})"
+    )
 
 
 def find_ndk() -> Path:
@@ -206,7 +233,12 @@ def main():
         packages = json.loads((ROOT / "runtime/termux-lock.json").read_text())
         for name, package in packages.items():
             file = CACHE / (name + ".deb")
-            download(BASE + package["Filename"], file, "sha256", bytes.fromhex(package["SHA256"]))
+            download_from_mirrors(
+                [mirror + package["Filename"] for mirror in TERMUX_MIRRORS],
+                file,
+                "sha256",
+                bytes.fromhex(package["SHA256"]),
+            )
             member = next(x for x in run("bsdtar", "-tf", str(file)).splitlines() if x.startswith("data.tar."))
             data = subprocess.check_output(["bsdtar", "-xOf", str(file), member])
             subprocess.run(["bsdtar", "-xf", "-", "-C", str(unpacked)], input=data, check=True)
