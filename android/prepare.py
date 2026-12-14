@@ -29,6 +29,7 @@ HOST_NATIVE_MAGICS = (
     b"\xcf\xfa\xed\xfe",
     b"\xca\xfe\xba\xbe",
 )
+FORBIDDEN_PACKAGE_SUFFIXES = (".apk", ".aab", ".jks", ".keystore")
 
 
 def run(*args, **kwargs):
@@ -131,7 +132,7 @@ def is_host_native_binary(file: Path) -> bool:
 def prune_standalone_for_android(standalone: Path) -> None:
     """Remove repo/build-only files swept in by Next.js tracing to shrink assets/server.zip."""
     pruned_bytes = 0
-    for rel_dir in ("docs", "tests", "build", "src", "components", "app", "e2e", "electron", ".github"):
+    for rel_dir in ("docs", "tests", "build", "src", "components", "app", "e2e", "electron", ".github", ".git"):
         target = standalone / rel_dir
         if target.is_dir():
             for f in target.rglob("*"):
@@ -143,12 +144,21 @@ def prune_standalone_for_android(standalone: Path) -> None:
         if target.is_file():
             pruned_bytes += target.stat().st_size
             target.unlink()
-    next_dir = standalone / ".next"
-    if next_dir.is_dir():
-        for map_file in next_dir.rglob("*.map"):
-            if map_file.is_file():
-                pruned_bytes += map_file.stat().st_size
-                map_file.unlink()
+    for candidate in list(standalone.rglob("*")):
+        if not candidate.exists() and not candidate.is_symlink():
+            continue
+        if candidate.is_dir() and not candidate.is_symlink() and candidate.name == ".git":
+            for f in candidate.rglob("*"):
+                if f.is_file() and not f.is_symlink():
+                    pruned_bytes += f.stat().st_size
+            shutil.rmtree(candidate, ignore_errors=True)
+            continue
+        if candidate.is_file() or candidate.is_symlink():
+            lower_name = candidate.name.lower()
+            if lower_name.endswith(FORBIDDEN_PACKAGE_SUFFIXES) or lower_name.endswith(".map"):
+                if not candidate.is_symlink():
+                    pruned_bytes += candidate.stat().st_size
+                candidate.unlink()
     if pruned_bytes > 0:
         print(f"Pruned {pruned_bytes / 1048576:.2f} MiB of non-runtime payload from standalone")
 
@@ -305,6 +315,8 @@ def main():
                 raise RuntimeError("Run node scripts/build-server.mjs to remove Android build artifacts")
             if relative.parts[0] == "data" or (len(relative.parts) == 1 and (file.name == "auth.json" or "credentials.json" in file.name or file.name.startswith(".env"))):
                 raise RuntimeError(f"Refusing private data in APK: {relative}")
+            if file.name.lower().endswith(FORBIDDEN_PACKAGE_SUFFIXES):
+                continue
             # Build-host native bindings (ELF / Mach-O / DLL) must never execute on the device.
             if is_host_native_binary(file):
                 continue

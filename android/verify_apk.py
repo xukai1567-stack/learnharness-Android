@@ -11,6 +11,7 @@ import zipfile
 
 PAGE_SIZE = 16 * 1024
 MACHINE_AARCH64 = 183
+FORBIDDEN_RUNTIME_SUFFIXES = (".apk", ".aab", ".jks", ".keystore")
 
 
 def load_alignments(data: bytes) -> list[int]:
@@ -45,6 +46,8 @@ def verify_runtime(server_zip: bytes, runtime_id: bytes) -> None:
                 raise ValueError("profile data must never be packaged")
             if path.name in {"auth.json", "credentials.json"} or path.name.startswith(".env"):
                 raise ValueError(f"private file must never be packaged: {entry.filename}")
+            if entry.filename.lower().endswith(FORBIDDEN_RUNTIME_SUFFIXES):
+                raise ValueError(f"Android build/signing artifact must never be packaged: {entry.filename}")
             with archive.open(entry) as file:
                 head = file.read(4)
             is_native = head in {

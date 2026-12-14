@@ -67,6 +67,95 @@ function getLibraryMdComponents() {
 
 const LINK_SAFETY = { enabled: false };
 
+const BASE_MARK_CLASS = "rounded-xs bg-amber-300/60 px-0.5 text-foreground dark:bg-amber-400/35";
+const ACTIVE_MARK_CLASS =
+	"rounded-xs bg-amber-500 px-0.5 font-medium text-black ring-2 ring-amber-500/60 dark:bg-amber-400 dark:text-black";
+
+const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "INPUT", "MARK"]);
+
+function shouldSkipTextNode(node: Text): boolean {
+	if (!node.nodeValue || !node.nodeValue.trim()) return true;
+	let el: HTMLElement | null = node.parentElement;
+	while (el) {
+		if (SKIP_TAGS.has(el.tagName)) return true;
+		if (
+			el.classList.contains("katex") ||
+			el.classList.contains("katex-mathml") ||
+			el.classList.contains("katex-html") ||
+			el.tagName === "SVG" ||
+			el.tagName === "MATH"
+		) {
+			return true;
+		}
+		if (el.hasAttribute("data-library-content")) break;
+		el = el.parentElement;
+	}
+	return false;
+}
+
+function unwrapSearchMarks(root: HTMLElement): void {
+	const marks = root.querySelectorAll("mark[data-lh-search-hit='true']");
+	if (marks.length === 0) return;
+	const parents = new Set<Node>();
+	for (const mark of marks) {
+		const parent = mark.parentNode;
+		if (!parent) continue;
+		const textNode = document.createTextNode(mark.textContent ?? "");
+		parent.replaceChild(textNode, mark);
+		parents.add(parent);
+	}
+	for (const parent of parents) {
+		parent.normalize();
+	}
+}
+
+function applySearchMarks(root: HTMLElement, query: string): number {
+	const needle = query.trim().toLowerCase();
+	if (!needle) return 0;
+
+	const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+	const textNodes: Text[] = [];
+	let current = walker.nextNode();
+	while (current) {
+		const textNode = current as Text;
+		if (!shouldSkipTextNode(textNode) && textNode.nodeValue!.toLowerCase().includes(needle)) {
+			textNodes.push(textNode);
+		}
+		current = walker.nextNode();
+	}
+
+	let totalHits = 0;
+	for (const textNode of textNodes) {
+		const raw = textNode.nodeValue ?? "";
+		const lower = raw.toLowerCase();
+		const parent = textNode.parentNode;
+		if (!parent) continue;
+
+		const frag = document.createDocumentFragment();
+		let cursor = 0;
+		let idx = lower.indexOf(needle, cursor);
+		while (idx !== -1) {
+			if (idx > cursor) {
+				frag.appendChild(document.createTextNode(raw.slice(cursor, idx)));
+			}
+			const mark = document.createElement("mark");
+			mark.setAttribute("data-lh-search-hit", "true");
+			mark.className = BASE_MARK_CLASS;
+			mark.textContent = raw.slice(idx, idx + needle.length);
+			frag.appendChild(mark);
+			totalHits += 1;
+			cursor = idx + needle.length;
+			idx = lower.indexOf(needle, cursor);
+		}
+		if (cursor < raw.length) {
+			frag.appendChild(document.createTextNode(raw.slice(cursor)));
+		}
+		parent.replaceChild(frag, textNode);
+	}
+
+	return totalHits;
+}
+
 /**
  * Rich Course Library Markdown + LaTeX + Table reader reusing LearnHarness's
  * native Streamdown pipeline with clickable zoomable figures.
@@ -75,13 +164,63 @@ export function LibraryMarkdown({
 	text,
 	onImageClick,
 	onAskSelection,
+	searchQuery,
+	activeMatchIndex = 0,
+	onMatchCountChange,
+	readerClassName,
 }: {
 	text: string;
 	onImageClick?: ImageClickHandler;
 	onAskSelection?: (selectedText: string) => void;
+	searchQuery?: string;
+	activeMatchIndex?: number;
+	onMatchCountChange?: (count: number) => void;
+	readerClassName?: string;
 }) {
 	const containerRef = useRef<HTMLDivElement>(null);
+	const onMatchCountChangeRef = useRef(onMatchCountChange);
 	const [selectedText, setSelectedText] = useState("");
+
+	useEffect(() => {
+		onMatchCountChangeRef.current = onMatchCountChange;
+	}, [onMatchCountChange]);
+
+	useEffect(() => {
+		const root = containerRef.current;
+		if (!root || typeof document === "undefined") return;
+		unwrapSearchMarks(root);
+		const trimmed = searchQuery?.trim() ?? "";
+		if (!trimmed) {
+			onMatchCountChangeRef.current?.(0);
+			return;
+		}
+		const count = applySearchMarks(root, trimmed);
+		onMatchCountChangeRef.current?.(count);
+		return () => {
+			unwrapSearchMarks(root);
+		};
+	}, [searchQuery, text]);
+
+	useEffect(() => {
+		const root = containerRef.current;
+		if (!root || typeof document === "undefined") return;
+		const marks = root.querySelectorAll<HTMLElement>("mark[data-lh-search-hit='true']");
+		if (marks.length === 0) return;
+		const safeIndex = ((activeMatchIndex % marks.length) + marks.length) % marks.length;
+		marks.forEach((mark, idx) => {
+			if (idx === safeIndex) {
+				mark.setAttribute("data-lh-search-active", "true");
+				mark.className = ACTIVE_MARK_CLASS;
+			} else {
+				mark.removeAttribute("data-lh-search-active");
+				mark.className = BASE_MARK_CLASS;
+			}
+		});
+		const activeEl = marks[safeIndex];
+		if (activeEl && typeof activeEl.scrollIntoView === "function") {
+			activeEl.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+		}
+	}, [activeMatchIndex, searchQuery, text]);
 
 	useEffect(() => {
 		if (!onAskSelection || typeof document === "undefined") {
@@ -121,7 +260,12 @@ export function LibraryMarkdown({
 	return (
 		<LibraryImageClickContext.Provider value={onImageClick}>
 			<MarkdownDisplayOnlyContext.Provider value={true}>
-				<div ref={containerRef} className="prose-sm max-w-none break-words text-sm leading-relaxed" data-lhzh-skip="" data-library-content="">
+				<div
+					ref={containerRef}
+					className={cn("max-w-none break-words", readerClassName || "prose-sm text-sm leading-relaxed")}
+					data-lhzh-skip=""
+					data-library-content=""
+				>
 					<ToolContentResponse
 						key={text}
 						mode="static"

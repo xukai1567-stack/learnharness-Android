@@ -6,8 +6,10 @@ import {
 	ArrowLeftIcon,
 	BookOpenIcon,
 	CheckSquareIcon,
+	ChevronDownIcon,
 	ChevronLeftIcon,
 	ChevronRightIcon,
+	ChevronUpIcon,
 	CloudIcon,
 	Columns2Icon,
 	DownloadIcon,
@@ -34,18 +36,27 @@ import {
 	UploadIcon,
 	XCircleIcon,
 	XIcon,
-	ZoomInIcon,
-	ZoomOutIcon,
 } from "lucide-react";
+import { ImageLightbox } from "./image-lightbox";
 import { LibraryMarkdown } from "./library-markdown";
 import { PdfPageCompare } from "./pdf-page-compare";
 import { StorageDialog } from "./storage-dialog";
 import { SyncDialog } from "./sync-dialog";
 import { CourseImportModal } from "./course-import-modal";
 import {
+	TextbookAiCompanion,
+	type TextbookCompanionContext,
+	type TextbookCompanionPrompt,
+} from "./textbook-ai-companion";
+import {
+	computeScrollPercent,
 	DEFAULT_LIBRARY_PARSER_SETTINGS,
+	DEFAULT_READER_PREFS,
 	findChapterIndexForPage,
 	isRemoteParserProvider,
+	parseReaderPrefs,
+	READER_PREFS_STORAGE_KEY,
+	readerPrefsClasses,
 	resolveParserEndpoint,
 	type BuiltinParserProviderId,
 	type DocumentParseOptions,
@@ -58,6 +69,9 @@ import {
 	type LibrarySearchHit,
 	type MergeReport,
 	type ParseJobState,
+	type ReaderFontSize,
+	type ReaderLineHeight,
+	type ReaderPrefs,
 } from "@/src/core";
 import { useSettingsDialog } from "@/components/settings/settings-dialog.tsx";
 import { SidebarToggle } from "@/components/sidebar";
@@ -228,10 +242,30 @@ export function LibraryView() {
 	const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 	const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
 	const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
-	const [lightboxZoom, setLightboxZoom] = useState(1);
 	const [planningLp, setPlanningLp] = useState(false);
 
+	// Deep reading enhancements: typography prefs, in-page search, scroll progress, AI companion
+	const [readerPrefs, setReaderPrefs] = useState<ReaderPrefs>(() => {
+		if (typeof window === "undefined") return { ...DEFAULT_READER_PREFS };
+		try {
+			return parseReaderPrefs(localStorage.getItem(READER_PREFS_STORAGE_KEY));
+		} catch {
+			return { ...DEFAULT_READER_PREFS };
+		}
+	});
+	const [typographyOpen, setTypographyOpen] = useState(false);
+	const [inPageSearchOpen, setInPageSearchOpen] = useState(false);
+	const [inPageSearchQuery, setInPageSearchQuery] = useState("");
+	const [inPageMatchCount, setInPageMatchCount] = useState(0);
+	const [inPageActiveMatch, setInPageActiveMatch] = useState(0);
+	const [readProgress, setReadProgress] = useState(0);
+	const [companionOpen, setCompanionOpen] = useState(false);
+	const [companionPendingPrompt, setCompanionPendingPrompt] = useState<TextbookCompanionPrompt | null>(null);
+
 	const moreMenuRef = useRef<HTMLDivElement>(null);
+	const typographyRef = useRef<HTMLDivElement>(null);
+	const inPageSearchInputRef = useRef<HTMLInputElement>(null);
+	const companionPromptSeqRef = useRef(0);
 	const detailScrollRef = useRef<HTMLDivElement>(null);
 	const pendingJumpRef = useRef<{ docId: string; pageNo: number; chapter?: string; openCompare?: boolean } | null>(null);
 	const restoredDocIdRef = useRef<string | null>(null);
@@ -310,6 +344,13 @@ export function LibraryView() {
 		setActiveChapterIdx(0);
 		setFallbackChunkIdx(0);
 		setMoreMenuOpen(false);
+		setTypographyOpen(false);
+		setInPageSearchOpen(false);
+		setInPageSearchQuery("");
+		setInPageMatchCount(0);
+		setInPageActiveMatch(0);
+		setReadProgress(0);
+		setCompanionPendingPrompt(null);
 		setLpLinks(null);
 		restoredDocIdRef.current = null;
 		if (activeDocId) {
@@ -322,8 +363,37 @@ export function LibraryView() {
 				.catch(() => {});
 		} else {
 			setDocDetail(null);
+			setCompanionOpen(false);
 		}
 	}, [activeDocId, fetchDocDetail]);
+
+	useEffect(() => {
+		try {
+			localStorage.setItem(READER_PREFS_STORAGE_KEY, JSON.stringify(readerPrefs));
+		} catch {}
+	}, [readerPrefs]);
+
+	useEffect(() => {
+		setInPageActiveMatch(0);
+		setReadProgress(0);
+	}, [activeChapterIdx, fallbackChunkIdx, detailTab]);
+
+	useEffect(() => {
+		if (!typographyOpen) return;
+		const onDown = (e: PointerEvent) => {
+			if (typographyRef.current && !typographyRef.current.contains(e.target as Node)) {
+				setTypographyOpen(false);
+			}
+		};
+		document.addEventListener("pointerdown", onDown);
+		return () => document.removeEventListener("pointerdown", onDown);
+	}, [typographyOpen]);
+
+	useEffect(() => {
+		if (inPageSearchOpen) {
+			inPageSearchInputRef.current?.focus();
+		}
+	}, [inPageSearchOpen]);
 
 	useEffect(() => {
 		if (!docDetail || docDetail.document.id !== activeDocId) return;
@@ -469,11 +539,14 @@ export function LibraryView() {
 		}
 	}, [activeDocId, activeChapterIdx, fallbackChunkIdx]);
 
-	// Wire layered Android system Back gesture: Lightbox -> More menu -> Privacy modal -> Mobile jobs -> Full-screen doc preview -> Search hits.
+	// Wire layered Android system Back gesture: Lightbox -> Popovers/Search/Companion -> Modals -> Full-screen doc preview -> Search hits.
 	useEffect(() => {
 		const win = window as Window & { __lhHandleAndroidBack?: () => boolean };
 		const handler = () => {
 			if (lightbox) { setLightbox(null); return true; }
+			if (typographyOpen) { setTypographyOpen(false); return true; }
+			if (inPageSearchOpen) { setInPageSearchOpen(false); setInPageSearchQuery(""); return true; }
+			if (companionOpen) { setCompanionOpen(false); return true; }
 			if (storageOpen) { setStorageOpen(false); return true; }
 			if (syncOpen) { setSyncOpen(false); return true; }
 			if (moreMenuOpen) { setMoreMenuOpen(false); return true; }
@@ -488,12 +561,51 @@ export function LibraryView() {
 	return () => {
 			if (win.__lhHandleAndroidBack === handler) delete win.__lhHandleAndroidBack;
 		};
-	}, [lightbox, storageOpen, syncOpen, moreMenuOpen, consentBatch, showMobileJobs, activeDocId, searchHits]);
+	}, [lightbox, typographyOpen, inPageSearchOpen, companionOpen, storageOpen, syncOpen, moreMenuOpen, consentBatch, showMobileJobs, activeDocId, searchHits]);
 
 	const openLightbox = (img: LightboxImage) => {
-		setLightboxZoom(1);
 		setLightbox(img);
 	};
+
+	const readerClassName = useMemo(() => readerPrefsClasses(readerPrefs), [readerPrefs]);
+
+	const companionContext = useMemo<TextbookCompanionContext | null>(() => {
+		if (!docDetail) return null;
+		const ch = docDetail.chapters[activeChapterIdx];
+		return {
+			docId: docDetail.document.id,
+			docTitle: docDetail.document.title,
+			chapterTitle: ch?.title,
+			pageNo: ch?.pageStart ?? undefined,
+		};
+	}, [docDetail, activeChapterIdx]);
+
+	const askCompanion = useCallback(
+		(text: string, opts?: { imageUrl?: string; imageAlt?: string }) => {
+			companionPromptSeqRef.current += 1;
+			setCompanionPendingPrompt({
+				id: companionPromptSeqRef.current,
+				text,
+				imageUrl: opts?.imageUrl,
+				imageAlt: opts?.imageAlt,
+			});
+			setCompanionOpen(true);
+		},
+		[],
+	);
+
+	const stepInPageMatch = useCallback(
+		(delta: number) => {
+			if (inPageMatchCount <= 0) return;
+			setInPageActiveMatch((prev) => ((prev + delta) % inPageMatchCount + inPageMatchCount) % inPageMatchCount);
+		},
+		[inPageMatchCount],
+	);
+
+	const handleMatchCountChange = useCallback((count: number) => {
+		setInPageMatchCount(count);
+		setInPageActiveMatch((prev) => (count <= 0 ? 0 : Math.min(prev, count - 1)));
+	}, []);
 
 	const startTeachingWithPrompt = (prompt: string) => {
 		try {
@@ -1518,8 +1630,13 @@ export function LibraryView() {
 					)}
 				</aside>
 
-				{/* Center: Search Results OR Document List (hidden on mobile when previewing a doc full-screen) */}
-				<section className={cn("flex min-h-0 flex-1 flex-col overflow-hidden md:border-r md:border-border", docDetail ? "hidden md:flex" : "flex")}>
+				{/* Center: Search Results OR Document List (hidden on mobile when previewing a doc full-screen, and on lg+ when AI Companion split-pane is open) */}
+				<section
+					className={cn(
+						"flex min-h-0 flex-1 flex-col overflow-hidden md:border-r md:border-border",
+						docDetail ? (companionOpen ? "hidden md:flex lg:hidden" : "hidden md:flex") : "flex",
+					)}
+				>
 					{visibleDocuments.length > 0 && searchHits === null && (
 						<div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-accent/30 px-3 py-2 text-xs">
 							<div className="flex items-center gap-2">
@@ -1716,9 +1833,14 @@ export function LibraryView() {
 					</div>
 				</section>
 
-				{/* Right Pane: Multimodal Document Detail & Preview (full-screen on mobile portrait) */}
+				{/* Right Pane: Multimodal Document Detail & Preview (full-screen on mobile portrait, split with AI Companion on lg+) */}
 				{docDetail && (
-					<aside className="flex min-h-0 flex-1 w-full flex-col overflow-hidden bg-background md:flex-none md:w-[46%]">
+					<aside
+						className={cn(
+							"flex min-h-0 flex-1 w-full flex-col overflow-hidden bg-background md:flex-none md:w-[46%]",
+							companionOpen && "lg:flex-1 lg:w-auto",
+						)}
+					>
 						<div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5 md:px-4">
 							<div className="flex min-w-0 items-center gap-2">
 								<Button
@@ -1738,13 +1860,111 @@ export function LibraryView() {
 									</p>
 								</div>
 							</div>
-							<div className="flex shrink-0 items-center gap-1.5">
+							<div className="flex shrink-0 items-center gap-1">
 								<Button
 									type="button"
 									size="sm"
-									variant="default"
+									variant={inPageSearchOpen ? "secondary" : "ghost"}
+									aria-label="页内搜索"
+									aria-expanded={inPageSearchOpen}
+									onClick={() => {
+										setInPageSearchOpen((open) => {
+											const next = !open;
+											if (next) {
+												setDetailTab("markdown");
+											} else {
+												setInPageSearchQuery("");
+											}
+											return next;
+										});
+									}}
+									className="h-7 w-7 shrink-0 p-0"
+								>
+									<SearchIcon className="size-3.5" />
+								</Button>
+								<div ref={typographyRef} className="relative shrink-0">
+									<Button
+										type="button"
+										size="sm"
+										variant={typographyOpen ? "secondary" : "ghost"}
+										aria-label="排版设置"
+										aria-expanded={typographyOpen}
+										onClick={() => setTypographyOpen((v) => !v)}
+										className="h-7 w-7 shrink-0 p-0 font-serif text-xs font-semibold"
+									>
+										Aa
+									</Button>
+									{typographyOpen && (
+										<div className="absolute right-0 top-8 z-30 w-56 rounded-lg border border-border bg-card p-3 text-xs shadow-xl">
+											<div className="space-y-2.5">
+												<div>
+													<div className="mb-1.5 text-[11px] font-medium text-muted-foreground">字号</div>
+													<div className="grid grid-cols-4 gap-1">
+														{([
+															{ id: "sm", label: "小" },
+															{ id: "base", label: "标准" },
+															{ id: "lg", label: "大" },
+															{ id: "xl", label: "特大" },
+														] as Array<{ id: ReaderFontSize; label: string }>).map((opt) => (
+															<button
+																key={opt.id}
+																type="button"
+																onClick={() => setReaderPrefs((p) => ({ ...p, fontSize: opt.id }))}
+																className={cn(
+																	"rounded border px-1.5 py-1 text-[11px] transition-colors",
+																	readerPrefs.fontSize === opt.id
+																		? "border-primary bg-primary text-primary-foreground font-medium"
+																		: "border-border bg-background text-muted-foreground hover:text-foreground",
+																)}
+															>
+																{opt.label}
+															</button>
+														))}
+													</div>
+												</div>
+												<div>
+													<div className="mb-1.5 text-[11px] font-medium text-muted-foreground">行距</div>
+													<div className="grid grid-cols-3 gap-1">
+														{([
+															{ id: "compact", label: "紧凑" },
+															{ id: "normal", label: "适中" },
+															{ id: "relaxed", label: "宽松" },
+														] as Array<{ id: ReaderLineHeight; label: string }>).map((opt) => (
+															<button
+																key={opt.id}
+																type="button"
+																onClick={() => setReaderPrefs((p) => ({ ...p, lineHeight: opt.id }))}
+																className={cn(
+																	"rounded border px-1.5 py-1 text-[11px] transition-colors",
+																	readerPrefs.lineHeight === opt.id
+																		? "border-primary bg-primary text-primary-foreground font-medium"
+																		: "border-border bg-background text-muted-foreground hover:text-foreground",
+																)}
+															>
+																{opt.label}
+															</button>
+														))}
+													</div>
+												</div>
+											</div>
+										</div>
+									)}
+								</div>
+								<Button
+									type="button"
+									size="sm"
+									variant={companionOpen ? "default" : "secondary"}
+									onClick={() => setCompanionOpen((v) => !v)}
+									className="h-7 shrink-0 whitespace-nowrap px-2 text-[11px]"
+								>
+									<SparklesIcon className="mr-1 size-3" /> AI 伴读
+								</Button>
+								<Button
+									type="button"
+									size="sm"
+									variant="outline"
 									onClick={() => startTeachingWithPrompt(promptForDocument(docDetail.document))}
-									className="h-7 shrink-0 whitespace-nowrap px-2.5 text-[11px]"
+									className="hidden h-7 shrink-0 whitespace-nowrap px-2 text-[11px] sm:inline-flex"
 								>
 									<SparklesIcon className="mr-1 size-3" /> 教学
 								</Button>
@@ -1894,7 +2114,109 @@ export function LibraryView() {
 							})}
 						</div>
 
-						<div ref={detailScrollRef} className="flex-1 overflow-y-auto p-4 text-xs">
+						{inPageSearchOpen && (
+							<div className="flex items-center gap-1.5 border-b border-border bg-muted/30 px-3 py-1.5 text-xs">
+								<SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+								<Input
+									ref={inPageSearchInputRef}
+									value={inPageSearchQuery}
+									onChange={(e) => {
+										setInPageSearchQuery(e.target.value);
+										setInPageActiveMatch(0);
+									}}
+									onKeyDown={(e) => {
+										if (e.key === "Enter") {
+											e.preventDefault();
+											stepInPageMatch(e.shiftKey ? -1 : 1);
+										} else if (e.key === "Escape") {
+											e.preventDefault();
+											setInPageSearchOpen(false);
+											setInPageSearchQuery("");
+										}
+									}}
+									placeholder="在当前章节搜索…"
+									className="h-7 flex-1 border-border/70 bg-background text-xs"
+								/>
+								{inPageSearchQuery.trim() && (
+									<span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-muted-foreground">
+										{inPageMatchCount > 0 ? `第 ${inPageActiveMatch + 1} / ${inPageMatchCount} 处` : "第 0 / 0 处"}
+									</span>
+								)}
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									disabled={inPageMatchCount <= 0}
+									onClick={() => stepInPageMatch(-1)}
+									aria-label="上一处匹配"
+									className="h-7 w-7 shrink-0 p-0"
+								>
+									<ChevronUpIcon className="size-3.5" />
+								</Button>
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									disabled={inPageMatchCount <= 0}
+									onClick={() => stepInPageMatch(1)}
+									aria-label="下一处匹配"
+									className="h-7 w-7 shrink-0 p-0"
+								>
+									<ChevronDownIcon className="size-3.5" />
+								</Button>
+								{inPageSearchQuery && (
+									<Button
+										type="button"
+										size="sm"
+										variant="ghost"
+										onClick={() => {
+											setInPageSearchQuery("");
+											setInPageActiveMatch(0);
+											inPageSearchInputRef.current?.focus();
+										}}
+										aria-label="清空搜索"
+										className="h-7 px-1.5 text-[11px] text-muted-foreground"
+									>
+										清空
+									</Button>
+								)}
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									onClick={() => {
+										setInPageSearchOpen(false);
+										setInPageSearchQuery("");
+									}}
+									aria-label="关闭页内搜索"
+									className="h-7 w-7 shrink-0 p-0"
+								>
+									<XIcon className="size-3.5" />
+								</Button>
+							</div>
+						)}
+
+						<div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+							<div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+								{/* Top Reading Progress Thin Bar (2.5px) */}
+								<div
+									aria-hidden="true"
+									className="h-[2.5px] w-full shrink-0 overflow-hidden bg-muted/50"
+								>
+									<div
+										className="h-full bg-primary/80 transition-[width] duration-150 ease-out"
+										style={{ width: `${readProgress}%` }}
+									/>
+								</div>
+
+								<div
+									ref={detailScrollRef}
+									onScroll={(e) => {
+										const el = e.currentTarget;
+										setReadProgress(computeScrollPercent(el.scrollTop, el.scrollHeight, el.clientHeight));
+									}}
+									className="flex-1 overflow-y-auto p-4 text-xs"
+								>
 							{docDetail.mergeReport && (
 								<details className="mb-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-[11px]">
 									<summary className="flex cursor-pointer items-center justify-between gap-2 font-medium text-foreground">
@@ -2027,13 +2349,12 @@ export function LibraryView() {
 											<div className="min-w-0">
 												<LibraryMarkdown
 													text={slice}
+													searchQuery={inPageSearchOpen ? inPageSearchQuery : ""}
+													activeMatchIndex={inPageActiveMatch}
+													onMatchCountChange={handleMatchCountChange}
+													readerClassName={readerClassName}
 													onAskSelection={(selectedText) => {
-														const ch = docDetail.chapters[activeChapterIdx];
-														const loc = ch
-															? `章节「${ch.title}」${ch.pageStart !== null ? `（P.${ch.pageStart}）` : ""}`
-															: "";
-														const prompt = `我在阅读教材《${docDetail.document.title}》${loc ? `的${loc}` : ""}时，对下面这段内容有疑问，请帮我深入讲解：\n\n> ${selectedText}`;
-														router.push(`/?topic=${encodeURIComponent(prompt)}`);
+														askCompanion(`我在阅读这一段内容时有疑问，请帮我深入讲解：\n\n> ${selectedText}`);
 													}}
 													onImageClick={(src, alt) =>
 														openLightbox({
@@ -2243,12 +2564,13 @@ export function LibraryView() {
 														size="sm"
 														variant="secondary"
 														onClick={() =>
-															startTeachingWithPrompt(
+															askCompanion(
 																promptForFigure(docDetail.document, {
 																	caption: fig.caption,
 																	figureId: fig.id,
 																	pageNo: fig.pageNo,
 																}),
+																{ imageUrl: src, imageAlt: fig.caption || fig.id },
 															)
 														}
 														className="mt-2 h-7 w-full whitespace-nowrap text-[11px]"
@@ -2448,111 +2770,44 @@ export function LibraryView() {
 									))}
 								</div>
 							)}
+								</div>
+							</div>
+
+							{companionContext && (
+								<TextbookAiCompanion
+									open={companionOpen}
+									onClose={() => setCompanionOpen(false)}
+									context={companionContext}
+									pendingPrompt={companionPendingPrompt}
+								/>
+							)}
 						</div>
 					</aside>
 				)}
 			</div>
 
-			{/* Full-Screen Dark Image Lightbox (1x-4x Zoom + Ask AI) */}
+			{/* Full-Screen Pinch/Double-Tap Zoomable Image Lightbox */}
 			{lightbox && (
-				<div
-					role="dialog"
-					aria-modal="true"
-					aria-label="原图放大预览"
-					className="fixed inset-0 z-50 flex flex-col bg-black/92 text-white"
-				>
-					<div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5 text-xs">
-						<div className="flex items-center gap-1.5">
-							<Button
-								type="button"
-								size="sm"
-								variant="ghost"
-								disabled={lightboxZoom <= 1}
-								onClick={() => setLightboxZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
-								className="h-8 w-8 p-0 text-white hover:bg-white/15"
-								aria-label="缩小"
-							>
-								<ZoomOutIcon className="size-4" />
-							</Button>
-							<button
-								type="button"
-								onClick={() => setLightboxZoom(1)}
-								className="min-w-12 rounded bg-white/10 px-2 py-1 font-mono text-[11px] hover:bg-white/20"
-							>
-								{Math.round(lightboxZoom * 100)}%
-							</button>
-							<Button
-								type="button"
-								size="sm"
-								variant="ghost"
-								disabled={lightboxZoom >= 4}
-								onClick={() => setLightboxZoom((z) => Math.min(4, Number((z + 0.5).toFixed(1))))}
-								className="h-8 w-8 p-0 text-white hover:bg-white/15"
-								aria-label="放大"
-							>
-								<ZoomInIcon className="size-4" />
-							</Button>
-						</div>
-						<Button
-							type="button"
-							size="sm"
-							variant="ghost"
-							onClick={() => setLightbox(null)}
-							className="h-8 w-8 p-0 text-white hover:bg-white/15"
-							aria-label="关闭原图"
-						>
-							<XIcon className="size-4" />
-						</Button>
-					</div>
-
-					<div
-						className="flex flex-1 items-center justify-center overflow-auto p-4"
-						onClick={(e) => {
-							if (e.target === e.currentTarget && lightboxZoom === 1) setLightbox(null);
-						}}
-					>
-						{/* eslint-disable-next-line @next/next/no-img-element */}
-						<img
-							src={lightbox.src}
-							alt={lightbox.caption || "教材插图"}
-							style={{
-								width: `${lightboxZoom * 100}%`,
-								maxWidth: lightboxZoom === 1 ? "100%" : "none",
-							}}
-							className="rounded object-contain transition-[width] duration-150"
-						/>
-					</div>
-
-					<div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-black/60 px-4 py-3 text-xs">
-						<div className="min-w-0 flex-1">
-							{lightbox.caption && <div className="truncate font-medium">{lightbox.caption}</div>}
-							{lightbox.pageNo !== null && lightbox.pageNo !== undefined && (
-								<div className="mt-0.5 font-mono text-[11px] text-white/70">原始 PDF 第 {lightbox.pageNo} 页</div>
-							)}
-						</div>
-						{docDetail && (
-							<Button
-								type="button"
-								size="sm"
-								onClick={() => {
-									const doc = docDetail.document;
-									const fig = lightbox;
-									setLightbox(null);
-									startTeachingWithPrompt(
-										promptForFigure(doc, {
-											caption: fig.caption,
-											figureId: fig.figureId,
-											pageNo: fig.pageNo,
-										}),
-									);
-								}}
-								className="h-8 shrink-0 whitespace-nowrap bg-white text-black hover:bg-white/90"
-							>
-								<SparklesIcon className="mr-1.5 size-3.5" /> 向 AI 提问此图
-							</Button>
-						)}
-					</div>
-				</div>
+				<ImageLightbox
+					src={lightbox.src}
+					alt={lightbox.caption}
+					pageNo={lightbox.pageNo}
+					onClose={() => setLightbox(null)}
+					onAskImage={
+						docDetail
+							? (src, alt) => {
+								askCompanion(
+									promptForFigure(docDetail.document, {
+										caption: alt,
+										figureId: lightbox.figureId,
+										pageNo: lightbox.pageNo,
+									}),
+									{ imageUrl: src, imageAlt: alt },
+								);
+							}
+							: undefined
+					}
+				/>
 			)}
 
 			{/* Batch Classify to Course / Subfolder Modal */}

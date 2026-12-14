@@ -73,6 +73,13 @@ export { customProviderGet, customProviderMutation } from "./custom-provider-htt
 export * from "./backup-restore.ts";
 export { readBackupDownload, stageBackupDownload } from "./backup-downloads.ts";
 export { AndroidAttachmentError, readAndroidWorkspaceFolderFiles, saveAndroidAttachmentChunk, saveAndroidAttachments } from "./android-attachments.ts";
+export * from "./android-share.ts";
 export * from "./library/index.ts";
 export { readMineruAuth, writeMineruAuth, type MineruAuth } from "../store/auth.ts";
 export { readExams, createExam, updateExam, deleteExam } from "../store/exams.ts";
+export {
+	buildExamReviewPrompt,
+	resolveExamReviewTarget,
+	type ExamReviewTarget,
+	type ExamReviewTargetDeps,
+} from "./exams/review-target.ts";

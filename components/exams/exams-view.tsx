@@ -9,6 +9,7 @@ import {
 	ChevronLeftIcon,
 	ChevronRightIcon,
 	ClockIcon,
+	Loader2Icon,
 	MapPinIcon,
 	PencilIcon,
 	PlusIcon,
@@ -90,6 +91,8 @@ export function ExamsView() {
 	const [saving, setSaving] = useState(false);
 	const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 	const [importOpen, setImportOpen] = useState(false);
+	const [reviewingExamId, setReviewingExamId] = useState<string | null>(null);
+	const [redirectingReview, setRedirectingReview] = useState(false);
 
 	const loadExams = useCallback(async () => {
 		try {
@@ -119,6 +122,68 @@ export function ExamsView() {
 			setViewMonth0(Number(d.slice(5, 7)) - 1);
 		}
 	}, []);
+
+	useEffect(() => {
+		if (typeof window === "undefined") return;
+		const qs = new URLSearchParams(window.location.search);
+		const reviewParam = qs.get("review")?.trim();
+		if (!reviewParam) return;
+		let cancelled = false;
+		setRedirectingReview(true);
+		setNotice({ kind: "ok", text: "正在为你定位考前复习进度…" });
+		void (async () => {
+			try {
+				const res = await fetch(`/api/exams/${encodeURIComponent(reviewParam)}/review-target`, {
+					cache: "no-store",
+				});
+				if (!res.ok) throw new Error("Failed to resolve review target");
+				const data = (await res.json()) as { target?: { url?: string } };
+				if (cancelled) return;
+				const url =
+					typeof data.target?.url === "string" &&
+					data.target.url.startsWith("/") &&
+					!data.target.url.startsWith("//")
+						? data.target.url
+						: "/exams";
+				if (url === "/exams") {
+					setRedirectingReview(false);
+					setNotice(null);
+				}
+				router.replace(url);
+			} catch {
+				if (cancelled) return;
+				setRedirectingReview(false);
+				setNotice({ kind: "err", text: "未能定位复习入口，已返回考试日程" });
+				router.replace("/exams");
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	}, [router]);
+
+	const handleStartReview = useCallback(async (exam: ExamRecord, daysLeft: number) => {
+		const fallbackUrl = `/?topic=${encodeURIComponent(buildExamReviewPrompt(exam, daysLeft))}`;
+		setReviewingExamId(exam.id);
+		try {
+			const res = await fetch(`/api/exams/${encodeURIComponent(exam.id)}/review-target`, {
+				cache: "no-store",
+			});
+			if (!res.ok) throw new Error("Failed to resolve review target");
+			const data = (await res.json()) as { target?: { url?: string } };
+			const url =
+				typeof data.target?.url === "string" &&
+				data.target.url.startsWith("/") &&
+				!data.target.url.startsWith("//")
+					? data.target.url
+					: fallbackUrl;
+			router.push(url);
+		} catch {
+			router.push(fallbackUrl);
+		} finally {
+			setReviewingExamId((prev) => (prev === exam.id ? null : prev));
+		}
+	}, [router]);
 
 	useEffect(() => {
 		if (!formOpen) return;
@@ -278,7 +343,10 @@ export function ExamsView() {
 							: "border-destructive/40 bg-destructive/10 text-destructive",
 					)}
 				>
-					<span>{notice.text}</span>
+					<span className="inline-flex items-center gap-1.5">
+						{redirectingReview && <Loader2Icon className="size-3.5 animate-spin" />}
+						{notice.text}
+					</span>
 					<button type="button" onClick={() => setNotice(null)} className="opacity-70 hover:opacity-100">
 						<XIcon className="size-3.5" />
 					</button>
@@ -453,10 +521,16 @@ export function ExamsView() {
 													{dLeft >= 0 && (
 														<button
 															type="button"
-															onClick={() => router.push(`/?topic=${encodeURIComponent(buildExamReviewPrompt(exam, dLeft))}`)}
-															className="inline-flex items-center gap-1 rounded bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-primary/25"
+															disabled={reviewingExamId === exam.id}
+															onClick={() => void handleStartReview(exam, dLeft)}
+															className="inline-flex items-center gap-1 rounded bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-primary/25 disabled:opacity-60"
 														>
-															<SparklesIcon className="size-3" /> 考前复习
+															{reviewingExamId === exam.id ? (
+																<Loader2Icon className="size-3 animate-spin" />
+															) : (
+																<SparklesIcon className="size-3" />
+															)}{" "}
+															考前复习
 														</button>
 													)}
 													{exam.courseName && (

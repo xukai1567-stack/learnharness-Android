@@ -22,17 +22,26 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import org.json.*;
 
 public class MainActivity extends Activity {
     private static final String TAG = "LearnHarness";
     static final String EXTRA_OPEN_OPS = "ai.learnharness.android.OPEN_OPS";
+    public static final String EXTRA_INITIAL_PATH = "lh_initial_path";
     private WebView web;
+    private String pendingInitialPath;
     private LinearLayout splashContainer;
     private TextView status;
     private TextView opsHandle;
     private FrameLayout root;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService shareExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "learnharness-share-intake");
+        t.setDaemon(true);
+        return t;
+    });
     private ValueCallback<Uri[]> fileCallback;
     private WebMessagePort exportPort;
     private PermissionRequest audioRequest;
@@ -98,8 +107,14 @@ public class MainActivity extends Activity {
         requestNotificationPermissionIfNeeded();
         startForegroundService(new Intent(this, RuntimeService.class));
         handler.post(this::awaitRuntime);
-        if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_OPEN_OPS, false)) {
-            handler.post(this::openOpsPanel);
+        if (getIntent() != null) {
+            pendingInitialPath = sanitizeInitialPath(getIntent().getStringExtra(EXTRA_INITIAL_PATH));
+            if (getIntent().getBooleanExtra(EXTRA_OPEN_OPS, false)) {
+                handler.post(this::openOpsPanel);
+            }
+            if (state == null && ShareIntake.isShareIntent(getIntent())) {
+                handleShareIntent(getIntent());
+            }
         }
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, () -> {
             if (web == null) { handleRootBack(); return; }
@@ -140,9 +155,68 @@ public class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (intent != null && intent.getBooleanExtra(EXTRA_OPEN_OPS, false)) {
-            handler.post(this::openOpsPanel);
+        if (intent != null) {
+            if (ShareIntake.isShareIntent(intent)) {
+                handleShareIntent(intent);
+            } else {
+                navigateToAppPath(intent.getStringExtra(EXTRA_INITIAL_PATH));
+            }
+            if (intent.getBooleanExtra(EXTRA_OPEN_OPS, false)) {
+                handler.post(this::openOpsPanel);
+            }
         }
+    }
+
+    private void navigateToAppPath(String rawPath) {
+        String path = sanitizeInitialPath(rawPath);
+        if (path == null) return;
+        if (web != null && RuntimeService.ready && RuntimeService.origin != null) {
+            pendingInitialPath = null;
+            web.loadUrl(RuntimeService.origin + path);
+        } else {
+            pendingInitialPath = path;
+        }
+    }
+
+    private void handleShareIntent(Intent intent) {
+        if (!ShareIntake.isShareIntent(intent)) return;
+        final Intent shareIntent = new Intent(intent);
+        final Context appContext = getApplicationContext();
+        shareExecutor.execute(() -> {
+            try {
+                ShareIntake.IntakeResult result = ShareIntake.ingest(appContext, shareIntent);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    navigateToAppPath("/share?id=" + result.batchId);
+                });
+            } catch (Exception error) {
+                Log.w(TAG, "Share intake failed", error);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Toast.makeText(this, "无法读取分享内容，请重试", Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
+    }
+
+    static String sanitizeInitialPath(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || !trimmed.startsWith("/") || trimmed.startsWith("//")) return null;
+        if (trimmed.indexOf('\r') >= 0 || trimmed.indexOf('\n') >= 0) return null;
+        return trimmed;
+    }
+
+    private void syncExamsInBackground() {
+        final Context appContext = getApplicationContext();
+        new Thread(() -> {
+            try {
+                ExamReminderScheduler.syncAll(appContext);
+                ExamWidgetProvider.updateAllWidgets(appContext);
+            } catch (Exception error) {
+                Log.w(TAG, "Exam reminder/widget sync failed", error);
+            }
+        }, "learnharness-exam-sync").start();
     }
 
     private void registerOpsShortcut() {
@@ -268,6 +342,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         RuntimeService.cancelIdleStop();
+        syncExamsInBackground();
         if (web == null || RuntimeService.ready) return;
         loaded = false;
         root.removeView(web);
@@ -277,6 +352,11 @@ public class MainActivity extends Activity {
         status.setVisibility(View.VISIBLE);
         startForegroundService(new Intent(this, RuntimeService.class));
         handler.postDelayed(this::awaitRuntime, 250);
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        syncExamsInBackground();
     }
 
     @Override protected void onStop() {
@@ -480,7 +560,9 @@ public class MainActivity extends Activity {
         });
         root.addView(web, 0, new FrameLayout.LayoutParams(-1, -1));
         if (opsHandle != null) opsHandle.bringToFront();
-        web.loadUrl(RuntimeService.origin);
+        String initialPath = pendingInitialPath;
+        pendingInitialPath = null;
+        web.loadUrl(initialPath != null ? RuntimeService.origin + initialPath : RuntimeService.origin);
     }
 
     private void launchFolderPicker(String reqId) {
@@ -632,6 +714,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        shareExecutor.shutdown();
         if (fileCallback != null) fileCallback.onReceiveValue(null);
         if (audioRequest != null) audioRequest.deny();
         if (exportPort != null) exportPort.close();
