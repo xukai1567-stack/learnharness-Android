@@ -23,7 +23,7 @@ import javax.security.auth.x500.X500Principal;
  */
 public final class LanIdentityManager {
     private static final String KEYSTORE_PROVIDER = "AndroidKeyStore";
-    private static final String KEY_ALIAS = "learnharness_lan_ec_p256_v1";
+    private static final String KEY_ALIAS = "learnharness_lan_ec_p256_v2";
     private static final long CERT_VALIDITY_MS = 10L * 365L * 24L * 60L * 60L * 1000L;
 
     private PrivateKey privateKey;
@@ -78,7 +78,11 @@ public final class LanIdentityManager {
                 KEY_ALIAS,
                 KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
                 .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
-                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setDigests(
+                        KeyProperties.DIGEST_SHA256,
+                        KeyProperties.DIGEST_SHA384,
+                        KeyProperties.DIGEST_SHA512,
+                        KeyProperties.DIGEST_NONE)
                 .setCertificateSubject(new X500Principal("CN=LearnHarness-LAN"))
                 .setCertificateSerialNumber(BigInteger.valueOf(now.getTime()))
                 .setCertificateNotBefore(now)

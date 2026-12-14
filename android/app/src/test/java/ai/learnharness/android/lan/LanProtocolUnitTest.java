@@ -272,6 +272,34 @@ public class LanProtocolUnitTest {
         }
     }
 
+    @Test
+    public void testMultiChunkOffsetWriteAndFullFileSha256() throws Exception {
+        int totalSize = 2 * 1024 * 1024 + 512 * 1024; // 2.5 MiB (> 2 MiB)
+        byte[] expected = new byte[totalSize];
+        for (int i = 0; i < totalSize; i++) {
+            expected[i] = (byte) ((i * 31 + 7) & 0xFF);
+        }
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        byte[] expectedDigest = md.digest(expected);
+
+        File dest = new File(tempFolder.getRoot(), "multi-chunk-2.5mb.bin");
+        int chunkSize = 1024 * 1024; // 1 MiB
+        // Write chunks out of order by offset to ensure seek(offset) never overwrites earlier chunks
+        int[] offsets = new int[]{2 * chunkSize, 0, chunkSize};
+        for (int offset : offsets) {
+            int len = Math.min(chunkSize, totalSize - offset);
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(dest, "rw")) {
+                raf.seek(offset);
+                raf.write(expected, offset, len);
+            }
+        }
+
+        assertEquals(totalSize, dest.length());
+        byte[] actual = Files.readAllBytes(dest.toPath());
+        byte[] actualDigest = java.security.MessageDigest.getInstance("SHA-256").digest(actual);
+        assertArrayEquals(expectedDigest, actualDigest);
+    }
+
     private LanIdentityManager generateTestIdentity(String alias) throws Exception {
         File ksFile = new File(tempFolder.getRoot(), alias + ".p12");
         String keytool = System.getProperty("java.home") + File.separator + "bin" + File.separator + "keytool";

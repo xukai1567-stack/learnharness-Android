@@ -374,6 +374,7 @@ export interface LanTransferProgress {
 	completedFiles: number;
 	totalBytes: number;
 	transferredBytes: number;
+	speedBytesPerSec: number;
 	currentFile: string | null;
 	error: string | null;
 	startedAt: string;
@@ -481,12 +482,14 @@ export async function executeLanTransfer(opts: {
 		relPath: string;
 		targetPath: string;
 		expectedSha256: string;
+		onProgress?: (deltaBytes: number) => void;
 	}) => Promise<{ ok: boolean; bytesWritten: number; sha256?: string; error?: string }>;
 	localExcludedDocIds?: Set<string>;
 	deletedDocTombstones?: Set<string>;
 	parsedSubdir?: string;
 }): Promise<{ progress: LanTransferProgress; plan: MissingTransferPlan }> {
-	const now = new Date().toISOString();
+	const startedMs = Date.now();
+	const now = new Date(startedMs).toISOString();
 	const plan = await computeMissingTransferPlan({
 		manifest: opts.manifest,
 		localDocDir: opts.localDocDir,
@@ -502,6 +505,7 @@ export async function executeLanTransfer(opts: {
 		completedFiles: 0,
 		totalBytes: plan.missingBytes,
 		transferredBytes: 0,
+		speedBytesPerSec: 0,
 		currentFile: null,
 		error: null,
 		startedAt: now,
@@ -527,11 +531,24 @@ export async function executeLanTransfer(opts: {
 			const stagedPath = path.join(stagingDir, safeRel);
 			await fsp.mkdir(path.dirname(stagedPath), { recursive: true });
 
+			let fileReportedBytes = 0;
+			const updateSpeed = () => {
+				const elapsedSec = Math.max(0.001, (Date.now() - startedMs) / 1000);
+				progress.speedBytesPerSec = Math.round(progress.transferredBytes / elapsedSec);
+				progress.updatedAt = new Date().toISOString();
+			};
+
 			const res = await opts.downloadFile({
 				docId: opts.manifest.docId,
 				relPath: safeRel,
 				targetPath: stagedPath,
 				expectedSha256: entry.sha256,
+				onProgress: (deltaBytes: number) => {
+					const delta = Math.max(0, deltaBytes);
+					fileReportedBytes += delta;
+					progress.transferredBytes += delta;
+					updateSpeed();
+				},
 			});
 			if (!res.ok) {
 				throw new Error(res.error || `Failed to download ${safeRel}`);
@@ -542,8 +559,10 @@ export async function executeLanTransfer(opts: {
 			}
 
 			progress.completedFiles += 1;
-			progress.transferredBytes += entry.sizeBytes;
-			progress.updatedAt = new Date().toISOString();
+			if (fileReportedBytes < entry.sizeBytes) {
+				progress.transferredBytes += entry.sizeBytes - fileReportedBytes;
+			}
+			updateSpeed();
 		}
 
 		for (const entry of plan.filesToTransfer) {

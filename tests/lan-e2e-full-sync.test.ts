@@ -227,6 +227,8 @@ test("LAN E2E full sync: pairing, 201->56 reading progress, renames, exams, QDVL
 
 		assert.equal(progress.status, "completed");
 		assert.equal(progress.completedFiles, 2);
+		assert.ok(progress.speedBytesPerSec >= 0);
+		assert.equal(progress.transferredBytes, progress.totalBytes);
 		assert.equal(getLanTransferProgress(transferId)?.status, "completed");
 		assert.equal(
 			fs.readFileSync(path.join(localDocADir, "physics.pdf")).equals(bigPdf),
@@ -235,6 +237,100 @@ test("LAN E2E full sync: pairing, 201->56 reading progress, renames, exams, QDVL
 		assert.equal(
 			fs.readFileSync(path.join(localDocADir, "images", "fig1.png"), "utf8"),
 			"PNG_DATA",
+		);
+	} finally {
+		storeA.close();
+		storeB.close();
+		fs.rmSync(dirA, { recursive: true, force: true });
+		fs.rmSync(dirB, { recursive: true, force: true });
+	}
+});
+
+test("LAN contract: missingBooks fields, >2 MiB multi-chunk download with speedBytesPerSec, and status shape", async () => {
+	const dirA = makeTempDir("lh-lan-contract-a-");
+	const dirB = makeTempDir("lh-lan-contract-b-");
+	const storeA = new QdvlStore(path.join(dirA, "qdvl.sqlite"));
+	const storeB = new QdvlStore(path.join(dirB, "qdvl.sqlite"));
+
+	try {
+		storeA.upsertLanPeer({
+			peerKeyId: "peer_b",
+			displayName: "Tablet B",
+			certSha256: "sha_b",
+		});
+
+		// 1. Verify missingBooks contract fields
+		const res = applyLanControlExchange(
+			storeA,
+			{
+				peerKeyId: "peer_b",
+				deviceName: "Tablet B",
+				sentAt: new Date().toISOString(),
+				courses: [],
+				readingPositions: [],
+				books: [
+					{
+						docId: "doc_large",
+						docSha256: "sha_large",
+						title: "Large Textbook",
+						courseSyncId: null,
+						totalBytes: 2_600_000,
+						parsedReady: true,
+						figureCount: 0,
+					},
+				],
+			},
+			{ dataDir: dirA, localBooks: [] },
+		);
+		assert.equal(res.missingBooks.length, 1);
+		const missing = res.missingBooks[0]!;
+		assert.equal(missing.docId, "doc_large");
+		assert.equal(missing.title, "Large Textbook");
+		assert.equal(missing.totalBytes, 2_600_000);
+		assert.equal(missing.missingBytes, 2_600_000);
+		assert.equal(missing.peerKeyId, "peer_b");
+
+		// 2. Verify >2 MiB multi-chunk download (3 chunks of 1 MiB) + real-time progress
+		const docBDir = path.join(dirB, "docs", "doc_large");
+		fs.mkdirSync(docBDir, { recursive: true });
+		const over2MiB = Buffer.alloc(2 * 1024 * 1024 + 300_000, 0x42);
+		fs.writeFileSync(path.join(docBDir, "large.pdf"), over2MiB);
+
+		const manifestB = await buildDocTransferManifest(docBDir, "doc_large");
+
+		let chunkCount = 0;
+		const localDocADir = path.join(dirA, "docs", "doc_large");
+		const { progress } = await executeLanTransfer({
+			transferId: "tr_over_2mib",
+			manifest: manifestB,
+			localDocDir: localDocADir,
+			downloadFile: async (req) => {
+				const outFd = fs.openSync(req.targetPath, "w");
+				let offset = 0;
+				try {
+					while (true) {
+						const chunk = await readDocTransferChunk(docBDir, req.relPath, offset, LAN_CHUNK_SIZE);
+						if (chunk.length === 0) break;
+						chunkCount++;
+						fs.writeSync(outFd, chunk.data, 0, chunk.length, offset);
+						offset += chunk.length;
+						req.onProgress?.(chunk.length);
+						if (offset >= chunk.totalBytes) break;
+					}
+				} finally {
+					fs.closeSync(outFd);
+				}
+				return { ok: true, bytesWritten: offset };
+			},
+		});
+
+		assert.ok(chunkCount >= 3, `Expected >= 3 chunks for >2 MiB file, got ${chunkCount}`);
+		assert.equal(progress.status, "completed");
+		assert.equal(progress.transferredBytes, over2MiB.length);
+		assert.ok(progress.speedBytesPerSec > 0);
+		assert.equal(
+			fs.readFileSync(path.join(localDocADir, "large.pdf")).equals(over2MiB),
+			true,
 		);
 	} finally {
 		storeA.close();

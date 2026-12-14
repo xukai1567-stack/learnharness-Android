@@ -765,7 +765,8 @@ public class MainActivity extends Activity {
                                         payload.port,
                                         payload.peerKeyId,
                                         payload.token,
-                                        android.os.Build.MODEL);
+                                        android.os.Build.MODEL,
+                                        svc.getBoundPort());
                         if (!pairRes.paired) {
                             String errMsg = pairRes.error != null ? pairRes.error : "无法连接对方设备";
                             runOnUiThread(() -> replyBridgeResult(reqId, null, "局域网配对失败: " + errMsg));

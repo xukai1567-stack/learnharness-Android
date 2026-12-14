@@ -2,6 +2,7 @@ package ai.learnharness.android.lan;
 
 import android.content.Context;
 import android.os.Build;
+import android.util.Log;
 
 import org.json.JSONObject;
 
@@ -259,7 +260,9 @@ public final class LanSyncService {
                     return;
                 }
                 pairingManager.addPairedPeer(peerKeyId);
-                notifyNodePeerPaired(peerKeyId, req.optString("deviceName", ""));
+                String clientIp = s.getInetAddress() != null ? s.getInetAddress().getHostAddress() : "";
+                int clientPort = req.optInt("port", 0);
+                notifyNodePeerPaired(peerKeyId, req.optString("deviceName", ""), clientIp, clientPort);
                 JSONObject resp = new JSONObject();
                 resp.put("paired", true);
                 resp.put("peerKeyId", identityManager.getPeerKeyId());
@@ -302,19 +305,28 @@ public final class LanSyncService {
 
             byte[] body = readExactBytes(in, contentLength);
             forwardToLocalNode(method, path, peerKeyId, body, s.getOutputStream());
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w("LanSyncService", "handleClient error: " + t.getMessage(), t);
         }
     }
 
-    private void notifyNodePeerPaired(String peerKeyId, String deviceName) {
+    private void notifyNodePeerPaired(String peerKeyId, String deviceName, String host, int port) {
         if (nodePort <= 0) {
             return;
         }
         try {
             JSONObject payload = new JSONObject();
             payload.put("peerKeyId", peerKeyId);
+            payload.put("certSha256", peerKeyId);
             if (deviceName != null && !deviceName.isEmpty()) {
+                payload.put("displayName", deviceName);
                 payload.put("deviceName", deviceName);
+            }
+            if (host != null && !host.isEmpty()) {
+                payload.put("host", host);
+            }
+            if (port > 0) {
+                payload.put("port", port);
             }
             URL url = new URL("http://127.0.0.1:" + nodePort + INTERNAL_PREFIX + "peer-paired");
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -330,7 +342,8 @@ public final class LanSyncService {
             }
             conn.getResponseCode();
             conn.disconnect();
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w("LanSyncService", "handleClient error: " + t.getMessage(), t);
         }
     }
 
@@ -496,7 +509,8 @@ public final class LanSyncService {
                     }
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w("LanSyncService", "handleClient error: " + t.getMessage(), t);
         }
         List<String> result = new ArrayList<>(preferred);
         for (String ip : secondary) {

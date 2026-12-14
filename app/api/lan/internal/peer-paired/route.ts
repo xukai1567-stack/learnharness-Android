@@ -11,16 +11,17 @@ export async function POST(req: NextRequest) {
 	const body = (await req.json().catch(() => null)) as {
 		peerKeyId?: string;
 		displayName?: string;
+		deviceName?: string;
 		certSha256?: string;
 		host?: string;
 		port?: number;
 	} | null;
 
-	const peerKeyId = body?.peerKeyId?.trim();
-	const displayName = body?.displayName?.trim() || "LAN Peer";
-	const certSha256 = body?.certSha256?.trim();
+	const peerKeyId = body?.peerKeyId?.trim() || req.headers.get("x-lan-peer-key-id")?.trim();
+	const displayName = body?.displayName?.trim() || body?.deviceName?.trim() || "LAN Peer";
+	const certSha256 = (body?.certSha256 || peerKeyId)?.trim();
 	if (!peerKeyId || !certSha256) {
-		return NextResponse.json({ error: "peerKeyId and certSha256 are required" }, { status: 400 });
+		return NextResponse.json({ error: "peerKeyId is required" }, { status: 400 });
 	}
 
 	const store = new QdvlStore();

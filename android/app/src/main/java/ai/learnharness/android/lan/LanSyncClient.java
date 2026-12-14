@@ -9,7 +9,10 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 import javax.net.ssl.SSLSocket;
 
@@ -19,6 +22,7 @@ import javax.net.ssl.SSLSocket;
  */
 public final class LanSyncClient {
     private static final int DEFAULT_TIMEOUT_MS = 10_000;
+    private static final int PAIR_TIMEOUT_MS = 4_000;
 
     public static final class PairResult {
         public final boolean paired;
@@ -59,42 +63,58 @@ public final class LanSyncClient {
 
     public PairResult pairWithPeer(List<String> hosts, int port, String expectedPeerKeyId,
                                    String token, String selfDeviceName) {
+        return pairWithPeer(hosts, port, expectedPeerKeyId, token, selfDeviceName, 0);
+    }
+
+    public PairResult pairWithPeer(List<String> hosts, int port, String expectedPeerKeyId,
+                                   String token, String selfDeviceName, int selfPort) {
         if (hosts == null || hosts.isEmpty() || port <= 0 || expectedPeerKeyId == null || expectedPeerKeyId.isEmpty()) {
             return new PairResult(false, "", port, expectedPeerKeyId, "", "Invalid pairing target");
         }
-        String lastError = "Connection failed";
+        Set<String> uniqueHosts = new LinkedHashSet<>();
         for (String host : hosts) {
-            if (host == null || host.trim().isEmpty()) {
-                continue;
+            if (host != null && !host.trim().isEmpty()) {
+                uniqueHosts.add(host.trim());
             }
+        }
+        if (uniqueHosts.isEmpty()) {
+            return new PairResult(false, "", port, expectedPeerKeyId, "", "No valid host candidates");
+        }
+        List<String> errors = new ArrayList<>();
+        String firstHost = uniqueHosts.iterator().next();
+        for (String host : uniqueHosts) {
             try {
                 JSONObject req = new JSONObject();
                 req.put("token", token);
                 if (selfDeviceName != null && !selfDeviceName.isEmpty()) {
                     req.put("deviceName", selfDeviceName);
                 }
+                if (selfPort > 0) {
+                    req.put("port", selfPort);
+                }
                 byte[] reqBytes = req.toString().getBytes(StandardCharsets.UTF_8);
-                HttpResponse resp = sendRequest(host.trim(), port, expectedPeerKeyId, true,
-                        "POST", "/lan/pair", reqBytes, DEFAULT_TIMEOUT_MS);
+                HttpResponse resp = sendRequest(host, port, expectedPeerKeyId, true,
+                        "POST", "/lan/pair", reqBytes, PAIR_TIMEOUT_MS);
                 String bodyStr = new String(resp.body, StandardCharsets.UTF_8);
                 JSONObject json = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
                 if (resp.status >= 200 && resp.status < 300 && json.optBoolean("paired", false)) {
                     pairingManager.addPairedPeer(expectedPeerKeyId);
                     return new PairResult(
                             true,
-                            host.trim(),
+                            host,
                             port,
                             expectedPeerKeyId,
                             json.optString("deviceName", ""),
                             null
                     );
                 }
-                lastError = "HTTP " + resp.status + ": " + json.optString("error", bodyStr);
+                errors.add(host + ": HTTP " + resp.status + " " + json.optString("error", bodyStr));
             } catch (Exception e) {
-                lastError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                errors.add(host + ": " + msg);
             }
         }
-        return new PairResult(false, hosts.get(0), port, expectedPeerKeyId, "", lastError);
+        return new PairResult(false, firstHost, port, expectedPeerKeyId, "", String.join("; ", errors));
     }
 
     public JSONObject pingPeer(String host, int port, String expectedPeerKeyId) throws Exception {

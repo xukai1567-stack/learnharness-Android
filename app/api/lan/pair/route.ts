@@ -8,6 +8,8 @@ export async function POST(req: NextRequest) {
 		peerKeyId?: string;
 		deviceName?: string;
 		fingerprint?: string;
+		host?: string;
+		port?: number;
 	};
 	const peerKeyId = body.peerKeyId?.trim();
 	const fingerprint = (body.fingerprint || peerKeyId)?.trim();
@@ -19,11 +21,14 @@ export async function POST(req: NextRequest) {
 	}
 	const store = new QdvlStore();
 	try {
-		const peer = store.upsertLanPeer({
+		let peer = store.upsertLanPeer({
 			peerKeyId,
 			displayName: body.deviceName || "Android Device",
 			certSha256: fingerprint,
 		});
+		if (body.host?.trim() && typeof body.port === "number" && body.port > 0) {
+			peer = store.updateLanPeerEndpoint(peerKeyId, body.host.trim(), body.port) ?? peer;
+		}
 		setSyncMode("lan_only");
 		return NextResponse.json({ peer, syncMode: "lan_only" });
 	} finally {

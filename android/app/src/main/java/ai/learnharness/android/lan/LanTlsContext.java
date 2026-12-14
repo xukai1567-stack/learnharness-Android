@@ -59,9 +59,6 @@ public final class LanTlsContext {
         socket.connect(new java.net.InetSocketAddress(host, port), timeoutMs);
         socket.setSoTimeout(timeoutMs);
         socket.setEnabledProtocols(new String[]{TLS_PROTOCOL});
-        SSLParameters params = socket.getSSLParameters();
-        params.setNeedClientAuth(true);
-        socket.setSSLParameters(params);
         socket.startHandshake();
         return socket;
     }

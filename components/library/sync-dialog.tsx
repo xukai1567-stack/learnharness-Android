@@ -23,7 +23,8 @@ type SyncModeClient = "off" | "lan_only";
 
 interface LanPeerClient {
 	peerKeyId: string;
-	deviceName: string;
+	deviceName?: string;
+	displayName?: string;
 	fingerprint: string;
 	paused: boolean;
 	revokedAt: string | null;
@@ -32,6 +33,10 @@ interface LanPeerClient {
 	lastSyncAt?: string | null;
 	lastSyncSummary?: string | null;
 	certSha256?: string | null;
+	online?: boolean;
+	rttMs?: number | null;
+	latencyMs?: number | null;
+	diagnostic?: string | null;
 }
 
 interface LanStatusResponse {
@@ -141,6 +146,7 @@ export function SyncDialog({
 	const [showManualPair, setShowManualPair] = useState(false);
 	const [generatedQrJson, setGeneratedQrJson] = useState<string | null>(null);
 	const [pairInput, setPairInput] = useState("");
+	const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
 	const bundleInputRef = useRef<HTMLInputElement>(null);
 	const pollTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
@@ -176,6 +182,7 @@ export function SyncDialog({
 
 	useEffect(() => {
 		if (open) {
+			setDiagnosticError(null);
 			void loadLanStatus();
 		} else {
 			clearAllPollers();
@@ -203,7 +210,9 @@ export function SyncDialog({
 	};
 
 	const triggerSyncWithPeer = async (peer: LanPeerClient, silent = false) => {
+		const peerName = peer.deviceName || peer.displayName || peer.peerKeyId;
 		setSyncingPeerId(peer.peerKeyId);
+		if (!silent) setDiagnosticError(null);
 		const startedAt = performance.now();
 		try {
 			const res = await fetch("/api/lan/sync", {
@@ -227,16 +236,18 @@ export function SyncDialog({
 			};
 
 			if (!res.ok) {
+				const errMsg = data.error || `与 ${peerName} 同步失败（设备离线或不可达）`;
 				setPeerStatuses((prev) => ({
 					...prev,
 					[peer.peerKeyId]: {
 						online: false,
 						latencyMs: null,
-						error: data.error || "设备离线或不可达",
+						error: errMsg,
 					},
 				}));
+				setDiagnosticError(errMsg);
 				if (!silent) {
-					onError(data.error || `与 ${peer.deviceName} 同步失败`);
+					onError(errMsg);
 				}
 				return;
 			}
@@ -253,7 +264,7 @@ export function SyncDialog({
 					totalBytes: b.totalBytes,
 					missingBytes: b.missingBytes ?? b.totalBytes,
 					peerKeyId: peer.peerKeyId,
-					peerName: peer.deviceName,
+					peerName,
 				}));
 				setMissingBooks((prev) => {
 					const others = prev.filter((item) => item.peerKeyId !== peer.peerKeyId);
@@ -265,20 +276,22 @@ export function SyncDialog({
 			onChanged();
 			if (!silent) {
 				onSuccess(
-					`已与 ${peer.deviceName} 完成双向同步（进度 ${data.appliedPositions ?? 0}，考试 ${data.appliedExams ?? 0}）`,
+					`已与 ${peerName} 完成双向同步（进度 ${data.appliedPositions ?? 0}，考试 ${data.appliedExams ?? 0}）`,
 				);
 			}
 		} catch (err) {
+			const errMsg = err instanceof Error ? err.message : "网络连接失败";
 			setPeerStatuses((prev) => ({
 				...prev,
 				[peer.peerKeyId]: {
 					online: false,
 					latencyMs: null,
-					error: err instanceof Error ? err.message : "网络连接失败",
+					error: errMsg,
 				},
 			}));
+			setDiagnosticError(errMsg);
 			if (!silent) {
-				onError(err instanceof Error ? err.message : String(err));
+				onError(errMsg);
 			}
 		} finally {
 			setSyncingPeerId(null);
@@ -303,41 +316,55 @@ export function SyncDialog({
 	};
 
 	const submitPairingJson = async (rawJson: string) => {
-		const parsed = JSON.parse(rawJson.trim()) as {
-			peerKeyId?: string;
-			deviceName?: string;
-			fingerprint?: string;
-			host?: string;
-			port?: number;
-			certSha256?: string;
-		};
-		if (!parsed.peerKeyId || !parsed.deviceName || !parsed.fingerprint) {
-			throw new Error("配对信息缺少必要字段（peerKeyId / deviceName / fingerprint）");
-		}
-		const res = await fetch("/api/lan/peers", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify(parsed),
-		});
-		const data = (await res.json().catch(() => ({}))) as { error?: string; peer?: LanPeerClient };
-		if (!res.ok) throw new Error(data.error || "保存配对设备失败");
-		await loadLanStatus();
-		onSuccess(`已配对设备：${parsed.deviceName}`);
-		setPairInput("");
-		setShowManualPair(false);
+		setDiagnosticError(null);
+		try {
+			const parsed = JSON.parse(rawJson.trim()) as {
+				peerKeyId?: string;
+				deviceName?: string;
+				displayName?: string;
+				fingerprint?: string;
+				host?: string;
+				port?: number;
+				certSha256?: string;
+			};
+			const resolvedName = parsed.deviceName || parsed.displayName;
+			if (!parsed.peerKeyId || !resolvedName || !parsed.fingerprint) {
+				throw new Error("配对信息缺少必要字段（peerKeyId / deviceName / fingerprint）");
+			}
+			const res = await fetch("/api/lan/pair", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					...parsed,
+					deviceName: resolvedName,
+					host: parsed.host,
+					port: parsed.port,
+				}),
+			});
+			const data = (await res.json().catch(() => ({}))) as { error?: string; peer?: LanPeerClient };
+			if (!res.ok) throw new Error(data.error || "保存配对设备失败");
+			await loadLanStatus();
+			onSuccess(`已配对设备：${resolvedName}`);
+			setPairInput("");
+			setShowManualPair(false);
 
-		// 扫码配对成功后自动触发首次双向同步
-		const pairedPeer: LanPeerClient = data.peer ?? {
-			peerKeyId: parsed.peerKeyId,
-			deviceName: parsed.deviceName,
-			fingerprint: parsed.fingerprint,
-			paused: false,
-			revokedAt: null,
-			lastHost: parsed.host ?? null,
-			lastPort: parsed.port ?? null,
-			certSha256: parsed.certSha256 ?? null,
-		};
-		await triggerSyncWithPeer(pairedPeer, false);
+			// 扫码配对成功后自动触发首次双向同步
+			const pairedPeer: LanPeerClient = data.peer ?? {
+				peerKeyId: parsed.peerKeyId,
+				deviceName: resolvedName,
+				fingerprint: parsed.fingerprint,
+				paused: false,
+				revokedAt: null,
+				lastHost: parsed.host ?? null,
+				lastPort: parsed.port ?? null,
+				certSha256: parsed.certSha256 ?? null,
+			};
+			await triggerSyncWithPeer(pairedPeer, false);
+		} catch (err) {
+			const errMsg = err instanceof Error ? err.message : String(err);
+			setDiagnosticError(errMsg);
+			throw err;
+		}
 	};
 
 	const handleShowQr = async () => {
@@ -579,6 +606,16 @@ export function SyncDialog({
 					</Button>
 				</div>
 
+				{/* 错误诊断提示条 */}
+				{diagnosticError && (
+					<div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+						<div className="font-medium">连接或同步异常：{diagnosticError}</div>
+						<div className="mt-1 text-[11px] opacity-90">
+							请确认两台设备在同一 Wi-Fi 或手机热点，且对方 App 保持在前台。
+						</div>
+					</div>
+				)}
+
 				{generatedQrJson && (
 					<div className="mt-3 rounded-lg border border-border bg-muted/20 p-3 text-xs">
 						<div className="mb-1 flex items-center justify-between font-medium">
@@ -626,7 +663,10 @@ export function SyncDialog({
 					) : (
 						activePeers.map((peer) => {
 							const status = peerStatuses[peer.peerKeyId];
-							const isOnline = status?.online ?? false;
+							const peerName = peer.deviceName || peer.displayName || peer.peerKeyId;
+							const isOnline = status?.online ?? peer.online ?? false;
+							const latency = status?.latencyMs ?? peer.rttMs ?? peer.latencyMs ?? null;
+							const peerDiagnostic = status?.error ?? peer.diagnostic ?? null;
 							const isSyncingThis = syncingPeerId === peer.peerKeyId;
 							return (
 								<div key={peer.peerKeyId} className="rounded-lg border border-border p-3 text-xs">
@@ -638,14 +678,14 @@ export function SyncDialog({
 												}`}
 												title={isOnline ? "在线" : "离线/未探测"}
 											/>
-											<span className="font-medium">{peer.deviceName}</span>
-											{isOnline && status?.latencyMs != null && (
+											<span className="font-medium">{peerName}</span>
+											{isOnline && latency != null && (
 												<span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
 													<WifiIcon className="size-3" />
-													{status.latencyMs} ms
+													{latency} ms
 												</span>
 											)}
-											{!isOnline && status?.error && (
+											{!isOnline && peerDiagnostic && (
 												<span className="inline-flex items-center gap-0.5 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
 													<WifiOffIcon className="size-3" />
 													离线
@@ -689,9 +729,9 @@ export function SyncDialog({
 											地址：{peer.lastHost && peer.lastPort ? `${peer.lastHost}:${peer.lastPort}` : "未知（等待同步发现）"} · 最近同步：{formatRelativeTime(peer.lastSyncAt)}
 										</div>
 										<div>{parseSyncSummary(peer.lastSyncSummary)}</div>
-										{!isOnline && status?.error && (
+										{!isOnline && peerDiagnostic && (
 											<div className="text-amber-600 dark:text-amber-400">
-												离线诊断：{status.error}（请确认双方处于同一 Wi-Fi 且对方应用在前台）
+												离线诊断：{peerDiagnostic}（请确认两台设备在同一 Wi-Fi 或手机热点，且对方 App 保持在前台）
 											</div>
 										)}
 									</div>

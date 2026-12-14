@@ -10,11 +10,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -129,6 +131,7 @@ public final class LanLoopbackBridge {
             String fullPath = parts[1];
 
             String authHeader = null;
+            String xTokenHeader = null;
             int contentLength = 0;
             for (int i = 1; i < lines.length; i++) {
                 int colon = lines[i].indexOf(':');
@@ -137,6 +140,8 @@ public final class LanLoopbackBridge {
                     String val = lines[i].substring(colon + 1).trim();
                     if ("Authorization".equalsIgnoreCase(name)) {
                         authHeader = val;
+                    } else if ("X-Lh-Internal-Token".equalsIgnoreCase(name)) {
+                        xTokenHeader = val;
                     } else if ("Content-Length".equalsIgnoreCase(name)) {
                         try {
                             contentLength = Integer.parseInt(val);
@@ -146,8 +151,9 @@ public final class LanLoopbackBridge {
                 }
             }
 
-            if (loopbackToken == null || loopbackToken.isEmpty()
-                    || !("Bearer " + loopbackToken).equals(authHeader)) {
+            boolean authorized = loopbackToken != null && !loopbackToken.isEmpty()
+                    && (("Bearer " + loopbackToken).equals(authHeader) || loopbackToken.equals(xTokenHeader));
+            if (!authorized) {
                 writeJson(s.getOutputStream(), 401, "{\"error\":\"unauthorized\"}");
                 return;
             }
@@ -157,7 +163,7 @@ public final class LanLoopbackBridge {
                     ? new JSONObject(new String(bodyBytes, StandardCharsets.UTF_8))
                     : new JSONObject();
 
-            if ("GET".equalsIgnoreCase(method) && "/bridge/self".equals(fullPath)) {
+            if ("GET".equalsIgnoreCase(method) && ("/bridge/self".equals(fullPath) || "/bridge/status".equals(fullPath))) {
                 handleSelf(s.getOutputStream());
                 return;
             }
@@ -167,6 +173,10 @@ public final class LanLoopbackBridge {
             }
             if ("POST".equalsIgnoreCase(method) && "/bridge/exchange".equals(fullPath)) {
                 handleExchange(body, s.getOutputStream());
+                return;
+            }
+            if ("POST".equalsIgnoreCase(method) && "/bridge/manifest".equals(fullPath)) {
+                handleManifest(body, s.getOutputStream());
                 return;
             }
             if ("POST".equalsIgnoreCase(method) && "/bridge/download-file".equals(fullPath)) {
@@ -197,6 +207,7 @@ public final class LanLoopbackBridge {
         resp.put("lanPort", lanSyncService.getBoundPort());
 
         List<String> candidates = LanSyncService.findLanIpv4Addresses();
+        resp.put("host", candidates.isEmpty() ? "" : candidates.get(0));
         JSONArray candArr = new JSONArray();
         for (String c : candidates) {
             candArr.put(c);
@@ -222,33 +233,94 @@ public final class LanLoopbackBridge {
         writeJson(out, 200, resp.toString());
     }
 
-    private void handlePing(JSONObject body, OutputStream out) throws Exception {
-        String host = body.optString("host", "");
+    private String[] resolveHostPort(JSONObject body, String peerKeyId) {
+        String host = body.optString("host", "").trim();
         int port = body.optInt("port", 0);
+        if ((host.isEmpty() || port <= 0) && peerKeyId != null && !peerKeyId.isEmpty()) {
+            LanNsdManager.DiscoveredPeer discovered = lanSyncService.getNsdManager().getDiscoveredPeers().get(peerKeyId);
+            if (discovered != null) {
+                if (host.isEmpty()) host = discovered.host;
+                if (port <= 0) port = discovered.port;
+            }
+        }
+        return new String[]{host, Integer.toString(port)};
+    }
+
+    private void handlePing(JSONObject body, OutputStream out) throws Exception {
         String peerKeyId = body.optString("peerKeyId", "");
-        JSONObject resp = lanSyncClient.pingPeer(host, port, peerKeyId);
-        writeJson(out, 200, resp.toString());
+        String[] hp = resolveHostPort(body, peerKeyId);
+        String host = hp[0];
+        int port = Integer.parseInt(hp[1]);
+        if (host.isEmpty() || port <= 0) {
+            JSONObject resp = new JSONObject();
+            resp.put("ok", false);
+            resp.put("online", false);
+            resp.put("error", "no_known_endpoint");
+            writeJson(out, 200, resp.toString());
+            return;
+        }
+        long start = System.currentTimeMillis();
+        try {
+            JSONObject resp = lanSyncClient.pingPeer(host, port, peerKeyId);
+            resp.put("online", true);
+            resp.put("host", host);
+            resp.put("port", port);
+            resp.put("rttMs", Math.max(1L, System.currentTimeMillis() - start));
+            writeJson(out, 200, resp.toString());
+        } catch (Exception e) {
+            JSONObject resp = new JSONObject();
+            resp.put("ok", false);
+            resp.put("online", false);
+            resp.put("host", host);
+            resp.put("port", port);
+            resp.put("error", e.getMessage() != null ? e.getMessage() : "ping_failed");
+            writeJson(out, 200, resp.toString());
+        }
     }
 
     private void handleExchange(JSONObject body, OutputStream out) throws Exception {
-        String host = body.optString("host", "");
-        int port = body.optInt("port", 0);
         String peerKeyId = body.optString("peerKeyId", "");
+        String[] hp = resolveHostPort(body, peerKeyId);
+        String host = hp[0];
+        int port = Integer.parseInt(hp[1]);
         String method = body.optString("method", "POST");
-        String path = body.optString("path", "");
+        String path = body.optString("path", "/api/lan/internal/exchange");
+        if (path.isEmpty()) path = "/api/lan/internal/exchange";
         JSONObject payload = body.optJSONObject("body");
+        if (payload == null) payload = body.optJSONObject("payload");
         JSONObject resp = lanSyncClient.exchangeJson(host, port, peerKeyId, method, path, payload);
         writeJson(out, 200, resp.toString());
     }
 
-    private void handleDownloadFile(JSONObject body, OutputStream out) throws Exception {
-        String host = body.optString("host", "");
-        int port = body.optInt("port", 0);
+    private void handleManifest(JSONObject body, OutputStream out) throws Exception {
         String peerKeyId = body.optString("peerKeyId", "");
+        String[] hp = resolveHostPort(body, peerKeyId);
+        String host = hp[0];
+        int port = Integer.parseInt(hp[1]);
+        String docId = body.optString("docId", "");
+        String path = "/api/lan/internal/manifest?docId=" + java.net.URLEncoder.encode(docId, StandardCharsets.UTF_8.name());
+        JSONObject resp = lanSyncClient.exchangeJson(host, port, peerKeyId, "GET", path, null);
+        writeJson(out, 200, resp.toString());
+    }
+
+    private void handleDownloadFile(JSONObject body, OutputStream out) throws Exception {
+        String peerKeyId = body.optString("peerKeyId", "");
+        String[] hp = resolveHostPort(body, peerKeyId);
+        String host = hp[0];
+        int port = Integer.parseInt(hp[1]);
         String path = body.optString("path", "");
+        long offset = Math.max(0L, body.optLong("offset", 0L));
+        if (path.isEmpty() && body.has("docId") && body.has("relPath")) {
+            String docId = java.net.URLEncoder.encode(body.optString("docId", ""), StandardCharsets.UTF_8.name());
+            String relPath = java.net.URLEncoder.encode(body.optString("relPath", ""), StandardCharsets.UTF_8.name());
+            long length = body.optLong("length", 1048576L);
+            path = "/lan/chunk?docId=" + docId + "&relPath=" + relPath + "&offset=" + offset + "&length=" + length;
+        }
         String destPath = body.optString("destPath", "");
+        if (destPath.isEmpty()) destPath = body.optString("targetPath", "");
         String transferId = body.optString("transferId", "");
         long totalBytes = body.optLong("totalBytes", -1L);
+        String expectedSha256 = body.optString("expectedSha256", "").trim();
 
         if (host.isEmpty() || port <= 0 || path.isEmpty() || destPath.isEmpty()) {
             writeJson(out, 400, "{\"error\":\"missing_download_params\"}");
@@ -269,14 +341,52 @@ public final class LanLoopbackBridge {
             parent.mkdirs();
         }
 
-        try (FileOutputStream fos = new FileOutputStream(dest)) {
-            long written = lanSyncClient.downloadChunkToStream(host, port, peerKeyId, path, fos);
+        final TransferState transferState = state;
+        final MessageDigest sha256Digest = expectedSha256.isEmpty() ? null : MessageDigest.getInstance("SHA-256");
+        try (RandomAccessFile raf = new RandomAccessFile(dest, "rw")) {
+            raf.seek(offset);
+            OutputStream rafOut = new OutputStream() {
+                @Override
+                public void write(int b) throws IOException {
+                    raf.write(b);
+                    if (sha256Digest != null) {
+                        sha256Digest.update((byte) b);
+                    }
+                    if (transferState != null) {
+                        transferState.bytesTransferred += 1;
+                    }
+                }
+
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    raf.write(b, off, len);
+                    if (sha256Digest != null) {
+                        sha256Digest.update(b, off, len);
+                    }
+                    if (transferState != null) {
+                        transferState.bytesTransferred += len;
+                    }
+                }
+            };
+            long written = lanSyncClient.downloadChunkToStream(host, port, peerKeyId, path, rafOut);
+            if (sha256Digest != null) {
+                byte[] digest = sha256Digest.digest();
+                StringBuilder hex = new StringBuilder(digest.length * 2);
+                for (byte b : digest) {
+                    hex.append(String.format("%02x", b & 0xff));
+                }
+                String actualSha256 = hex.toString();
+                if (!actualSha256.equalsIgnoreCase(expectedSha256)) {
+                    throw new IOException("SHA-256 mismatch: expected " + expectedSha256 + ", got " + actualSha256);
+                }
+            }
             if (state != null) {
                 state.bytesTransferred = written;
                 state.status = "completed";
             }
             JSONObject resp = new JSONObject();
             resp.put("ok", true);
+            resp.put("bytesWritten", written);
             resp.put("bytesTransferred", written);
             resp.put("destPath", destPath);
             writeJson(out, 200, resp.toString());

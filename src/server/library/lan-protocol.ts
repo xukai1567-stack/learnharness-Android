@@ -81,7 +81,10 @@ export interface LanMissingBookSummary {
 	docSha256: string;
 	title: string;
 	courseSyncId: string | null;
+	totalBytes: number;
+	missingBytes: number;
 	estimatedMissingBytes: number;
+	peerKeyId?: string;
 	parsedReady: boolean;
 	figureCount: number;
 }
@@ -174,6 +177,7 @@ export function buildReadingPositionPackets(
 export function computeMissingRemoteBooks(
 	remoteBooks: LanRemoteBookSummary[],
 	localBooks: LanRemoteBookSummary[],
+	peerKeyId?: string,
 ): { missingBooks: LanMissingBookSummary[]; estimatedMissingBytes: number } {
 	const localShas = new Set(localBooks.map((b) => b.docSha256).filter(Boolean));
 	const localIds = new Set(localBooks.map((b) => b.docId).filter(Boolean));
@@ -191,7 +195,10 @@ export function computeMissingRemoteBooks(
 			docSha256: remote.docSha256,
 			title: remote.title,
 			courseSyncId: remote.courseSyncId ?? null,
+			totalBytes: bytes,
+			missingBytes: bytes,
 			estimatedMissingBytes: bytes,
+			...(peerKeyId ? { peerKeyId } : {}),
 			parsedReady: Boolean(remote.parsedReady),
 			figureCount: Math.max(0, Number(remote.figureCount) || 0),
 		});
@@ -388,6 +395,7 @@ export function applyLanControlExchange(
 	const { missingBooks, estimatedMissingBytes } = computeMissingRemoteBooks(
 		remoteBooks,
 		opts.localBooks ?? [],
+		payload.peerKeyId,
 	);
 
 	const ackSeq = `${payload.sentAt}:${appliedPositions}:${appliedExams}:${appliedQdvlEvents}`;

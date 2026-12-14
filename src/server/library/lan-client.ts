@@ -78,6 +78,7 @@ export class LanBridgeClient {
 		const headers = new Headers(init.headers);
 		headers.set("content-type", "application/json");
 		if (token) {
+			headers.set("authorization", `Bearer ${token}`);
 			headers.set("x-lh-internal-token", token);
 		}
 		const res = await this.fetchFn(`${baseUrl}${path}`, {
@@ -103,14 +104,36 @@ export class LanBridgeClient {
 		return parsed as T;
 	}
 
+	async getSelf<T = Record<string, unknown>>(): Promise<T> {
+		return this.requestJson<T>("/bridge/self", { method: "GET" });
+	}
+
 	async getStatus<T = Record<string, unknown>>(): Promise<T> {
-		return this.requestJson<T>("/bridge/status", { method: "GET" });
+		return this.getSelf<T>();
+	}
+
+	async pingPeer<T = Record<string, unknown>>(req: {
+		peerKeyId: string;
+		host?: string;
+		port?: number;
+	}): Promise<T> {
+		return this.requestJson<T>("/bridge/ping", {
+			method: "POST",
+			body: JSON.stringify(req),
+		});
 	}
 
 	async exchangeWithPeer<T = Record<string, unknown>>(req: LanBridgeExchangeRequest): Promise<T> {
 		return this.requestJson<T>("/bridge/exchange", {
 			method: "POST",
-			body: JSON.stringify(req),
+			body: JSON.stringify({
+				host: req.host,
+				port: req.port,
+				peerKeyId: req.peerKeyId,
+				method: "POST",
+				path: "/api/lan/internal/exchange",
+				body: req.payload,
+			}),
 		});
 	}
 
