@@ -80,6 +80,7 @@ export * from "./library/sync-mode.ts";
 export { readMineruAuth, writeMineruAuth, type MineruAuth } from "../store/auth.ts";
 export { readExams, createExam, updateExam, deleteExam } from "../store/exams.ts";
 export { QdvlStore } from "../store/qdvl.ts";
+export * from "./library/lan-client.ts";
 export * from "./library/lan-protocol.ts";
 export * from "./library/lan-transfer.ts";
 export * from "./library/sync-mode.ts";

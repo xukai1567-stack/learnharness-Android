@@ -767,6 +767,10 @@ public class RuntimeService extends Service {
             env.put("LH_ANDROID_TOKEN", token);
             String lanToken = java.util.UUID.randomUUID().toString().replace("-", "");
             env.put("LH_LAN_INTERNAL_TOKEN", lanToken);
+            startLanSyncService(port, lanToken);
+            if (lanLoopbackBridge != null && lanLoopbackBridge.getBoundPort() > 0) {
+                env.put("LH_LAN_BRIDGE_PORT", Integer.toString(lanLoopbackBridge.getBoundPort()));
+            }
             env.put("LH_ANDROID_DEMO_SOCKET", demoSocket);
             env.put("HOSTNAME", "127.0.0.1");
             env.put("PORT", Integer.toString(port));
@@ -782,7 +786,6 @@ public class RuntimeService extends Service {
                 if (stopping) return;
                 process = builder.start();
             }
-            startLanSyncService(port, lanToken);
             Log.i(TAG, "Spawned local Node server on port " + port);
             long deadline = System.currentTimeMillis() + 90000;
             while (!stopping && process.isAlive() && System.currentTimeMillis() < deadline) {
@@ -903,6 +906,7 @@ public class RuntimeService extends Service {
     private static volatile String lastLanSyncError;
 
     private ai.learnharness.android.lan.LanSyncService lanSyncService;
+    private ai.learnharness.android.lan.LanLoopbackBridge lanLoopbackBridge;
 
     public static ai.learnharness.android.lan.LanSyncService getActiveLanSyncService() {
         return activeLanSyncService;
@@ -923,16 +927,21 @@ public class RuntimeService extends Service {
             lanSyncService = new ai.learnharness.android.lan.LanSyncService(this, nodePort, lanToken);
             lanSyncService.start(0);
             activeLanSyncService = lanSyncService;
+            lanLoopbackBridge = new ai.learnharness.android.lan.LanLoopbackBridge(lanSyncService, lanToken);
+            lanLoopbackBridge.start();
         } catch (Throwable error) {
             android.util.Log.e(TAG, "Failed to start LanSyncService", error);
             lastLanSyncError = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
-            lanSyncService = null;
-            activeLanSyncService = null;
+            stopLanSyncService();
         }
     }
 
     private synchronized void stopLanSyncService() {
         activeLanSyncService = null;
+        if (lanLoopbackBridge != null) {
+            lanLoopbackBridge.stop();
+            lanLoopbackBridge = null;
+        }
         if (lanSyncService != null) {
             lanSyncService.stop();
             lanSyncService = null;

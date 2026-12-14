@@ -5,9 +5,6 @@ import {
 	getLibraryManager,
 	getQdvlStore,
 	getSyncMode,
-	readWebDavSyncSettings,
-	syncHandoffWithWebDav,
-	WebdavBlockedError,
 } from "@/src/server";
 
 
@@ -36,13 +33,10 @@ function normalizeReadingPosition(raw: unknown): QdvlReadingPosition | null {
 	};
 }
 
-export async function GET(request: Request) {
+export async function GET() {
 	try {
-		const url = new URL(request.url);
-		const pull = url.searchParams.get("pull") === "1";
 		const mgr = getLibraryManager();
 		const qdvlStore = getQdvlStore(mgr.rootDir);
-		const settings = readWebDavSyncSettings(mgr.rootDir);
 
 		const status = getHandoffStatus({ qdvlStore, rootDir: mgr.rootDir });
 		return NextResponse.json(status, { headers: NO_STORE });
@@ -71,10 +65,13 @@ export async function POST(request: Request) {
 
 		if (action === "sync") {
 			const syncMode = getSyncMode(mgr.rootDir);
-			const err = new WebdavBlockedError(syncMode, "handoff sync");
 			return NextResponse.json(
-				{ error: err.message, code: err.code, mode: err.mode },
-				{ status: err.statusCode, headers: NO_STORE },
+				{
+					error: "Handoff sync now uses LAN sync (/api/lan/sync)",
+					code: "LAN_SYNC_REQUIRED",
+					mode: syncMode,
+				},
+				{ status: 410, headers: NO_STORE },
 			);
 		}
 

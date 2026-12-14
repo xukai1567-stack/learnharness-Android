@@ -62,6 +62,10 @@ export interface LanPeerRecord {
 	paused: boolean;
 	revokedAt: string | null;
 	lastSeenAt: string | null;
+	lastHost: string | null;
+	lastPort: number | null;
+	lastSyncAt: string | null;
+	lastSyncSummary: string | null;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -377,6 +381,10 @@ CREATE TABLE IF NOT EXISTS lan_peers (
 	paused INTEGER NOT NULL DEFAULT 0,
 	revoked_at TEXT,
 	last_seen_at TEXT,
+	last_host TEXT,
+	last_port INTEGER,
+	last_sync_at TEXT,
+	last_sync_summary TEXT,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -626,6 +634,20 @@ export class QdvlStore {
 		}
 		if (!rposNames.has("revision")) {
 			this.db.exec("ALTER TABLE qdvl_reading_positions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+		}
+		const lanPeerCols = this.db.prepare("PRAGMA table_info(lan_peers)").all() as Array<{ name: string }>;
+		const lanPeerNames = new Set(lanPeerCols.map((c) => c.name));
+		if (!lanPeerNames.has("last_host")) {
+			this.db.exec("ALTER TABLE lan_peers ADD COLUMN last_host TEXT");
+		}
+		if (!lanPeerNames.has("last_port")) {
+			this.db.exec("ALTER TABLE lan_peers ADD COLUMN last_port INTEGER");
+		}
+		if (!lanPeerNames.has("last_sync_at")) {
+			this.db.exec("ALTER TABLE lan_peers ADD COLUMN last_sync_at TEXT");
+		}
+		if (!lanPeerNames.has("last_sync_summary")) {
+			this.db.exec("ALTER TABLE lan_peers ADD COLUMN last_sync_summary TEXT");
 		}
 	}
 
@@ -1034,11 +1056,7 @@ export class QdvlStore {
 		return this.getLanPeer(peerKeyId)!;
 	}
 
-	getLanPeer(peerKeyId: string): LanPeerRecord | null {
-		const row = this.db
-			.prepare("SELECT * FROM lan_peers WHERE peer_key_id = ?")
-			.get(peerKeyId.trim()) as Record<string, unknown> | undefined;
-		if (!row) return null;
+	private rowToLanPeer(row: Record<string, unknown>): LanPeerRecord {
 		return {
 			peerKeyId: String(row.peer_key_id),
 			displayName: String(row.display_name),
@@ -1046,9 +1064,21 @@ export class QdvlStore {
 			paused: Number(row.paused) === 1,
 			revokedAt: row.revoked_at ? String(row.revoked_at) : null,
 			lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+			lastHost: row.last_host ? String(row.last_host) : null,
+			lastPort: row.last_port !== null && row.last_port !== undefined ? Number(row.last_port) : null,
+			lastSyncAt: row.last_sync_at ? String(row.last_sync_at) : null,
+			lastSyncSummary: row.last_sync_summary ? String(row.last_sync_summary) : null,
 			createdAt: String(row.created_at),
 			updatedAt: String(row.updated_at),
 		};
+	}
+
+	getLanPeer(peerKeyId: string): LanPeerRecord | null {
+		const row = this.db
+			.prepare("SELECT * FROM lan_peers WHERE peer_key_id = ?")
+			.get(peerKeyId.trim()) as Record<string, unknown> | undefined;
+		if (!row) return null;
+		return this.rowToLanPeer(row);
 	}
 
 	listLanPeers(opts?: { includeRevoked?: boolean }): LanPeerRecord[] {
@@ -1057,16 +1087,23 @@ export class QdvlStore {
 			: (this.db
 				.prepare("SELECT * FROM lan_peers WHERE revoked_at IS NULL ORDER BY updated_at DESC")
 				.all() as Record<string, unknown>[]);
-		return rows.map((row) => ({
-			peerKeyId: String(row.peer_key_id),
-			displayName: String(row.display_name),
-			certSha256: String(row.cert_sha256),
-			paused: Number(row.paused) === 1,
-			revokedAt: row.revoked_at ? String(row.revoked_at) : null,
-			lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
-			createdAt: String(row.created_at),
-			updatedAt: String(row.updated_at),
-		}));
+		return rows.map((row) => this.rowToLanPeer(row));
+	}
+
+	updateLanPeerEndpoint(peerKeyId: string, host: string, port: number): LanPeerRecord | null {
+		const now = nowIso();
+		this.db
+			.prepare("UPDATE lan_peers SET last_host = ?, last_port = ?, last_seen_at = ?, updated_at = ? WHERE peer_key_id = ?")
+			.run(host.trim(), Math.trunc(port), now, now, peerKeyId.trim());
+		return this.getLanPeer(peerKeyId);
+	}
+
+	recordLanPeerSyncResult(peerKeyId: string, summary: string, syncedAt = nowIso()): LanPeerRecord | null {
+		const now = nowIso();
+		this.db
+			.prepare("UPDATE lan_peers SET last_sync_at = ?, last_sync_summary = ?, last_seen_at = ?, updated_at = ? WHERE peer_key_id = ?")
+			.run(syncedAt, summary, syncedAt, now, peerKeyId.trim());
+		return this.getLanPeer(peerKeyId);
 	}
 
 	setLanPeerPaused(peerKeyId: string, paused: boolean): LanPeerRecord | null {

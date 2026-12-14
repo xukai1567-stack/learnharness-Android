@@ -11,7 +11,7 @@ import {
 	ChevronLeftIcon,
 	ChevronRightIcon,
 	ChevronUpIcon,
-	CloudIcon,
+	QrCodeIcon,
 	Columns2Icon,
 	DownloadIcon,
 	FileArchiveIcon,
@@ -811,6 +811,12 @@ export function LibraryView() {
 					position: positionPayload,
 				}),
 			}).catch(() => {});
+			void fetch("/api/lan/sync", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				keepalive,
+				body: JSON.stringify({}),
+			}).catch(() => {});
 		};
 
 		const onPageHide = () => flushNetworkSave(true);
@@ -1447,9 +1453,9 @@ export function LibraryView() {
 						onClick={() => setBatchMode((v) => !v)}
 					/>
 					<NotionIconButton
-						icon={CloudIcon}
-						title="WebDAV 同步 / 迁移"
-						aria-label="WebDAV 同步 / 迁移"
+						icon={QrCodeIcon}
+						title="局域网同步 / 迁移"
+						aria-label="局域网同步 / 迁移"
 						onClick={() => setSyncOpen(true)}
 					/>
 					<NotionIconButton
@@ -1616,8 +1622,8 @@ export function LibraryView() {
 									}}
 									className="flex w-full items-center gap-2 whitespace-nowrap rounded-md px-2.5 py-2 text-left hover:bg-accent"
 								>
-									<CloudIcon className="size-3.5 shrink-0 text-muted-foreground" />
-									<span>WebDAV 同步 / 迁移</span>
+									<QrCodeIcon className="size-3.5 shrink-0 text-muted-foreground" />
+									<span>局域网同步 / 迁移</span>
 								</button>
 								<button
 									type="button"
@@ -3768,7 +3774,7 @@ export function LibraryView() {
 											所有设备删除（同步删除云端）
 										</div>
 										<div className="text-[11px] text-muted-foreground">
-											向 WebDAV 写入删除标记，其他设备同步时也会一并删除。
+											写入同步删除标记，其他已配对设备同步时也会一并移除。
 										</div>
 									</div>
 								</label>

@@ -365,3 +365,218 @@ export class LanStreamReceiver {
 		await fsp.rm(this.stagingDir, { recursive: true, force: true });
 	}
 }
+
+export interface LanTransferProgress {
+	transferId: string;
+	docId: string;
+	status: "pending" | "running" | "completed" | "failed";
+	totalFiles: number;
+	completedFiles: number;
+	totalBytes: number;
+	transferredBytes: number;
+	currentFile: string | null;
+	error: string | null;
+	startedAt: string;
+	updatedAt: string;
+}
+
+const lanTransferProgressMap = new Map<string, LanTransferProgress>();
+
+export function getLanTransferProgress(transferId: string): LanTransferProgress | null {
+	return lanTransferProgressMap.get(transferId) ?? null;
+}
+
+function inferTransferFileKind(relPath: string): TransferFileKind {
+	const lower = relPath.toLowerCase();
+	if (lower.startsWith("images/") || /\.(png|jpe?g|webp|gif|svg)$/i.test(lower)) {
+		return "image";
+	}
+	if (!relPath.includes("/") && /\.(pdf|epub|docx?|pptx?|txt|md)$/i.test(lower)) {
+		return "original";
+	}
+	return "parsed";
+}
+
+export async function buildDocTransferManifest(
+	docDir: string,
+	docId: string,
+	courseSyncId?: string | null,
+): Promise<FrozenTransferManifest> {
+	const files: TransferFileEntry[] = [];
+
+	async function walk(currentDir: string, prefix: string): Promise<void> {
+		const entries = await fsp.readdir(currentDir, { withFileTypes: true });
+		for (const entry of entries) {
+			if (entry.name.startsWith(".lan_staging_") || entry.name.includes(".lan-tmp-")) {
+				continue;
+			}
+			const fullPath = path.join(currentDir, entry.name);
+			const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+			if (entry.isDirectory()) {
+				await walk(fullPath, relPath);
+			} else if (entry.isFile()) {
+				const stat = await fsp.stat(fullPath);
+				const sha256 = await sha256File(fullPath);
+				files.push({
+					relativePath: validateTransferPath(relPath),
+					sizeBytes: stat.size,
+					sha256,
+					kind: inferTransferFileKind(relPath),
+				});
+			}
+		}
+	}
+
+	if (fs.existsSync(docDir)) {
+		await walk(docDir, "");
+	}
+	return freezeTransferManifest(
+		{
+			docId,
+			title: docId,
+			courseSyncId: courseSyncId ?? null,
+			sha256: files[0]?.sha256 ?? "",
+			originalFilename: files[0]?.relativePath ?? `${docId}.pdf`,
+			mimeType: "application/pdf",
+		},
+		files,
+	);
+}
+
+export async function readDocTransferChunk(
+	docDir: string,
+	relPath: string,
+	offset: number,
+	length: number,
+): Promise<{ data: Buffer; totalBytes: number; offset: number; length: number }> {
+	const safeRel = validateTransferPath(relPath);
+	const absPath = path.join(docDir, safeRel);
+	const stat = await fsp.stat(absPath);
+	const safeOffset = Math.max(0, Math.min(offset, stat.size));
+	const safeLength = Math.max(0, Math.min(length, stat.size - safeOffset, LAN_CHUNK_SIZE));
+	if (safeLength === 0) {
+		return { data: Buffer.alloc(0), totalBytes: stat.size, offset: safeOffset, length: 0 };
+	}
+	const handle = await fsp.open(absPath, "r");
+	try {
+		const buf = Buffer.allocUnsafe(safeLength);
+		const { bytesRead } = await handle.read(buf, 0, safeLength, safeOffset);
+		return {
+			data: bytesRead === safeLength ? buf : buf.subarray(0, bytesRead),
+			totalBytes: stat.size,
+			offset: safeOffset,
+			length: bytesRead,
+		};
+	} finally {
+		await handle.close();
+	}
+}
+
+export async function executeLanTransfer(opts: {
+	transferId: string;
+	manifest: FrozenTransferManifest;
+	localDocDir: string;
+	downloadFile: (req: {
+		docId: string;
+		relPath: string;
+		targetPath: string;
+		expectedSha256: string;
+	}) => Promise<{ ok: boolean; bytesWritten: number; sha256?: string; error?: string }>;
+	localExcludedDocIds?: Set<string>;
+	deletedDocTombstones?: Set<string>;
+	parsedSubdir?: string;
+}): Promise<{ progress: LanTransferProgress; plan: MissingTransferPlan }> {
+	const now = new Date().toISOString();
+	const plan = await computeMissingTransferPlan({
+		manifest: opts.manifest,
+		localDocDir: opts.localDocDir,
+		localExcludedDocIds: opts.localExcludedDocIds,
+		deletedDocTombstones: opts.deletedDocTombstones,
+	});
+
+	const progress: LanTransferProgress = {
+		transferId: opts.transferId,
+		docId: opts.manifest.docId,
+		status: "running",
+		totalFiles: plan.filesToTransfer.length,
+		completedFiles: 0,
+		totalBytes: plan.missingBytes,
+		transferredBytes: 0,
+		currentFile: null,
+		error: null,
+		startedAt: now,
+		updatedAt: now,
+	};
+	lanTransferProgressMap.set(opts.transferId, progress);
+
+	if (plan.filesToTransfer.length === 0) {
+		progress.status = "completed";
+		progress.updatedAt = new Date().toISOString();
+		return { progress, plan };
+	}
+
+	const stagingDir = path.join(opts.localDocDir, `.lan_staging_${opts.transferId}`);
+	await fsp.mkdir(stagingDir, { recursive: true });
+
+	try {
+		for (const entry of plan.filesToTransfer) {
+			const safeRel = validateTransferPath(entry.relativePath);
+			progress.currentFile = safeRel;
+			progress.updatedAt = new Date().toISOString();
+
+			const stagedPath = path.join(stagingDir, safeRel);
+			await fsp.mkdir(path.dirname(stagedPath), { recursive: true });
+
+			const res = await opts.downloadFile({
+				docId: opts.manifest.docId,
+				relPath: safeRel,
+				targetPath: stagedPath,
+				expectedSha256: entry.sha256,
+			});
+			if (!res.ok) {
+				throw new Error(res.error || `Failed to download ${safeRel}`);
+			}
+			const actualSha = await sha256File(stagedPath);
+			if (actualSha !== entry.sha256) {
+				throw new Error(`SHA-256 mismatch for ${safeRel}: expected ${entry.sha256}, got ${actualSha}`);
+			}
+
+			progress.completedFiles += 1;
+			progress.transferredBytes += entry.sizeBytes;
+			progress.updatedAt = new Date().toISOString();
+		}
+
+		for (const entry of plan.filesToTransfer) {
+			const safeRel = validateTransferPath(entry.relativePath);
+			const stagedPath = path.join(stagingDir, safeRel);
+			const dstPath = path.join(opts.localDocDir, safeRel);
+			await fsp.mkdir(path.dirname(dstPath), { recursive: true });
+			const tmpDst = `${dstPath}.lan-tmp-${opts.transferId}`;
+			await fsp.copyFile(stagedPath, tmpDst);
+			await fsp.rename(tmpDst, dstPath);
+		}
+
+		if (opts.parsedSubdir) {
+			const parsedAbs = path.join(opts.localDocDir, opts.parsedSubdir);
+			if (fs.existsSync(parsedAbs)) {
+				indexParsedDirectory({
+					libraryRoot: opts.localDocDir,
+					docId: opts.manifest.docId,
+					parsedDirAbs: parsedAbs,
+				});
+			}
+		}
+
+		progress.currentFile = null;
+		progress.status = "completed";
+		progress.updatedAt = new Date().toISOString();
+		return { progress, plan };
+	} catch (err) {
+		progress.status = "failed";
+		progress.error = err instanceof Error ? err.message : String(err);
+		progress.updatedAt = new Date().toISOString();
+		throw err;
+	} finally {
+		await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+	}
+}

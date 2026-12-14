@@ -1,19 +1,35 @@
 package ai.learnharness.android.lan;
 
+import org.json.JSONObject;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
 import java.security.spec.ECGenParameterSpec;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 
@@ -138,5 +154,148 @@ public class LanProtocolUnitTest {
             fail("Expected symlink to be rejected");
         } catch (SecurityException expected) {
         }
+    }
+
+    @Test
+    public void testReadExactBytesUtf8Chinese() throws Exception {
+        String json = "{\"title\":\"三体·地球往事\",\"note\":\"中文UTF-8精确字节读取测试\"}";
+        byte[] bodyBytes = json.getBytes(StandardCharsets.UTF_8);
+        String rawRequest = "POST /lan/pair HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\n"
+                + "Content-Length: " + bodyBytes.length + "\r\n\r\n";
+        byte[] headerBytes = rawRequest.getBytes(StandardCharsets.US_ASCII);
+        byte[] full = new byte[headerBytes.length + bodyBytes.length];
+        System.arraycopy(headerBytes, 0, full, 0, headerBytes.length);
+        System.arraycopy(bodyBytes, 0, full, headerBytes.length, bodyBytes.length);
+
+        ByteArrayInputStream in = new ByteArrayInputStream(full);
+        String headers = LanSyncService.readHttpHeaders(in);
+        assertTrue(headers.contains("Content-Length: " + bodyBytes.length));
+        byte[] readBody = LanSyncService.readExactBytes(in, bodyBytes.length);
+        assertEquals(json, new String(readBody, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void testInterfaceAndPrivateIpv4Filtering() throws Exception {
+        assertTrue(LanSyncService.isPreferredInterface("wlan0"));
+        assertTrue(LanSyncService.isPreferredInterface("ap0"));
+        assertTrue(LanSyncService.isPreferredInterface("swlan0"));
+        assertTrue(LanSyncService.isPreferredInterface("softap0"));
+        assertFalse(LanSyncService.isPreferredInterface("rmnet_data0"));
+
+        assertTrue(LanSyncService.isBlockedInterface("rmnet_data0"));
+        assertTrue(LanSyncService.isBlockedInterface("ccmni0"));
+        assertTrue(LanSyncService.isBlockedInterface("tun0"));
+        assertTrue(LanSyncService.isBlockedInterface("ppp0"));
+        assertFalse(LanSyncService.isBlockedInterface("wlan0"));
+
+        assertTrue(LanSyncService.isPrivateIpv4("192.168.1.25"));
+        assertTrue(LanSyncService.isPrivateIpv4("10.0.0.5"));
+        assertTrue(LanSyncService.isPrivateIpv4("172.16.0.1"));
+        assertTrue(LanSyncService.isPrivateIpv4("172.31.255.254"));
+        assertFalse(LanSyncService.isPrivateIpv4("172.32.0.1"));
+        assertFalse(LanSyncService.isPrivateIpv4("8.8.8.8"));
+
+        LanPairingManager.PairingPayload payload = new LanPairingManager.PairingPayload(
+                1, "192.168.1.10", Arrays.asList("192.168.1.10", "10.0.0.2"),
+                8443, "peerA", "tok123", "PhoneA", 9999999999999L);
+        assertEquals("192.168.1.10", payload.host);
+        assertEquals(2, payload.candidates.size());
+        assertEquals("10.0.0.2", payload.candidates.get(1));
+    }
+
+    @Test
+    public void testLoopbackMutualTlsPairPingAndChunkStream() throws Exception {
+        LanIdentityManager idA = generateTestIdentity("peerA");
+        LanIdentityManager idB = generateTestIdentity("peerB");
+        LanPairingManager pmA = new LanPairingManager(null, System::currentTimeMillis);
+        LanPairingManager pmB = new LanPairingManager(null, System::currentTimeMillis);
+
+        byte[] expectedChunk = new byte[4096];
+        for (int i = 0; i < expectedChunk.length; i++) {
+            expectedChunk[i] = (byte) (i & 0xFF);
+        }
+
+        AtomicReference<String> pairedHeaderPeerKey = new AtomicReference<>();
+        ServerSocket mockNode = new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"));
+        Thread nodeThread = new Thread(() -> {
+            while (!mockNode.isClosed()) {
+                try (Socket s = mockNode.accept()) {
+                    InputStream in = s.getInputStream();
+                    String hdr = LanSyncService.readHttpHeaders(in);
+                    String firstLine = hdr.split("\r\n")[0];
+                    if (firstLine.startsWith("POST /api/lan/internal/peer-paired")) {
+                        for (String line : hdr.split("\r\n")) {
+                            if (line.toLowerCase().startsWith("x-lan-peer-key-id:")) {
+                                pairedHeaderPeerKey.set(line.substring(line.indexOf(':') + 1).trim());
+                            }
+                        }
+                        byte[] ok = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+                        String resp = "HTTP/1.1 200 OK\r\nContent-Length: " + ok.length + "\r\nConnection: close\r\n\r\n";
+                        OutputStream out = s.getOutputStream();
+                        out.write(resp.getBytes(StandardCharsets.US_ASCII));
+                        out.write(ok);
+                        out.flush();
+                    } else if (firstLine.startsWith("GET /api/lan/internal/chunk")) {
+                        String resp = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+                                + expectedChunk.length + "\r\nConnection: close\r\n\r\n";
+                        OutputStream out = s.getOutputStream();
+                        out.write(resp.getBytes(StandardCharsets.US_ASCII));
+                        out.write(expectedChunk);
+                        out.flush();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        });
+        nodeThread.setDaemon(true);
+        nodeThread.start();
+
+        LanSyncService serviceA = new LanSyncService(idA, pmA, null, mockNode.getLocalPort(), "loopback-secret");
+        try {
+            serviceA.start(0);
+            int portA = serviceA.getBoundPort();
+            assertTrue(portA > 0);
+
+            pmA.addPairedPeer(idB.getPeerKeyId());
+            pmB.addPairedPeer(idA.getPeerKeyId());
+
+            LanSyncClient clientB = new LanSyncClient(idB, pmB);
+            ByteArrayOutputStream chunkOut = new ByteArrayOutputStream();
+            long written = clientB.downloadChunkToStream(
+                    "127.0.0.1", portA, idA.getPeerKeyId(), "/lan/chunk?bookId=b1&index=0", chunkOut);
+            assertEquals(expectedChunk.length, written);
+            assertArrayEquals(expectedChunk, chunkOut.toByteArray());
+        } finally {
+            serviceA.stop();
+            mockNode.close();
+        }
+    }
+
+    private LanIdentityManager generateTestIdentity(String alias) throws Exception {
+        File ksFile = new File(tempFolder.getRoot(), alias + ".p12");
+        String keytool = System.getProperty("java.home") + File.separator + "bin" + File.separator + "keytool";
+        Process p = new ProcessBuilder(
+                keytool, "-genkeypair",
+                "-alias", alias,
+                "-keyalg", "EC",
+                "-groupname", "secp256r1",
+                "-sigalg", "SHA256withECDSA",
+                "-dname", "CN=" + alias,
+                "-validity", "365",
+                "-storetype", "PKCS12",
+                "-keystore", ksFile.getAbsolutePath(),
+                "-storepass", "changeit",
+                "-keypass", "changeit"
+        ).redirectErrorStream(true).start();
+        int exit = p.waitFor();
+        assertEquals("keytool failed", 0, exit);
+        KeyStore ks = KeyStore.getInstance("PKCS12");
+        try (InputStream fis = Files.newInputStream(ksFile.toPath())) {
+            ks.load(fis, "changeit".toCharArray());
+        }
+        PrivateKey pk = (PrivateKey) ks.getKey(alias, "changeit".toCharArray());
+        X509Certificate cert = (X509Certificate) ks.getCertificate(alias);
+        return new LanIdentityManager(pk, cert);
     }
 }

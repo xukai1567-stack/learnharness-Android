@@ -746,24 +746,47 @@ public class MainActivity extends Activity {
                 return;
             }
             try {
-                JSONObject parsed = new JSONObject(raw.trim());
-                String peerKeyId = parsed.optString("peerKeyId", "").trim();
-                if (peerKeyId.isEmpty()) {
-                    replyBridgeResult(reqId, null, "配对码缺少 peerKeyId");
+                ai.learnharness.android.lan.LanPairingManager.PairingPayload payload =
+                        ai.learnharness.android.lan.LanPairingManager.parseQrPayload(raw.trim());
+                ai.learnharness.android.lan.LanSyncService svc = RuntimeService.getActiveLanSyncService();
+                if (svc == null) {
+                    replyBridgeResult(reqId, null, "LAN 同步服务未启动");
                     return;
                 }
-                ai.learnharness.android.lan.LanSyncService svc = RuntimeService.getActiveLanSyncService();
-                if (svc != null) {
-                    svc.getPairingManager().addPairedPeer(peerKeyId);
-                }
-                JSONObject normalized = new JSONObject();
-                normalized.put("peerKeyId", peerKeyId);
-                normalized.put("deviceName", parsed.optString("deviceName", "Android"));
-                normalized.put("fingerprint", parsed.optString("fingerprint", peerKeyId));
-                normalized.put("host", parsed.optString("host", ""));
-                normalized.put("port", parsed.optInt("port", 0));
-                normalized.put("token", parsed.optString("token", ""));
-                replyBridgeResult(reqId, normalized.toString(), null);
+                new Thread(() -> {
+                    try {
+                        ai.learnharness.android.lan.LanSyncClient client =
+                                new ai.learnharness.android.lan.LanSyncClient(
+                                        svc.getIdentityManager(),
+                                        svc.getPairingManager());
+                        ai.learnharness.android.lan.LanSyncClient.PairResult pairRes =
+                                client.pairWithPeer(
+                                        payload.candidates,
+                                        payload.port,
+                                        payload.peerKeyId,
+                                        payload.token,
+                                        android.os.Build.MODEL);
+                        if (!pairRes.paired) {
+                            String errMsg = pairRes.error != null ? pairRes.error : "无法连接对方设备";
+                            runOnUiThread(() -> replyBridgeResult(reqId, null, "局域网配对失败: " + errMsg));
+                            return;
+                        }
+                        JSONObject normalized = new JSONObject();
+                        normalized.put("peerKeyId", payload.peerKeyId);
+                        normalized.put("deviceName",
+                                pairRes.deviceName != null && !pairRes.deviceName.isEmpty()
+                                        ? pairRes.deviceName
+                                        : payload.deviceName);
+                        normalized.put("fingerprint", payload.peerKeyId);
+                        normalized.put("host", pairRes.host);
+                        normalized.put("port", pairRes.port);
+                        normalized.put("paired", true);
+                        runOnUiThread(() -> replyBridgeResult(reqId, normalized.toString(), null));
+                    } catch (Exception error) {
+                        String msg = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
+                        runOnUiThread(() -> replyBridgeResult(reqId, null, "局域网配对异常: " + msg));
+                    }
+                }).start();
             } catch (Exception error) {
                 replyBridgeResult(reqId, null, "配对码格式无效: " + error.getMessage());
             }

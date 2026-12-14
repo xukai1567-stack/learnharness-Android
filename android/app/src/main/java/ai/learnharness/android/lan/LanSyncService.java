@@ -5,11 +5,9 @@ import android.os.Build;
 
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
@@ -19,8 +17,11 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -52,12 +53,26 @@ public final class LanSyncService {
     private int boundPort = -1;
 
     public LanSyncService(Context context, int nodePort, String loopbackBearerToken) {
-        this.context = context.getApplicationContext();
+        this(
+                new LanIdentityManager(),
+                new LanPairingManager(context.getApplicationContext()),
+                new LanNsdManager(context.getApplicationContext()),
+                nodePort,
+                loopbackBearerToken
+        );
+    }
+
+    public LanSyncService(LanIdentityManager identityManager,
+                          LanPairingManager pairingManager,
+                          LanNsdManager nsdManager,
+                          int nodePort,
+                          String loopbackBearerToken) {
+        this.context = null;
+        this.identityManager = identityManager;
+        this.pairingManager = pairingManager;
+        this.nsdManager = nsdManager;
         this.nodePort = nodePort;
         this.loopbackBearerToken = loopbackBearerToken;
-        this.identityManager = new LanIdentityManager();
-        this.pairingManager = new LanPairingManager(this.context);
-        this.nsdManager = new LanNsdManager(this.context);
     }
 
     public synchronized void start(int preferredPort) throws Exception {
@@ -89,13 +104,17 @@ public final class LanSyncService {
         workerExecutor = Executors.newCachedThreadPool();
         acceptExecutor.submit(this::acceptLoop);
 
-        String serviceName = "LearnHarness-" + Build.MODEL.replaceAll("[^a-zA-Z0-9-]", "");
-        nsdManager.start(serviceName, boundPort, identityManager.getPeerKeyId());
+        if (nsdManager != null) {
+            String serviceName = "LearnHarness-" + getDeviceName().replaceAll("[^a-zA-Z0-9-]", "");
+            nsdManager.start(serviceName, boundPort, identityManager.getPeerKeyId());
+        }
     }
 
     public synchronized void stop() {
         running.set(false);
-        nsdManager.stop();
+        if (nsdManager != null) {
+            nsdManager.stop();
+        }
         if (serverSocket != null) {
             try {
                 serverSocket.close();
@@ -143,15 +162,24 @@ public final class LanSyncService {
         return nsdManager;
     }
 
+    public LanIdentityManager getIdentityManager() {
+        return identityManager;
+    }
+
     public String createPairingQrJson() throws Exception {
         identityManager.ensureIdentity();
-        String host = findLanIpv4Address();
-        if (host == null) {
-            host = "127.0.0.1";
+        List<String> candidates = findLanIpv4Addresses();
+        String host = candidates.isEmpty() ? "127.0.0.1" : candidates.get(0);
+        if (candidates.isEmpty()) {
+            candidates = Collections.singletonList(host);
         }
         LanPairingManager.PairingPayload payload = pairingManager.createInvite(
-                host, boundPort > 0 ? boundPort : 0, identityManager.getPeerKeyId(), Build.MODEL);
+                host, candidates, boundPort > 0 ? boundPort : 0, identityManager.getPeerKeyId(), getDeviceName());
         return LanPairingManager.encodeQrPayload(payload);
+    }
+
+    private static String getDeviceName() {
+        return Build.MODEL != null && !Build.MODEL.isEmpty() ? Build.MODEL : "Android";
     }
 
     private void acceptLoop() {
@@ -182,13 +210,16 @@ public final class LanSyncService {
             }
             String peerKeyId = LanIdentityManager.computePeerKeyId(peerCerts[0].getPublicKey());
 
-            BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
-            String requestLine = reader.readLine();
-            if (requestLine == null || requestLine.isEmpty()) {
+            InputStream in = s.getInputStream();
+            String headerText = readHttpHeaders(in);
+            if (headerText == null || headerText.isEmpty()) {
                 return;
             }
-            String[] parts = requestLine.split(" ");
+            String[] headerLines = headerText.split("\r\n");
+            if (headerLines.length == 0 || headerLines[0].isEmpty()) {
+                return;
+            }
+            String[] parts = headerLines[0].split(" ");
             if (parts.length < 2) {
                 writeHttpResponse(s.getOutputStream(), 400, "{\"error\":\"bad_request\"}");
                 return;
@@ -197,8 +228,8 @@ public final class LanSyncService {
             String path = parts[1];
 
             int contentLength = 0;
-            String line;
-            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+            for (int i = 1; i < headerLines.length; i++) {
+                String line = headerLines[i];
                 int colon = line.indexOf(':');
                 if (colon > 0) {
                     String name = line.substring(0, colon).trim();
@@ -218,15 +249,23 @@ public final class LanSyncService {
 
             // Pairing endpoint: only consumes one-time token; never leaks library data.
             if ("POST".equalsIgnoreCase(method) && "/lan/pair".equals(path)) {
-                byte[] body = readBody(reader, contentLength);
-                JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                byte[] body = readExactBytes(in, contentLength);
+                JSONObject req = body.length > 0
+                        ? new JSONObject(new String(body, StandardCharsets.UTF_8))
+                        : new JSONObject();
                 String token = req.optString("token", "");
                 if (!pairingManager.consumeToken(token)) {
                     writeHttpResponse(s.getOutputStream(), 403, "{\"error\":\"invalid_or_expired_token\"}");
                     return;
                 }
                 pairingManager.addPairedPeer(peerKeyId);
-                writeHttpResponse(s.getOutputStream(), 200, "{\"paired\":true}");
+                notifyNodePeerPaired(peerKeyId, req.optString("deviceName", ""));
+                JSONObject resp = new JSONObject();
+                resp.put("paired", true);
+                resp.put("peerKeyId", identityManager.getPeerKeyId());
+                resp.put("deviceName", getDeviceName());
+                resp.put("port", boundPort);
+                writeHttpResponse(s.getOutputStream(), 200, resp.toString());
                 return;
             }
 
@@ -236,19 +275,101 @@ public final class LanSyncService {
                 return;
             }
 
+            if ("GET".equalsIgnoreCase(method) && "/lan/ping".equals(path)) {
+                JSONObject resp = new JSONObject();
+                resp.put("ok", true);
+                resp.put("peerKeyId", identityManager.getPeerKeyId());
+                resp.put("deviceName", getDeviceName());
+                resp.put("port", boundPort);
+                resp.put("ts", System.currentTimeMillis());
+                writeHttpResponse(s.getOutputStream(), 200, resp.toString());
+                return;
+            }
+
+            if ("GET".equalsIgnoreCase(method)
+                    && ("/lan/chunk".equals(path) || path.startsWith("/lan/chunk?"))
+                    && !path.contains("..")) {
+                String internalPath = INTERNAL_PREFIX + "chunk" + path.substring("/lan/chunk".length());
+                streamChunkFromLocalNode(internalPath, peerKeyId, s.getOutputStream());
+                return;
+            }
+
             // Only allow /api/lan/internal/* paths, no traversal.
             if (!path.startsWith(INTERNAL_PREFIX) || path.contains("..")) {
                 writeHttpResponse(s.getOutputStream(), 403, "{\"error\":\"forbidden_path\"}");
                 return;
             }
 
-            byte[] body = readBody(reader, contentLength);
-            forwardToLocalNode(method, path, body, s.getOutputStream());
+            byte[] body = readExactBytes(in, contentLength);
+            forwardToLocalNode(method, path, peerKeyId, body, s.getOutputStream());
         } catch (Throwable ignored) {
         }
     }
 
-    private void forwardToLocalNode(String method, String path, byte[] body, OutputStream clientOut)
+    private void notifyNodePeerPaired(String peerKeyId, String deviceName) {
+        if (nodePort <= 0) {
+            return;
+        }
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("peerKeyId", peerKeyId);
+            if (deviceName != null && !deviceName.isEmpty()) {
+                payload.put("deviceName", deviceName);
+            }
+            URL url = new URL("http://127.0.0.1:" + nodePort + INTERNAL_PREFIX + "peer-paired");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(5000);
+            conn.setRequestProperty("Authorization", "Bearer " + loopbackBearerToken);
+            conn.setRequestProperty("X-Lan-Peer-Key-Id", peerKeyId);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setDoOutput(true);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            conn.getResponseCode();
+            conn.disconnect();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void streamChunkFromLocalNode(String path, String peerKeyId, OutputStream clientOut)
+            throws IOException {
+        URL url = new URL("http://127.0.0.1:" + nodePort + path);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(30000);
+        conn.setRequestProperty("Authorization", "Bearer " + loopbackBearerToken);
+        conn.setRequestProperty("X-Lan-Peer-Key-Id", peerKeyId);
+        int status = conn.getResponseCode();
+        if (status >= 400) {
+            InputStream err = conn.getErrorStream();
+            String errBody = err != null ? new String(readAllBytes(err), StandardCharsets.UTF_8) : "{\"error\":\"chunk_failed\"}";
+            writeHttpResponse(clientOut, status, errBody);
+            return;
+        }
+        long contentLength = conn.getContentLengthLong();
+        StringBuilder header = new StringBuilder();
+        header.append("HTTP/1.1 ").append(status).append(" OK\r\n");
+        header.append("Content-Type: application/octet-stream\r\n");
+        if (contentLength >= 0) {
+            header.append("Content-Length: ").append(contentLength).append("\r\n");
+        }
+        header.append("Connection: close\r\n\r\n");
+        clientOut.write(header.toString().getBytes(StandardCharsets.US_ASCII));
+        try (InputStream in = conn.getInputStream()) {
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                clientOut.write(buf, 0, n);
+            }
+        }
+        clientOut.flush();
+    }
+
+    private void forwardToLocalNode(String method, String path, String peerKeyId, byte[] body, OutputStream clientOut)
             throws IOException {
         URL url = new URL("http://127.0.0.1:" + nodePort + path);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -257,6 +378,7 @@ public final class LanSyncService {
         conn.setReadTimeout(15000);
         // Loopback Bearer Token only; never forward Cookies.
         conn.setRequestProperty("Authorization", "Bearer " + loopbackBearerToken);
+        conn.setRequestProperty("X-Lan-Peer-Key-Id", peerKeyId);
         conn.setRequestProperty("Content-Type", "application/json");
         if (body != null && body.length > 0 && ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method))) {
             conn.setDoOutput(true);
@@ -279,18 +401,56 @@ public final class LanSyncService {
         writeHttpResponse(clientOut, status, respBody);
     }
 
-    private static byte[] readBody(BufferedReader reader, int contentLength) throws IOException {
-        if (contentLength <= 0 || contentLength > 1024 * 1024) {
+    static String readHttpHeaders(InputStream in) throws IOException {
+        ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+        int prev3 = -1;
+        int prev2 = -1;
+        int prev1 = -1;
+        int b;
+        while ((b = in.read()) != -1) {
+            headerBuf.write(b);
+            if (prev3 == '\r' && prev2 == '\n' && prev1 == '\r' && b == '\n') {
+                break;
+            }
+            prev3 = prev2;
+            prev2 = prev1;
+            prev1 = b;
+            if (headerBuf.size() > 64 * 1024) {
+                throw new IOException("HTTP header too large");
+            }
+        }
+        return headerBuf.toString(StandardCharsets.US_ASCII.name());
+    }
+
+    static byte[] readExactBytes(InputStream in, int contentLength) throws IOException {
+        if (contentLength <= 0 || contentLength > 4 * 1024 * 1024) {
             return new byte[0];
         }
-        char[] chars = new char[contentLength];
-        int read = 0;
-        while (read < contentLength) {
-            int n = reader.read(chars, read, contentLength - read);
-            if (n < 0) break;
-            read += n;
+        byte[] buf = new byte[contentLength];
+        int offset = 0;
+        while (offset < contentLength) {
+            int n = in.read(buf, offset, contentLength - offset);
+            if (n < 0) {
+                break;
+            }
+            offset += n;
         }
-        return new String(chars, 0, read).getBytes(StandardCharsets.UTF_8);
+        if (offset == contentLength) {
+            return buf;
+        }
+        byte[] truncated = new byte[offset];
+        System.arraycopy(buf, 0, truncated, 0, offset);
+        return truncated;
+    }
+
+    private static byte[] readAllBytes(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            baos.write(buf, 0, n);
+        }
+        return baos.toByteArray();
     }
 
     private static void writeHttpResponse(OutputStream out, int status, String jsonBody) throws IOException {
@@ -305,18 +465,80 @@ public final class LanSyncService {
     }
 
     public static String findLanIpv4Address() {
+        List<String> list = findLanIpv4Addresses();
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    public static List<String> findLanIpv4Addresses() {
+        List<String> preferred = new ArrayList<>();
+        List<String> secondary = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             for (NetworkInterface iface : Collections.list(ifaces)) {
-                if (!iface.isUp() || iface.isLoopback()) continue;
+                if (!iface.isUp() || iface.isLoopback()) {
+                    continue;
+                }
+                String name = iface.getName() != null ? iface.getName().toLowerCase(Locale.ROOT) : "";
+                if (isBlockedInterface(name)) {
+                    continue;
+                }
+                boolean isWifiOrHotspot = isPreferredInterface(name);
                 for (InetAddress addr : Collections.list(iface.getInetAddresses())) {
                     if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
-                        return addr.getHostAddress();
+                        String ip = addr.getHostAddress();
+                        if (isPrivateIpv4(ip)) {
+                            if (isWifiOrHotspot) {
+                                if (!preferred.contains(ip)) preferred.add(ip);
+                            } else {
+                                if (!secondary.contains(ip)) secondary.add(ip);
+                            }
+                        }
                     }
                 }
             }
         } catch (Throwable ignored) {
         }
-        return null;
+        List<String> result = new ArrayList<>(preferred);
+        for (String ip : secondary) {
+            if (!result.contains(ip)) {
+                result.add(ip);
+            }
+        }
+        return result;
+    }
+
+    static boolean isBlockedInterface(String lowerName) {
+        return lowerName.startsWith("rmnet")
+                || lowerName.startsWith("ccmni")
+                || lowerName.startsWith("tun")
+                || lowerName.startsWith("ppp")
+                || lowerName.startsWith("utun")
+                || lowerName.startsWith("wg");
+    }
+
+    static boolean isPreferredInterface(String lowerName) {
+        return lowerName.startsWith("wlan")
+                || lowerName.startsWith("ap")
+                || lowerName.startsWith("swlan")
+                || lowerName.startsWith("softap");
+    }
+
+    static boolean isPrivateIpv4(String ip) {
+        if (ip == null) {
+            return false;
+        }
+        String[] parts = ip.split("\\.");
+        if (parts.length != 4) {
+            return false;
+        }
+        try {
+            int a = Integer.parseInt(parts[0]);
+            int b = Integer.parseInt(parts[1]);
+            if (a == 10) return true;
+            if (a == 192 && b == 168) return true;
+            if (a == 172 && b >= 16 && b <= 31) return true;
+        } catch (NumberFormatException ignored) {
+        }
+        return false;
     }
 }

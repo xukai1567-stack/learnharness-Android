@@ -120,9 +120,16 @@ export function HandoffBanner({
 			}
 			lastFetchAtRef.current = now;
 			try {
-				const res = await fetch("/api/sync/handoff?pull=1", { cache: "no-store" });
-				if (!res.ok) return;
-				const data = (await res.json().catch(() => null)) as HandoffStatusResponse | null;
+				const [handoffRes] = await Promise.all([
+					fetch("/api/sync/handoff?pull=1", { cache: "no-store" }),
+					fetch("/api/lan/sync", {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({}),
+					}).catch(() => null),
+				]);
+				if (!handoffRes.ok) return;
+				const data = (await handoffRes.json().catch(() => null)) as HandoffStatusResponse | null;
 				applyResponse(data);
 			} catch {
 				// Ignore transient network errors when offline.
@@ -157,11 +164,18 @@ export function HandoffBanner({
 		if (syncing) return;
 		setSyncing(true);
 		try {
-			const res = await fetch("/api/sync/handoff", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ action: "sync", direction: "both" }),
-			});
+			const [res] = await Promise.all([
+				fetch("/api/sync/handoff", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ action: "sync", direction: "both" }),
+				}),
+				fetch("/api/lan/sync", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({}),
+				}).catch(() => null),
+			]);
 			const data = (await res.json().catch(() => null)) as HandoffStatusResponse | null;
 			if (data) {
 				lastFetchAtRef.current = Date.now();

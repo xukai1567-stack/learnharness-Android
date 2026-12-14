@@ -30,6 +30,18 @@ public final class LanIdentityManager {
     private X509Certificate certificate;
     private String peerKeyId;
 
+    public LanIdentityManager() {
+    }
+
+    public LanIdentityManager(PrivateKey privateKey, X509Certificate certificate) {
+        if (privateKey == null || certificate == null) {
+            throw new IllegalArgumentException("privateKey and certificate must not be null");
+        }
+        this.privateKey = privateKey;
+        this.certificate = certificate;
+        this.peerKeyId = computePeerKeyId(certificate.getPublicKey());
+    }
+
     public synchronized void ensureIdentity() throws Exception {
         if (privateKey != null && certificate != null && peerKeyId != null) {
             return;

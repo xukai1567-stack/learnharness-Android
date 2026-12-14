@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
 	applyLanControlExchange,
+	buildLocalExchangePayload,
 	QdvlStore,
 	verifyLanInternalToken,
 	type LanControlExchangePayload,
@@ -20,7 +21,17 @@ export async function POST(req: NextRequest) {
 	const store = new QdvlStore();
 	try {
 		const result = applyLanControlExchange(store, payload);
-		return NextResponse.json(result);
+		const responsePayload = buildLocalExchangePayload(store, {
+			peerKeyId: payload.peerKeyId,
+		});
+		store.recordLanPeerSyncResult(
+			payload.peerKeyId,
+			`pos:${result.appliedPositions},exams:${result.appliedExams},qdvl:${result.appliedQdvlEvents}`,
+		);
+		return NextResponse.json({
+			...result,
+			responsePayload,
+		});
 	} catch (err) {
 		return NextResponse.json(
 			{ error: err instanceof Error ? err.message : String(err) },

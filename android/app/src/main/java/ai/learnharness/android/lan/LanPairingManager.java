@@ -3,14 +3,17 @@ package ai.learnharness.android.lan;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -30,6 +33,7 @@ public final class LanPairingManager {
     public static final class PairingPayload {
         public final int version;
         public final String host;
+        public final List<String> candidates;
         public final int port;
         public final String peerKeyId;
         public final String token;
@@ -38,8 +42,16 @@ public final class LanPairingManager {
 
         public PairingPayload(int version, String host, int port, String peerKeyId,
                               String token, String deviceName, long expiresAtMs) {
+            this(version, host, Collections.singletonList(host), port, peerKeyId, token, deviceName, expiresAtMs);
+        }
+
+        public PairingPayload(int version, String host, List<String> candidates, int port, String peerKeyId,
+                              String token, String deviceName, long expiresAtMs) {
             this.version = version;
             this.host = host;
+            this.candidates = candidates != null && !candidates.isEmpty()
+                    ? Collections.unmodifiableList(new ArrayList<>(candidates))
+                    : Collections.singletonList(host);
             this.port = port;
             this.peerKeyId = peerKeyId;
             this.token = token;
@@ -70,13 +82,19 @@ public final class LanPairingManager {
     }
 
     public synchronized PairingPayload createInvite(String host, int port, String peerKeyId, String deviceName) {
+        return createInvite(host, Collections.singletonList(host), port, peerKeyId, deviceName);
+    }
+
+    public synchronized PairingPayload createInvite(String host, List<String> candidates, int port,
+                                                    String peerKeyId, String deviceName) {
         purgeExpiredLocked();
         byte[] bytes = new byte[24];
         random.nextBytes(bytes);
         String token = LanIdentityManager.computeSha256Hex(bytes).substring(0, 32);
         long expiresAt = clock.nowMs() + INVITE_TTL_MS;
         activeTokens.put(token, expiresAt);
-        return new PairingPayload(1, host, port, peerKeyId, token, deviceName != null ? deviceName : "Android", expiresAt);
+        return new PairingPayload(1, host, candidates, port, peerKeyId, token,
+                deviceName != null ? deviceName : "Android", expiresAt);
     }
 
     public synchronized boolean consumeToken(String token) {
@@ -149,6 +167,15 @@ public final class LanPairingManager {
         JSONObject obj = new JSONObject();
         obj.put("v", payload.version);
         obj.put("host", payload.host);
+        if (payload.candidates != null && !payload.candidates.isEmpty()) {
+            JSONArray arr = new JSONArray();
+            for (String c : payload.candidates) {
+                if (c != null && !c.isEmpty()) {
+                    arr.put(c);
+                }
+            }
+            obj.put("candidates", arr);
+        }
         obj.put("port", payload.port);
         obj.put("peerKeyId", payload.peerKeyId);
         obj.put("token", payload.token);
@@ -172,6 +199,19 @@ public final class LanPairingManager {
         if (v != 1 || host.isEmpty() || port <= 0 || port > 65535 || peerKeyId.isEmpty() || token.isEmpty()) {
             throw new JSONException("Invalid pairing QR payload fields");
         }
-        return new PairingPayload(v, host, port, peerKeyId, token, name, exp);
+        List<String> candidates = new ArrayList<>();
+        JSONArray arr = obj.optJSONArray("candidates");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String c = arr.optString(i, "");
+                if (!c.isEmpty() && !candidates.contains(c)) {
+                    candidates.add(c);
+                }
+            }
+        }
+        if (!candidates.contains(host)) {
+            candidates.add(0, host);
+        }
+        return new PairingPayload(v, host, candidates, port, peerKeyId, token, name, exp);
     }
 }
