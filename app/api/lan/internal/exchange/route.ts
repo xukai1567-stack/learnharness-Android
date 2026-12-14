@@ -21,6 +21,19 @@ export async function POST(req: NextRequest) {
 	const authenticatedPeerKeyId = req.headers.get("x-lan-peer-key-id")?.trim() || payload.peerKeyId;
 	const store = new QdvlStore();
 	try {
+		if (req.headers.get("x-lan-peer-key-id")?.trim()) {
+			const existingPeer = store.getLanPeer(authenticatedPeerKeyId);
+			if (!existingPeer) {
+				store.upsertLanPeer({
+					peerKeyId: authenticatedPeerKeyId,
+					displayName: "LAN Peer",
+					certSha256: authenticatedPeerKeyId,
+					paused: false,
+					revokedAt: null,
+					lastSeenAt: new Date().toISOString(),
+				});
+			}
+		}
 		const normalizedPayload: LanControlExchangePayload = {
 			...payload,
 			peerKeyId: authenticatedPeerKeyId,

@@ -69,7 +69,10 @@ export async function POST(req: NextRequest) {
 				}
 
 				if (bridgeRes.responsePayload) {
-					const merged = applyLanControlExchange(store, bridgeRes.responsePayload);
+					const merged = applyLanControlExchange(store, {
+						...bridgeRes.responsePayload,
+						peerKeyId: peer.peerKeyId,
+					});
 					totalPositions += merged.appliedPositions;
 					totalExams += merged.appliedExams;
 					totalQdvl += merged.appliedQdvlEvents;
