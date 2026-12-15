@@ -531,6 +531,10 @@ public class MainActivity extends Activity {
                                 handleLanPeerAction(payload.optString("action"), payload.optString("peerKeyId"));
                                 return;
                             }
+                            if ("syncExams".equals(payload.optString("type"))) {
+                                syncExamsInBackground();
+                                return;
+                            }
                             String name = payload.getString("name");
                             String mime = payload.optString("mime", "application/octet-stream");
                             byte[] bytes;
@@ -560,6 +564,7 @@ public class MainActivity extends Activity {
                         + "window.lhAndroidLanShowQr=()=>new Promise((resolve,reject)=>{ const reqId=String(Date.now())+'-'+Math.random().toString(36).slice(2); pending.set(reqId,{resolve,reject}); port.postMessage(JSON.stringify({type:'lanShowQr',reqId})); }); "
                         + "window.lhAndroidLanScanQr=()=>new Promise((resolve,reject)=>{ const reqId=String(Date.now())+'-'+Math.random().toString(36).slice(2); pending.set(reqId,{resolve,reject}); port.postMessage(JSON.stringify({type:'lanScanQr',reqId})); }); "
                         + "window.lhAndroidLanPeerAction=(action,peerKeyId)=>port.postMessage(JSON.stringify({type:'lanPeerAction',action,peerKeyId})); "
+                        + "window.lhAndroidSyncExams=()=>port.postMessage(JSON.stringify({type:'syncExams'})); "
                         + "});",
                     ignored -> view.postWebMessage(new WebMessage(nonce, new WebMessagePort[]{ports[1]}), Uri.parse(RuntimeService.origin)));
             }

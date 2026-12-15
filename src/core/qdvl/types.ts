@@ -230,6 +230,12 @@ export interface QdvlHandoffSuggestion {
 	url: string;
 	updatedAt: string;
 	conflict?: boolean;
+	missingDoc?: boolean;
+	remoteDocId?: string;
+	peerKeyId?: string;
+	missingBytes?: number;
+	targetPageNo?: number;
+	docSha256?: string;
 }
 
 export interface QdvlPinnedEvidenceExport {

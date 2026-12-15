@@ -55,10 +55,15 @@ public final class LanSyncClient {
 
     private final LanIdentityManager identityManager;
     private final LanPairingManager pairingManager;
+    private volatile java.util.function.IntSupplier selfPortProvider;
 
     public LanSyncClient(LanIdentityManager identityManager, LanPairingManager pairingManager) {
         this.identityManager = identityManager;
         this.pairingManager = pairingManager;
+    }
+
+    public void setSelfPortProvider(java.util.function.IntSupplier selfPortProvider) {
+        this.selfPortProvider = selfPortProvider;
     }
 
     public PairResult pairWithPeer(List<String> hosts, int port, String expectedPeerKeyId,
@@ -119,7 +124,7 @@ public final class LanSyncClient {
 
     public JSONObject pingPeer(String host, int port, String expectedPeerKeyId) throws Exception {
         HttpResponse resp = sendRequest(host, port, expectedPeerKeyId, false,
-                "GET", "/lan/ping", null, DEFAULT_TIMEOUT_MS);
+                "GET", "/lan/ping", null, 4_000);
         String bodyStr = new String(resp.body, StandardCharsets.UTF_8);
         if (resp.status < 200 || resp.status >= 300) {
             throw new IOException("Ping failed HTTP " + resp.status + ": " + bodyStr);
@@ -131,7 +136,7 @@ public final class LanSyncClient {
                                    String method, String path, JSONObject body) throws Exception {
         byte[] reqBytes = body != null ? body.toString().getBytes(StandardCharsets.UTF_8) : null;
         HttpResponse resp = sendRequest(host, port, expectedPeerKeyId, false,
-                method != null ? method : "POST", path, reqBytes, DEFAULT_TIMEOUT_MS);
+                method != null ? method : "POST", path, reqBytes, 25_000);
         String bodyStr = new String(resp.body, StandardCharsets.UTF_8);
         if (resp.status < 200 || resp.status >= 300) {
             throw new IOException("Exchange failed HTTP " + resp.status + ": " + bodyStr);
@@ -145,7 +150,7 @@ public final class LanSyncClient {
         LanTlsContext tlsContext = createTlsContext(expectedPeerKeyId, false);
         try (SSLSocket socket = tlsContext.createClientSocket(host, port, 30_000)) {
             verifyPeerKeyId(socket, expectedPeerKeyId);
-            writeHttpRequest(socket.getOutputStream(), host, port, "GET", path, null);
+            writeHttpRequest(socket.getOutputStream(), host, port, "GET", path, null, getSelfPort());
             InputStream in = socket.getInputStream();
             String headerText = LanSyncService.readHttpHeaders(in);
             int status = parseStatusCode(headerText);
@@ -178,13 +183,13 @@ public final class LanSyncClient {
         }
     }
 
-    private HttpResponse sendRequest(String host, int port, String expectedPeerKeyId, boolean allowExpectedForPair,
+    HttpResponse sendRequest(String host, int port, String expectedPeerKeyId, boolean allowExpectedForPair,
                                      String method, String path, byte[] body, int timeoutMs) throws Exception {
         identityManager.ensureIdentity();
         LanTlsContext tlsContext = createTlsContext(expectedPeerKeyId, allowExpectedForPair);
         try (SSLSocket socket = tlsContext.createClientSocket(host, port, timeoutMs)) {
             verifyPeerKeyId(socket, expectedPeerKeyId);
-            writeHttpRequest(socket.getOutputStream(), host, port, method, path, body);
+            writeHttpRequest(socket.getOutputStream(), host, port, method, path, body, getSelfPort());
             InputStream in = socket.getInputStream();
             String headerText = LanSyncService.readHttpHeaders(in);
             int status = parseStatusCode(headerText);
@@ -239,11 +244,24 @@ public final class LanSyncClient {
         }
     }
 
+    private int getSelfPort() {
+        java.util.function.IntSupplier provider = this.selfPortProvider;
+        return provider != null ? provider.getAsInt() : 0;
+    }
+
     private static void writeHttpRequest(OutputStream out, String host, int port,
                                          String method, String path, byte[] body) throws IOException {
+        writeHttpRequest(out, host, port, method, path, body, 0);
+    }
+
+    private static void writeHttpRequest(OutputStream out, String host, int port,
+                                         String method, String path, byte[] body, int selfPort) throws IOException {
         StringBuilder sb = new StringBuilder();
         sb.append(method).append(" ").append(path).append(" HTTP/1.1\r\n");
         sb.append("Host: ").append(host).append(":").append(port).append("\r\n");
+        if (selfPort > 0) {
+            sb.append("X-Lan-Peer-Port: ").append(selfPort).append("\r\n");
+        }
         sb.append("Connection: close\r\n");
         if (body != null && body.length > 0) {
             sb.append("Content-Type: application/json; charset=utf-8\r\n");

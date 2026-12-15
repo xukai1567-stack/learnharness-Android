@@ -1,45 +1,44 @@
-import { NextRequest, NextResponse } from "next/server";
-import { QdvlStore, setSyncMode, verifyLanInternalToken } from "@/src/server";
+import { NextResponse } from "next/server";
+import { getLibraryManager, getQdvlStore } from "@/src/server";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-export async function POST(req: NextRequest) {
-	const auth = verifyLanInternalToken(req);
-	if (!auth.ok) {
-		return NextResponse.json({ error: auth.error }, { status: auth.status });
-	}
-	const body = (await req.json().catch(() => null)) as {
-		peerKeyId?: string;
-		displayName?: string;
-		deviceName?: string;
-		certSha256?: string;
-		host?: string;
-		port?: number;
-	} | null;
-
-	const peerKeyId = body?.peerKeyId?.trim() || req.headers.get("x-lan-peer-key-id")?.trim();
-	const displayName = body?.displayName?.trim() || body?.deviceName?.trim() || "LAN Peer";
-	const certSha256 = (body?.certSha256 || peerKeyId)?.trim();
-	if (!peerKeyId || !certSha256) {
-		return NextResponse.json({ error: "peerKeyId is required" }, { status: 400 });
-	}
-
-	const store = new QdvlStore();
+export async function POST(req: Request) {
 	try {
-		let peer = store.upsertLanPeer({
+		const body = (await req.json()) as {
+			peerKeyId?: string;
+			displayName?: string;
+			certSha256?: string;
+		};
+		const peerKeyId = body.peerKeyId?.trim();
+		const displayName = body.displayName?.trim() || peerKeyId;
+		const certSha256 = body.certSha256?.trim() || "paired";
+		if (!peerKeyId || !displayName) {
+			return NextResponse.json({ error: "peerKeyId is required" }, { status: 400 });
+		}
+
+		const mgr = getLibraryManager();
+		const qdvlStore = getQdvlStore(mgr.rootDir);
+		const peer = qdvlStore.upsertLanPeer({
 			peerKeyId,
 			displayName,
 			certSha256,
-			paused: false,
-			revokedAt: null,
 			lastSeenAt: new Date().toISOString(),
 		});
-		if (body?.host?.trim() && typeof body.port === "number" && body.port > 0) {
-			peer = store.updateLanPeerEndpoint(peerKeyId, body.host.trim(), body.port) ?? peer;
+
+		const host = req.headers.get("x-lan-peer-host")?.trim();
+		const portRaw = req.headers.get("x-lan-peer-port")?.trim();
+		const port = portRaw ? Number(portRaw) : NaN;
+		if (host && Number.isFinite(port) && port > 0) {
+			qdvlStore.updateLanPeerEndpoint(peerKeyId, host, port);
 		}
-		const syncMode = setSyncMode("lan_only");
-		return NextResponse.json({ ok: true, syncMode, peer });
-	} finally {
-		store.close();
+
+		return NextResponse.json({ ok: true, peer: qdvlStore.getLanPeer(peerKeyId) ?? peer });
+	} catch (err) {
+		return NextResponse.json(
+			{ error: err instanceof Error ? err.message : String(err) },
+			{ status: 500 },
+		);
 	}
 }

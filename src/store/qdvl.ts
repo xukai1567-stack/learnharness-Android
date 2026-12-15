@@ -1030,6 +1030,19 @@ export class QdvlStore {
 			throw new Error("peerKeyId, displayName, and certSha256 are required");
 		}
 		const now = nowIso();
+		const normalizedName = displayName.toLowerCase();
+		const isGenericName =
+			!normalizedName ||
+			normalizedName === "learnharness" ||
+			normalizedName === "unknown" ||
+			normalizedName === "peer";
+		if (!input.revokedAt && !isGenericName) {
+			this.db
+				.prepare(
+					"UPDATE lan_peers SET revoked_at = ?, updated_at = ? WHERE revoked_at IS NULL AND peer_key_id != ? AND LOWER(TRIM(display_name)) = ?",
+				)
+				.run(now, now, peerKeyId, normalizedName);
+		}
 		this.db
 			.prepare(
 				`INSERT INTO lan_peers (
@@ -1118,6 +1131,50 @@ export class QdvlStore {
 			.prepare("UPDATE lan_peers SET revoked_at = ?, updated_at = ? WHERE peer_key_id = ?")
 			.run(revokedAt, nowIso(), peerKeyId.trim());
 		return this.getLanPeer(peerKeyId);
+	}
+
+	deduplicateLanPeers(opts?: { selfPeerKeyId?: string; preferredPeerKeyIds?: string[] }): number {
+		const now = nowIso();
+		let revokedCount = 0;
+		const selfId = opts?.selfPeerKeyId?.trim();
+		if (selfId) {
+			const res = this.db
+				.prepare("UPDATE lan_peers SET revoked_at = ?, updated_at = ? WHERE revoked_at IS NULL AND peer_key_id = ?")
+				.run(now, now, selfId);
+			revokedCount += Number(res.changes ?? 0);
+		}
+		const active = this.listLanPeers({ includeRevoked: false });
+		const preferredSet = new Set((opts?.preferredPeerKeyIds ?? []).map((id) => id.trim()).filter(Boolean));
+		const byName = new Map<string, LanPeerRecord[]>();
+		for (const peer of active) {
+			const key = peer.displayName.trim().toLowerCase();
+			if (!key || key === "learnharness" || key === "unknown" || key === "peer") continue;
+			const list = byName.get(key) ?? [];
+			list.push(peer);
+			byName.set(key, list);
+		}
+		for (const group of byName.values()) {
+			if (group.length <= 1) continue;
+			group.sort((a, b) => {
+				const aPref = preferredSet.has(a.peerKeyId) ? 1 : 0;
+				const bPref = preferredSet.has(b.peerKeyId) ? 1 : 0;
+				if (aPref !== bPref) return bPref - aPref;
+				const aSync = a.lastSyncAt ?? "";
+				const bSync = b.lastSyncAt ?? "";
+				if (aSync !== bSync) return bSync.localeCompare(aSync);
+				const aSeen = a.lastSeenAt ?? "";
+				const bSeen = b.lastSeenAt ?? "";
+				if (aSeen !== bSeen) return bSeen.localeCompare(aSeen);
+				return b.updatedAt.localeCompare(a.updatedAt);
+			});
+			for (const dup of group.slice(1)) {
+				const res = this.db
+					.prepare("UPDATE lan_peers SET revoked_at = ?, updated_at = ? WHERE revoked_at IS NULL AND peer_key_id = ?")
+					.run(now, now, dup.peerKeyId);
+				revokedCount += Number(res.changes ?? 0);
+			}
+		}
+		return revokedCount;
 	}
 
 	setLanCourseGrant(peerKeyId: string, courseSyncId: string, allowed: boolean): LanCourseGrantRecord {

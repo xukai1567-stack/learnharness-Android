@@ -1080,3 +1080,4 @@ export async function syncHandoffWithWebDav(opts: HandoffSyncOptions = {}): Prom
 		errors,
 	};
 }
+

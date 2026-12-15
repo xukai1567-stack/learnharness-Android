@@ -176,10 +176,10 @@ export function QdvlStudyView() {
 			clearTimeout(handoffPushTimerRef.current);
 			handoffPushTimerRef.current = null;
 		}
-		void fetch("/api/sync/handoff", {
+		void fetch("/api/lan/sync", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ action: "sync", direction: "push" }),
+			body: JSON.stringify({}),
 			...(keepalive ? { keepalive: true } : {}),
 		}).catch(() => {});
 	}, []);

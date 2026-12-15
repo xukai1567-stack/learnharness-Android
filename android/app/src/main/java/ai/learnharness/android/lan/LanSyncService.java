@@ -179,7 +179,7 @@ public final class LanSyncService {
         return LanPairingManager.encodeQrPayload(payload);
     }
 
-    private static String getDeviceName() {
+    static String getDeviceName() {
         return Build.MODEL != null && !Build.MODEL.isEmpty() ? Build.MODEL : "Android";
     }
 
@@ -229,6 +229,7 @@ public final class LanSyncService {
             String path = parts[1];
 
             int contentLength = 0;
+            String peerPortHeader = null;
             for (int i = 1; i < headerLines.length; i++) {
                 String line = headerLines[i];
                 int colon = line.indexOf(':');
@@ -239,9 +240,12 @@ public final class LanSyncService {
                             contentLength = Integer.parseInt(line.substring(colon + 1).trim());
                         } catch (NumberFormatException ignored) {
                         }
+                    } else if ("X-Lan-Peer-Port".equalsIgnoreCase(name)) {
+                        peerPortHeader = line.substring(colon + 1).trim();
                     }
                 }
             }
+            String clientIp = s.getInetAddress() != null ? s.getInetAddress().getHostAddress() : null;
 
             if (paused.get()) {
                 writeHttpResponse(s.getOutputStream(), 503, "{\"error\":\"lan_sync_paused\"}");
@@ -260,9 +264,9 @@ public final class LanSyncService {
                     return;
                 }
                 pairingManager.addPairedPeer(peerKeyId);
-                String clientIp = s.getInetAddress() != null ? s.getInetAddress().getHostAddress() : "";
+                String pairClientIp = clientIp != null ? clientIp : "";
                 int clientPort = req.optInt("port", 0);
-                notifyNodePeerPaired(peerKeyId, req.optString("deviceName", ""), clientIp, clientPort);
+                notifyNodePeerPaired(peerKeyId, req.optString("deviceName", ""), pairClientIp, clientPort);
                 JSONObject resp = new JSONObject();
                 resp.put("paired", true);
                 resp.put("peerKeyId", identityManager.getPeerKeyId());
@@ -293,7 +297,7 @@ public final class LanSyncService {
                     && ("/lan/chunk".equals(path) || path.startsWith("/lan/chunk?"))
                     && !path.contains("..")) {
                 String internalPath = INTERNAL_PREFIX + "chunk" + path.substring("/lan/chunk".length());
-                streamChunkFromLocalNode(internalPath, peerKeyId, s.getOutputStream());
+                streamChunkFromLocalNode(internalPath, peerKeyId, clientIp, peerPortHeader, s.getOutputStream());
                 return;
             }
 
@@ -304,7 +308,7 @@ public final class LanSyncService {
             }
 
             byte[] body = readExactBytes(in, contentLength);
-            forwardToLocalNode(method, path, peerKeyId, body, s.getOutputStream());
+            forwardToLocalNode(method, path, peerKeyId, clientIp, peerPortHeader, body, s.getOutputStream());
         } catch (Throwable t) {
             Log.w("LanSyncService", "handleClient error: " + t.getMessage(), t);
         }
@@ -347,7 +351,7 @@ public final class LanSyncService {
         }
     }
 
-    private void streamChunkFromLocalNode(String path, String peerKeyId, OutputStream clientOut)
+    private void streamChunkFromLocalNode(String path, String peerKeyId, String clientIp, String peerPortHeader, OutputStream clientOut)
             throws IOException {
         URL url = new URL("http://127.0.0.1:" + nodePort + path);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -356,6 +360,12 @@ public final class LanSyncService {
         conn.setReadTimeout(30000);
         conn.setRequestProperty("Authorization", "Bearer " + loopbackBearerToken);
         conn.setRequestProperty("X-Lan-Peer-Key-Id", peerKeyId);
+        if (clientIp != null && !clientIp.isEmpty()) {
+            conn.setRequestProperty("X-Lan-Peer-Host", clientIp);
+        }
+        if (peerPortHeader != null && !peerPortHeader.isEmpty()) {
+            conn.setRequestProperty("X-Lan-Peer-Port", peerPortHeader);
+        }
         int status = conn.getResponseCode();
         if (status >= 400) {
             InputStream err = conn.getErrorStream();
@@ -382,16 +392,22 @@ public final class LanSyncService {
         clientOut.flush();
     }
 
-    private void forwardToLocalNode(String method, String path, String peerKeyId, byte[] body, OutputStream clientOut)
+    private void forwardToLocalNode(String method, String path, String peerKeyId, String clientIp, String peerPortHeader, byte[] body, OutputStream clientOut)
             throws IOException {
         URL url = new URL("http://127.0.0.1:" + nodePort + path);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setRequestMethod(method);
         conn.setConnectTimeout(5000);
-        conn.setReadTimeout(15000);
+        conn.setReadTimeout(45000);
         // Loopback Bearer Token only; never forward Cookies.
         conn.setRequestProperty("Authorization", "Bearer " + loopbackBearerToken);
         conn.setRequestProperty("X-Lan-Peer-Key-Id", peerKeyId);
+        if (clientIp != null && !clientIp.isEmpty()) {
+            conn.setRequestProperty("X-Lan-Peer-Host", clientIp);
+        }
+        if (peerPortHeader != null && !peerPortHeader.isEmpty()) {
+            conn.setRequestProperty("X-Lan-Peer-Port", peerPortHeader);
+        }
         conn.setRequestProperty("Content-Type", "application/json");
         if (body != null && body.length > 0 && ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method))) {
             conn.setDoOutput(true);
@@ -435,8 +451,13 @@ public final class LanSyncService {
         return headerBuf.toString(StandardCharsets.US_ASCII.name());
     }
 
+    public static final int MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024;
+
     static byte[] readExactBytes(InputStream in, int contentLength) throws IOException {
-        if (contentLength <= 0 || contentLength > 4 * 1024 * 1024) {
+        if (contentLength > MAX_HTTP_BODY_BYTES) {
+            throw new IOException("HTTP body too large: " + contentLength);
+        }
+        if (contentLength <= 0) {
             return new byte[0];
         }
         byte[] buf = new byte[contentLength];

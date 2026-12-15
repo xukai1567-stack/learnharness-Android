@@ -46,7 +46,7 @@ export function readExamTombstones(dataDir = PATHS.data): Record<string, string>
 export function writeExamTombstones(tombstones: Record<string, string>, dataDir = PATHS.data): void {
 	const file = examsTombstonesFilePath(dataDir);
 	fs.mkdirSync(path.dirname(file), { recursive: true });
-	writeFileAtomicSync(file, `${JSON.stringify(tombstones, null, "\t")}\n`);
+	writeFileAtomicSync(file, `${JSON.stringify(tombstones, null, "\t")}\n`, { allowInPlaceFallback: true });
 }
 
 function readExamsFileStrict(dataDir = PATHS.data): ExamsFile {
@@ -59,7 +59,7 @@ function readExamsFileStrict(dataDir = PATHS.data): ExamsFile {
 function writeExamsFile(fileData: ExamsFile, dataDir = PATHS.data): void {
 	const file = examsFilePath(dataDir);
 	fs.mkdirSync(path.dirname(file), { recursive: true });
-	writeFileAtomicSync(file, `${JSON.stringify(fileData, null, "\t")}\n`);
+	writeFileAtomicSync(file, `${JSON.stringify(fileData, null, "\t")}\n`, { allowInPlaceFallback: true });
 }
 
 export function readExams(dataDir = PATHS.data): ExamRecord[] {
@@ -195,4 +195,28 @@ export function deleteExam(id: string, dataDir = PATHS.data): boolean {
 	tombstones[id] = new Date().toISOString();
 	writeExamTombstones(tombstones, dataDir);
 	return true;
+}
+
+export function upsertSyncedExam(
+	record: ExamRecord,
+	dataDir = PATHS.data,
+): { applied: boolean; record: ExamRecord } {
+	const current = readExamsFileStrict(dataDir);
+	const idx = current.exams.findIndex((e) => e.id === record.id);
+	if (idx >= 0) {
+		const existing = current.exams[idx]!;
+		if (existing.updatedAt >= record.updatedAt) {
+			return { applied: false, record: existing };
+		}
+		current.exams[idx] = { ...record };
+	} else {
+		current.exams.push({ ...record });
+	}
+	writeExamsFile(current, dataDir);
+	const tombstones = readExamTombstones(dataDir);
+	if (record.id in tombstones) {
+		delete tombstones[record.id];
+		writeExamTombstones(tombstones, dataDir);
+	}
+	return { applied: true, record };
 }

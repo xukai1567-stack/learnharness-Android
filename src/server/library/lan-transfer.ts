@@ -599,3 +599,264 @@ export async function executeLanTransfer(opts: {
 		await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
 	}
 }
+
+// ─── LibraryManager-backed LAN Transfer ───────────────────────────────────────
+
+export interface LibraryManagerLike {
+	rootDir: string;
+	store: {
+		getDocument(docId: string): {
+			id: string;
+			title: string;
+			sha256: string;
+			originalPath?: string | null;
+			mimeType: string;
+			parsedPath?: string | null;
+			courseId?: string | null;
+		} | null;
+		getDocumentBySha256?(sha256: string): { id: string } | null;
+		upsertDocument?(input: {
+			id: string;
+			title: string;
+			sha256: string;
+			originalPath: string;
+			mimeType: string;
+			parsedPath?: string | null;
+			courseId?: string | null;
+		}): unknown;
+		replaceDocumentIndex(docId: string, parsed: Awaited<ReturnType<typeof indexParsedDirectory>>): void;
+	};
+}
+
+async function collectFilesRecursive(
+	baseDir: string,
+	prefix: string,
+	kind: TransferFileKind,
+	out: TransferFileEntry[],
+): Promise<void> {
+	if (!fs.existsSync(baseDir)) return;
+	const entries = await fsp.readdir(baseDir, { withFileTypes: true });
+	for (const entry of entries) {
+		const abs = path.join(baseDir, entry.name);
+		const rel = `${prefix}/${entry.name}`;
+		if (entry.isDirectory()) {
+			await collectFilesRecursive(abs, rel, kind, out);
+		} else if (entry.isFile()) {
+			const stat = await fsp.stat(abs);
+			const sha256 = await sha256File(abs);
+			const fileKind: TransferFileKind =
+				kind === "parsed" && /\.(png|jpe?g|webp|gif|svg)$/i.test(entry.name) ? "image" : kind;
+			out.push({
+				kind: fileKind,
+				relativePath: validateTransferPath(rel),
+				sizeBytes: stat.size,
+				sha256,
+			});
+		}
+	}
+}
+
+export async function buildLibraryDocTransferManifest(
+	mgr: LibraryManagerLike,
+	docId: string,
+	transferId = crypto.randomUUID(),
+): Promise<FrozenTransferManifest> {
+	const doc = mgr.store.getDocument(docId);
+	if (!doc) {
+		throw new Error(`Document not found: ${docId}`);
+	}
+	const files: TransferFileEntry[] = [];
+	const origRel = doc.originalPath || path.join("originals", doc.id, `${doc.id}.pdf`);
+	const origAbs = path.isAbsolute(origRel)
+		? origRel
+		: path.join(mgr.rootDir, origRel);
+	if (fs.existsSync(origAbs)) {
+		const stat = await fsp.stat(origAbs);
+		const sha256 = await sha256File(origAbs);
+		const filename = path.basename(origAbs);
+		files.push({
+			kind: "original",
+			relativePath: validateTransferPath(`original/${filename}`),
+			sizeBytes: stat.size,
+			sha256,
+		});
+	}
+	if (doc.parsedPath) {
+		const parsedAbs = path.isAbsolute(doc.parsedPath)
+			? doc.parsedPath
+			: path.join(mgr.rootDir, doc.parsedPath);
+		await collectFilesRecursive(parsedAbs, "parsed", "parsed", files);
+	}
+	return freezeTransferManifest(
+		{
+			docId: doc.id,
+			sha256: doc.sha256,
+			title: doc.title,
+			courseSyncId: doc.courseId ?? null,
+			originalFilename: path.basename(origAbs),
+			mimeType: doc.mimeType,
+		},
+		files,
+		transferId,
+	);
+}
+
+export async function readLibraryDocTransferChunk(
+	mgr: LibraryManagerLike,
+	docId: string,
+	relPath: string,
+	offset: number,
+	length: number,
+): Promise<{ data: Buffer; sha256: string; eof: boolean }> {
+	const doc = mgr.store.getDocument(docId);
+	if (!doc) {
+		throw new Error(`Document not found: ${docId}`);
+	}
+	const safeRel = validateTransferPath(relPath);
+	let targetAbs: string;
+	if (safeRel.startsWith("original/")) {
+		const origRel = doc.originalPath || path.join("originals", doc.id, `${doc.id}.pdf`);
+		targetAbs = path.isAbsolute(origRel)
+			? origRel
+			: path.join(mgr.rootDir, origRel);
+	} else if (safeRel.startsWith("parsed/")) {
+		if (!doc.parsedPath) {
+			throw new Error(`Document ${docId} has no parsedPath`);
+		}
+		const parsedAbs = path.isAbsolute(doc.parsedPath)
+			? doc.parsedPath
+			: path.join(mgr.rootDir, doc.parsedPath);
+		const subRel = safeRel.slice("parsed/".length);
+		targetAbs = path.join(parsedAbs, subRel);
+	} else {
+		throw new Error(`Unsupported transfer relativePath: ${safeRel}`);
+	}
+
+	const stat = await fsp.stat(targetAbs);
+	const clampedOffset = Math.max(0, Math.min(offset, stat.size));
+	const toRead = Math.max(0, Math.min(length, stat.size - clampedOffset));
+	const buf = Buffer.alloc(toRead);
+	if (toRead > 0) {
+		const fh = await fsp.open(targetAbs, "r");
+		try {
+			await fh.read(buf, 0, toRead, clampedOffset);
+		} finally {
+			await fh.close();
+		}
+	}
+	return {
+		data: buf,
+		sha256: sha256Buffer(buf),
+		eof: clampedOffset + toRead >= stat.size,
+	};
+}
+
+export async function receiveLibraryDocOverLan(opts: {
+	mgr: LibraryManagerLike;
+	manifest: FrozenTransferManifest;
+	fetchChunk: (relPath: string, offset: number, length: number) => Promise<Buffer>;
+	qdvlStore?: {
+		listReadingPositions(): Array<{
+			docId?: string;
+			docTitle?: string;
+			docSha256?: string | null;
+			pageNo: number;
+			scrollRatio?: number | null;
+			updatedAt: string;
+		}>;
+		saveReadingPosition(
+			input: {
+				docId?: string;
+				docTitle: string;
+				docSha256: string;
+				pageNo: number;
+				scrollRatio?: number;
+				updatedAt: string;
+			},
+			opts?: { fromRemote?: boolean },
+		): unknown;
+	};
+	courseId?: string | null;
+}): Promise<{ localDocId: string; courseId: string | null; transferredBytes: number }> {
+	const { mgr, manifest, fetchChunk } = opts;
+	const existingBySha = mgr.store.getDocumentBySha256?.(manifest.docSha256);
+	const localDocId = existingBySha?.id ?? manifest.docId;
+	const ts = Date.now();
+	const origRelDir = path.join("originals", localDocId);
+	const origRelPath = path.join(origRelDir, manifest.originalFilename || `${localDocId}.pdf`);
+	const origAbs = path.join(mgr.rootDir, origRelPath);
+	const parsedRelDir = path.join("parsed", localDocId, `lan-${ts}`);
+	const parsedAbs = path.join(mgr.rootDir, parsedRelDir);
+
+	let transferredBytes = 0;
+	let hasParsed = false;
+
+	for (const entry of manifest.files) {
+		const safeRel = validateTransferPath(entry.relativePath);
+		const chunks: Buffer[] = [];
+		let offset = 0;
+		while (offset < entry.sizeBytes || (entry.sizeBytes === 0 && offset === 0)) {
+			const chunkLen = entry.sizeBytes === 0 ? 0 : Math.min(LAN_CHUNK_SIZE, entry.sizeBytes - offset);
+			const buf = await fetchChunk(safeRel, offset, chunkLen);
+			chunks.push(buf);
+			offset += buf.length;
+			transferredBytes += buf.length;
+			if (entry.sizeBytes === 0 || buf.length === 0) break;
+		}
+		const fullBuf = Buffer.concat(chunks);
+		if (sha256Buffer(fullBuf) !== entry.sha256) {
+			throw new Error(`Checksum mismatch for ${safeRel}`);
+		}
+		if (safeRel.startsWith("original/")) {
+			await fsp.mkdir(path.dirname(origAbs), { recursive: true });
+			await fsp.writeFile(origAbs, fullBuf);
+		} else if (safeRel.startsWith("parsed/")) {
+			hasParsed = true;
+			const subRel = safeRel.slice("parsed/".length);
+			const dst = path.join(parsedAbs, subRel);
+			await fsp.mkdir(path.dirname(dst), { recursive: true });
+			await fsp.writeFile(dst, fullBuf);
+		}
+	}
+
+	const courseId = opts.courseId ?? manifest.courseSyncId ?? null;
+	mgr.store.upsertDocument?.({
+		id: localDocId,
+		title: manifest.title,
+		sha256: manifest.docSha256,
+		originalPath: origRelPath,
+		mimeType: manifest.mimeType || "application/pdf",
+		parsedPath: hasParsed ? parsedRelDir : null,
+		courseId,
+	});
+
+	if (hasParsed && fs.existsSync(parsedAbs)) {
+		const indexed = await indexParsedDirectory({
+			libraryRoot: mgr.rootDir,
+			docId: localDocId,
+			parsedDirAbs: parsedAbs,
+		});
+		mgr.store.replaceDocumentIndex(localDocId, indexed);
+	}
+
+	if (opts.qdvlStore) {
+		const positions = opts.qdvlStore.listReadingPositions();
+		for (const pos of positions) {
+			if (pos.docSha256 === manifest.docSha256 || pos.docId === manifest.docId) {
+				opts.qdvlStore.saveReadingPosition(
+					{
+						docId: localDocId,
+						docTitle: pos.docTitle || manifest.title,
+						docSha256: manifest.docSha256,
+						pageNo: pos.pageNo,
+						scrollRatio: pos.scrollRatio ?? undefined,
+						updatedAt: pos.updatedAt,
+					},
+					{ fromRemote: true },
+				);
+			}
+		}
+	}
+
+	return { localDocId, courseId, transferredBytes };
+}

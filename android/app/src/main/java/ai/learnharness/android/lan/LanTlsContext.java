@@ -48,7 +48,9 @@ public final class LanTlsContext {
     }
 
     public SSLServerSocket createServerSocket(int port) throws Exception {
-        SSLServerSocket server = (SSLServerSocket) sslContext.getServerSocketFactory().createServerSocket(port);
+        SSLServerSocket server = (SSLServerSocket) sslContext.getServerSocketFactory().createServerSocket();
+        server.setReuseAddress(true);
+        server.bind(new java.net.InetSocketAddress(port));
         server.setEnabledProtocols(new String[]{TLS_PROTOCOL});
         server.setNeedClientAuth(true);
         return server;

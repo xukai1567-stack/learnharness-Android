@@ -79,6 +79,7 @@ declare global {
 		lhAndroidLanShowQr?: () => Promise<string | null>;
 		lhAndroidLanScanQr?: () => Promise<string | null>;
 		lhAndroidLanPeerAction?: (action: "pause" | "resume" | "revoke", peerKeyId: string) => void;
+		lhAndroidSyncExams?: () => void;
 	}
 }
 
@@ -120,11 +121,29 @@ function parseSyncSummary(summary?: string | null): string {
 		return acc;
 	}, {});
 	const pos = parts.pos ?? "0";
+	const courses = parts.courses ?? parts.qdvl ?? "0";
 	const exams = parts.exams ?? "0";
-	const qdvl = parts.qdvl ?? "0";
+	const bank = parts.bank ?? parts.questions ?? "0";
+	const paths = parts.paths ?? parts.roadmap ?? "0";
+	const ai = parts.ai ?? parts.sessions ?? "0";
 	const missing = parts.missing ?? "0";
-	return `阅读进度 ${pos} · 考试 ${exams} · 课程/题库事件 ${qdvl} · 待接收教材 ${missing}`;
+	return `阅读进度 ${pos} · 课程/教材 ${courses} · 考试 ${exams} · 题库 ${bank} · 学习路径 ${paths} · AI 会话 ${ai} · 待接收教材 ${missing}`;
 }
+
+interface SelftestStepResult {
+	step: "local_service" | "peer_mtls" | "six_asset_exchange" | "chunk_pipeline" | string;
+	ok: boolean;
+	rttMs?: number | null;
+	detail?: string;
+	hint?: string;
+}
+
+const SELFTEST_STEP_LABELS: Record<string, string> = {
+	local_service: "本机局域网服务",
+	peer_mtls: "设备 mTLS 握手",
+	six_asset_exchange: "六类资产交换",
+	chunk_pipeline: "分片传书通道",
+};
 
 export function SyncDialog({
 	open,
@@ -147,6 +166,9 @@ export function SyncDialog({
 	const [generatedQrJson, setGeneratedQrJson] = useState<string | null>(null);
 	const [pairInput, setPairInput] = useState("");
 	const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
+	const [selftestLoading, setSelftestLoading] = useState(false);
+	const [selftestResults, setSelftestResults] = useState<SelftestStepResult[] | null>(null);
+	const [pruningPeers, setPruningPeers] = useState(false);
 	const bundleInputRef = useRef<HTMLInputElement>(null);
 	const pollTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
@@ -245,9 +267,14 @@ export function SyncDialog({
 				errors?: string[];
 				appliedPositions?: number;
 				appliedExams?: number;
+				appliedExamTombstones?: number;
 				appliedQdvlEvents?: number;
 				missingBooks?: Array<{ docId: string; title?: string; totalBytes?: number; missingBytes?: number }>;
 			};
+
+			if ((data.appliedExams ?? 0) > 0 || (data.appliedExamTombstones ?? 0) > 0) {
+				window.lhAndroidSyncExams?.();
+			}
 
 			const hasErrors = Array.isArray(data.errors) && data.errors.length > 0;
 			if (!res.ok || data.ok === false || hasErrors) {
@@ -343,6 +370,11 @@ export function SyncDialog({
 		setDiagnosticError(null);
 		try {
 			const parsed = JSON.parse(rawJson.trim()) as {
+				v?: number;
+				name?: string;
+				candidates?: string[];
+				token?: string;
+				exp?: number;
 				peerKeyId?: string;
 				deviceName?: string;
 				displayName?: string;
@@ -351,9 +383,10 @@ export function SyncDialog({
 				port?: number;
 				certSha256?: string;
 			};
-			const resolvedName = parsed.deviceName || parsed.displayName;
-			if (!parsed.peerKeyId || !resolvedName || !parsed.fingerprint) {
-				throw new Error("配对信息缺少必要字段（peerKeyId / deviceName / fingerprint）");
+			const isRawQr = parsed.v === 1 && Boolean(parsed.token);
+			const resolvedName = parsed.deviceName || parsed.displayName || parsed.name;
+			if (!parsed.peerKeyId || !resolvedName || (!parsed.fingerprint && !isRawQr)) {
+				throw new Error("配对信息缺少必要字段（peerKeyId / name / token 或 fingerprint）");
 			}
 			const res = await fetch("/api/lan/pair", {
 				method: "POST",
@@ -376,7 +409,7 @@ export function SyncDialog({
 			const pairedPeer: LanPeerClient = data.peer ?? {
 				peerKeyId: parsed.peerKeyId,
 				deviceName: resolvedName,
-				fingerprint: parsed.fingerprint,
+				fingerprint: parsed.fingerprint || parsed.token || "",
 				paused: false,
 				revokedAt: null,
 				lastHost: parsed.host ?? null,
@@ -388,6 +421,51 @@ export function SyncDialog({
 			const errMsg = err instanceof Error ? err.message : String(err);
 			setDiagnosticError(errMsg);
 			throw err;
+		}
+	};
+
+	const handleSelftest = async () => {
+		setSelftestLoading(true);
+		setDiagnosticError(null);
+		try {
+			const res = await fetch("/api/lan/selftest", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({}),
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				ok?: boolean;
+				steps?: SelftestStepResult[];
+				error?: string;
+			};
+			if (Array.isArray(data.steps)) {
+				setSelftestResults(data.steps);
+			} else if (!res.ok) {
+				throw new Error(data.error || "通路自检失败");
+			}
+		} catch (err) {
+			onError(err instanceof Error ? err.message : "通路自检失败");
+		} finally {
+			setSelftestLoading(false);
+		}
+	};
+
+	const handlePruneDuplicates = async () => {
+		setPruningPeers(true);
+		try {
+			const res = await fetch("/api/lan/peers", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ action: "prune_duplicates" }),
+			});
+			const data = (await res.json().catch(() => ({}))) as { error?: string; removed?: number };
+			if (!res.ok) throw new Error(data.error || "清理失效设备失败");
+			await loadLanStatus();
+			onSuccess(`已清理 ${data.removed ?? 0} 台失效或重复设备`);
+		} catch (err) {
+			onError(err instanceof Error ? err.message : "清理失效设备失败");
+		} finally {
+			setPruningPeers(false);
 		}
 	};
 
@@ -576,7 +654,7 @@ export function SyncDialog({
 					<div>
 						<h3 className="text-base font-semibold">局域网同步与传书</h3>
 						<p className="mt-0.5 text-xs text-muted-foreground">
-							同一局域网设备间直接双向同步阅读进度、课程、考试与教材文件。
+							同一局域网设备间直接双向同步阅读进度、课程/教材、考试、题库、学习路径与 AI 会话。
 						</p>
 					</div>
 					<Button type="button" variant="ghost" size="icon-sm" onClick={onClose} aria-label="关闭">
@@ -628,7 +706,44 @@ export function SyncDialog({
 						{busy === "sync" ? <Loader2Icon className="mr-1.5 size-3.5 animate-spin" /> : <RefreshCwIcon className="mr-1.5 size-3.5" />}
 						立即同步
 					</Button>
+					<Button type="button" size="sm" variant="outline" disabled={selftestLoading} onClick={() => void handleSelftest()}>
+						{selftestLoading ? <Loader2Icon className="mr-1.5 size-3.5 animate-spin" /> : <WifiIcon className="mr-1.5 size-3.5" />}
+						通路自检
+					</Button>
 				</div>
+
+				{selftestResults && (
+					<div className="mt-3 rounded-lg border border-border bg-muted/20 p-3 text-xs">
+						<div className="mb-2 font-medium">局域网通路自检结果</div>
+						<div className="space-y-1.5">
+							{selftestResults.map((item) => (
+								<div key={item.step} className="flex items-start justify-between gap-2">
+									<div className="flex items-start gap-1.5">
+										{item.ok ? (
+											<CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0 text-emerald-500" />
+										) : (
+											<WifiOffIcon className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+										)}
+										<div>
+											<div className="font-medium">
+												{SELFTEST_STEP_LABELS[item.step] ?? item.step}
+												{item.detail ? <span className="ml-1.5 font-normal text-muted-foreground">{item.detail}</span> : null}
+											</div>
+											{!item.ok && (
+												<div className="text-[11px] text-amber-600 dark:text-amber-400">
+													{item.hint || "如遇校园网/AP 隔离，请开启手机热点后重试"}
+												</div>
+											)}
+										</div>
+									</div>
+									{typeof item.rttMs === "number" && (
+										<span className="shrink-0 font-mono text-[11px] text-muted-foreground">{item.rttMs} ms</span>
+									)}
+								</div>
+							))}
+						</div>
+					</div>
+				)}
 
 				{/* 错误诊断提示条 */}
 				{diagnosticError && (
@@ -679,7 +794,22 @@ export function SyncDialog({
 
 				{/* 已配对设备列表 */}
 				<div className="mt-5 space-y-2">
-					<div className="text-xs font-medium text-muted-foreground">已配对设备（{activePeers.length}）</div>
+					<div className="flex items-center justify-between gap-2">
+						<div className="text-xs font-medium text-muted-foreground">已配对设备（{activePeers.length}）</div>
+						{(activePeers.length > 1 || activePeers.some((p) => p.online === false)) && (
+							<Button
+								type="button"
+								size="sm"
+								variant="ghost"
+								disabled={pruningPeers}
+								onClick={() => void handlePruneDuplicates()}
+								className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+							>
+								{pruningPeers ? <Loader2Icon className="mr-1 size-3 animate-spin" /> : <Trash2Icon className="mr-1 size-3" />}
+								清理失效设备
+							</Button>
+						)}
+					</div>
 					{activePeers.length === 0 ? (
 						<div className="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
 							暂无已配对设备，请点击上方「扫码配对」或「展示本机配对二维码」。

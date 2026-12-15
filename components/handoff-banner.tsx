@@ -19,6 +19,12 @@ import type { QdvlHandoffSuggestion } from "@/src/core";
 
 export type HandoffSuggestion = QdvlHandoffSuggestion;
 
+declare global {
+	interface Window {
+		lhAndroidSyncExams?: () => void;
+	}
+}
+
 interface HandoffStatusResponse {
 	ok?: boolean;
 	deviceId?: string;
@@ -98,6 +104,7 @@ export function HandoffBanner({
 	const [suggestions, setSuggestions] = useState<HandoffSuggestion[]>([]);
 	const [pendingOutboxCount, setPendingOutboxCount] = useState(0);
 	const [syncing, setSyncing] = useState(false);
+	const [receivingDoc, setReceivingDoc] = useState(false);
 	const [dismissed, setDismissed] = useState<Set<string>>(() => readDismissedKeys());
 	const lastFetchAtRef = useRef<number>(0);
 	const mountedRef = useRef(true);
@@ -120,14 +127,21 @@ export function HandoffBanner({
 			}
 			lastFetchAtRef.current = now;
 			try {
-				const [handoffRes] = await Promise.all([
-					fetch("/api/sync/handoff?pull=1", { cache: "no-store" }),
-					fetch("/api/lan/sync", {
-						method: "POST",
-						headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({}),
-					}).catch(() => null),
-				]);
+				const lanRes = await fetch("/api/lan/sync", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({}),
+				}).catch(() => null);
+				if (lanRes?.ok) {
+					const lanData = (await lanRes.json().catch(() => null)) as {
+						appliedExams?: number;
+						appliedExamTombstones?: number;
+					} | null;
+					if ((lanData?.appliedExams ?? 0) > 0 || (lanData?.appliedExamTombstones ?? 0) > 0) {
+						window.lhAndroidSyncExams?.();
+					}
+				}
+				const handoffRes = await fetch("/api/sync/handoff", { cache: "no-store" });
 				if (!handoffRes.ok) return;
 				const data = (await handoffRes.json().catch(() => null)) as HandoffStatusResponse | null;
 				applyResponse(data);
@@ -164,18 +178,21 @@ export function HandoffBanner({
 		if (syncing) return;
 		setSyncing(true);
 		try {
-			const [res] = await Promise.all([
-				fetch("/api/sync/handoff", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ action: "sync", direction: "both" }),
-				}),
-				fetch("/api/lan/sync", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({}),
-				}).catch(() => null),
-			]);
+			const lanRes = await fetch("/api/lan/sync", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({}),
+			}).catch(() => null);
+			if (lanRes?.ok) {
+				const lanData = (await lanRes.json().catch(() => null)) as {
+					appliedExams?: number;
+					appliedExamTombstones?: number;
+				} | null;
+				if ((lanData?.appliedExams ?? 0) > 0 || (lanData?.appliedExamTombstones ?? 0) > 0) {
+					window.lhAndroidSyncExams?.();
+				}
+			}
+			const res = await fetch("/api/sync/handoff", { cache: "no-store" });
 			const data = (await res.json().catch(() => null)) as HandoffStatusResponse | null;
 			if (data) {
 				lastFetchAtRef.current = Date.now();
@@ -207,6 +224,38 @@ export function HandoffBanner({
 		});
 	}, []);
 
+	const handleReceiveAndContinue = useCallback(
+		async (s: HandoffSuggestion) => {
+			if (!s.peerKeyId || !s.remoteDocId || receivingDoc) return;
+			setReceivingDoc(true);
+			try {
+				const res = await fetch("/api/lan/transfer", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						peerKeyId: s.peerKeyId,
+						docId: s.remoteDocId,
+						explicitUserPull: true,
+					}),
+				});
+				const data = (await res.json().catch(() => null)) as {
+					localDocId?: string;
+					courseId?: string;
+				} | null;
+				if (res.ok && data?.localDocId) {
+					router.push(
+						`/library?${data.courseId ? `courseId=${encodeURIComponent(data.courseId)}&` : ""}docId=${encodeURIComponent(data.localDocId)}&page=${s.targetPageNo || 1}`,
+					);
+				}
+			} catch {
+				// Ignore transient network errors.
+			} finally {
+				if (mountedRef.current) setReceivingDoc(false);
+			}
+		},
+		[receivingDoc, router],
+	);
+
 	const handleContinue = useCallback(
 		(s: HandoffSuggestion) => {
 			if (!s.url) return;
@@ -225,7 +274,7 @@ export function HandoffBanner({
 	}
 
 	const handoffHeadline = activeSuggestion
-		? `继续手机上的《${activeSuggestion.title}》`
+		? `继续 ${activeSuggestion.deviceLabel || "配对设备"} 上的《${activeSuggestion.title}》`
 		: null;
 
 	if (compact) {
@@ -350,20 +399,42 @@ export function HandoffBanner({
 									校园网可能隔离设备间直连，可开启手机热点后重试
 								</div>
 							)}
-							{isMissingDoc && activeSuggestion && (
-								<div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
-									<span>本地缺少该书籍</span>
-									{onReceiveMissingDoc && (
+							{activeSuggestion.missingDoc === true &&
+								activeSuggestion.remoteDocId &&
+								activeSuggestion.peerKeyId && (
+									<div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
+										<span>本地缺少该书籍</span>
 										<button
 											type="button"
-											onClick={() => onReceiveMissingDoc(activeSuggestion)}
-											className="rounded-full bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90"
+											disabled={receivingDoc}
+											onClick={() => void handleReceiveAndContinue(activeSuggestion)}
+											className="inline-flex items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-60"
 										>
-											一键接收
+											{receivingDoc && <Loader2Icon className="size-3 animate-spin" />}
+											一键接收并续读
 										</button>
-									)}
-								</div>
-							)}
+									</div>
+								)}
+							{isMissingDoc &&
+								!(
+									activeSuggestion.missingDoc === true &&
+									activeSuggestion.remoteDocId &&
+									activeSuggestion.peerKeyId
+								) &&
+								activeSuggestion && (
+									<div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
+										<span>本地缺少该书籍</span>
+										{onReceiveMissingDoc && (
+											<button
+												type="button"
+												onClick={() => onReceiveMissingDoc(activeSuggestion)}
+												className="rounded-full bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90"
+											>
+												一键接收
+											</button>
+										)}
+									</div>
+								)}
 							<div className="flex flex-wrap items-center gap-1.5">
 								<span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
 									<SmartphoneIcon className="size-3 shrink-0" />
@@ -395,7 +466,7 @@ export function HandoffBanner({
 				) : (
 					<div className="flex min-w-0 flex-1 items-center gap-2.5 text-muted-foreground">
 						<NotionIconBadge icon={CloudUploadIcon} tone="blue" size="md" />
-						<span className="truncate">本机有 {pendingOutboxCount} 条学习进度待同步至云端</span>
+						<span className="truncate">本机有 {pendingOutboxCount} 条学习进度待局域网同步</span>
 					</div>
 				)}
 

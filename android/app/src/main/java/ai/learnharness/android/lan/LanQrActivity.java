@@ -125,7 +125,6 @@ public final class LanQrActivity extends Activity {
         closeBtn.setOnClickListener(v -> finish());
         root.addView(closeBtn);
         setContentView(root);
-        requestCameraAndStart();
     }
 
     private void buildScanUi() {

@@ -20,6 +20,34 @@ import { activeProblemOf, danglingQuestionOf } from "../core/native-messages.ts"
 import { phaseAt3Lh } from "../core/phases.ts";
 import { removeLeftoverTemps, writeFileAtomicSync } from "./atomic-write.ts";
 
+function chatTombstonesFile(dataDir = PATHS.data): string {
+	return path.join(/* turbopackIgnore: true */ dataDir, "chats-tombstones.json");
+}
+
+export function readChatTombstones(dataDir = PATHS.data): Record<string, string> {
+	const file = chatTombstonesFile(dataDir);
+	try {
+		if (!fs.existsSync(file)) return {};
+		const raw = JSON.parse(fs.readFileSync(/* turbopackIgnore: true */ file, "utf-8")) as unknown;
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+		const out: Record<string, string> = {};
+		for (const [k, v] of Object.entries(raw)) {
+			if (typeof k === "string" && typeof v === "string" && v.trim()) {
+				out[k] = v;
+			}
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+export function writeChatTombstones(tombstones: Record<string, string>, dataDir = PATHS.data): void {
+	const file = chatTombstonesFile(dataDir);
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	writeFileAtomicSync(file, `${JSON.stringify(tombstones, null, "\t")}\n`, { allowInPlaceFallback: true });
+}
+
 function chatFile(id: string): string {
 	if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Invalid chat id: ${id}`);
 	return path.join(/* turbopackIgnore: true */ PATHS.chats, `${id}.json`);
@@ -48,6 +76,11 @@ function createChat(title: string, kind?: "practice"): ChatRecord {
 	};
 	fs.mkdirSync(PATHS.chats, { recursive: true });
 	writeChat(record);
+	const tombstones = readChatTombstones();
+	if (record.id in tombstones) {
+		delete tombstones[record.id];
+		writeChatTombstones(tombstones);
+	}
 	emit("chats-changed", {});
 	return { ...record, version: CURRENT_CHAT_VERSION }; // the in-memory twin of what landed on disk
 }
@@ -211,6 +244,9 @@ function deleteChat(id: string): boolean {
 	try {
 		fs.unlinkSync(chatFile(id));
 		removeLeftoverTemps(chatFile(id));
+		const tombstones = readChatTombstones();
+		tombstones[id] = new Date().toISOString();
+		writeChatTombstones(tombstones);
 		emit("chats-changed", {}); // only a real removal — the present-entry law
 		return true;
 	} catch {

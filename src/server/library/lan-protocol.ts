@@ -1,11 +1,10 @@
 import crypto from "node:crypto";
 import type { NextRequest } from "next/server";
 import {
-	createExam,
 	deleteExam,
 	readExams,
 	readExamTombstones,
-	updateExam,
+	upsertSyncedExam,
 	writeExamTombstones,
 } from "../../store/exams.ts";
 import type { QdvlReadingPositionV2, QdvlStore } from "../../store/qdvl.ts";
@@ -178,16 +177,30 @@ export function computeMissingRemoteBooks(
 	remoteBooks: LanRemoteBookSummary[],
 	localBooks: LanRemoteBookSummary[],
 	peerKeyId?: string,
+	opts?: { localExcludedShas?: Set<string>; deletedTombstones?: Set<string> },
 ): { missingBooks: LanMissingBookSummary[]; estimatedMissingBytes: number } {
-	const localShas = new Set(localBooks.map((b) => b.docSha256).filter(Boolean));
-	const localIds = new Set(localBooks.map((b) => b.docId).filter(Boolean));
+	const localBySha = new Map<string, LanRemoteBookSummary>();
+	const localById = new Map<string, LanRemoteBookSummary>();
+	for (const b of localBooks) {
+		if (b.docSha256) localBySha.set(b.docSha256, b);
+		if (b.docId) localById.set(b.docId, b);
+	}
 	const missingBooks: LanMissingBookSummary[] = [];
 	let estimatedMissingBytes = 0;
 
 	for (const remote of remoteBooks) {
-		const hasSha = remote.docSha256 && localShas.has(remote.docSha256);
-		const hasId = remote.docId && localIds.has(remote.docId);
-		if (hasSha || hasId) continue;
+		if (remote.docSha256 && opts?.localExcludedShas?.has(remote.docSha256)) continue;
+		if (opts?.deletedTombstones?.has(remote.docId) || (remote.docSha256 && opts?.deletedTombstones?.has(remote.docSha256))) {
+			continue;
+		}
+		const localBook =
+			(remote.docSha256 ? localBySha.get(remote.docSha256) : undefined) ??
+			(remote.docId ? localById.get(remote.docId) : undefined);
+		const isMissing =
+			!localBook ||
+			(Boolean(remote.parsedReady) && !Boolean(localBook.parsedReady)) ||
+			(Number(remote.figureCount) || 0) > (Number(localBook.figureCount) || 0);
+		if (!isMissing) continue;
 		const bytes = Math.max(0, Number(remote.totalBytes) || 0);
 		estimatedMissingBytes += bytes;
 		missingBooks.push({
@@ -288,8 +301,10 @@ export function applyLanControlExchange(
 			originKeyId: pos.originKeyId,
 			updatedAt: pos.updatedAt,
 		};
-		const before = store.listReadingPositions().find((p) => p.docId === pos.docId);
-		const after = store.saveReadingPosition(input);
+		const before = store
+			.listReadingPositions()
+			.find((p) => (pos.docSha256 && p.docSha256 === pos.docSha256) || p.docId === pos.docId);
+		const after = store.saveReadingPosition(input, { fromRemote: true });
 		if (
 			!before ||
 			(after.revision ?? 0) > (before.revision ?? 0) ||
@@ -336,43 +351,20 @@ export function applyLanControlExchange(
 		writeExamTombstones(localTombstones, dataDir);
 	}
 
-	const localExamsById = new Map(readExams(dataDir).map((e) => [e.id, e]));
 	for (const remoteExam of payload.exams ?? []) {
 		const tombstonedAt = localTombstones[remoteExam.id];
 		if (tombstonedAt && tombstonedAt >= remoteExam.updatedAt) {
 			continue;
 		}
-		const localExam = localExamsById.get(remoteExam.id);
-		if (!localExam) {
-			createExam(
-				{
-					title: remoteExam.title,
-					date: remoteExam.date,
-					time: remoteExam.time,
-					courseId: remoteExam.courseId,
-					courseName: remoteExam.courseName,
-					location: remoteExam.location,
-					notes: remoteExam.notes,
-					reminderDays: remoteExam.reminderDays,
-				},
-				dataDir,
-			);
-			appliedExams++;
-		} else if (remoteExam.updatedAt > localExam.updatedAt) {
-			updateExam(
-				remoteExam.id,
-				{
-					title: remoteExam.title,
-					date: remoteExam.date,
-					time: remoteExam.time,
-					courseId: remoteExam.courseId,
-					courseName: remoteExam.courseName,
-					location: remoteExam.location,
-					notes: remoteExam.notes,
-					reminderDays: remoteExam.reminderDays,
-				},
-				dataDir,
-			);
+		const res = upsertSyncedExam(
+			{
+				...remoteExam,
+				reminderDays: remoteExam.reminderDays ?? 3,
+				createdAt: (remoteExam as { createdAt?: string }).createdAt ?? remoteExam.updatedAt,
+			},
+			dataDir,
+		);
+		if (res.applied) {
 			appliedExams++;
 		}
 	}

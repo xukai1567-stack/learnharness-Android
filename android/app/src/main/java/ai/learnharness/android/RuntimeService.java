@@ -920,14 +920,84 @@ public class RuntimeService extends Service {
         return lanSyncService;
     }
 
+    public static final int DEFAULT_LAN_SYNC_PORT = 43872;
+    private static final long TRANSFER_LOCK_TIMEOUT_MS = 15 * 60 * 1000L;
+    private static final Object TRANSFER_LOCK_GUARD = new Object();
+    private static int transferLockCount = 0;
+    private static android.os.PowerManager.WakeLock transferWakeLock;
+    private static android.net.wifi.WifiManager.WifiLock transferWifiLock;
+
+    public static void acquireTransferLock(android.content.Context ctx) {
+        if (ctx == null) return;
+        synchronized (TRANSFER_LOCK_GUARD) {
+            if (transferLockCount == 0) {
+                try {
+                    android.os.PowerManager pm = (android.os.PowerManager) ctx.getApplicationContext().getSystemService(android.content.Context.POWER_SERVICE);
+                    if (pm != null) {
+                        transferWakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "LearnHarness:LanTransfer");
+                        transferWakeLock.setReferenceCounted(false);
+                        transferWakeLock.acquire(TRANSFER_LOCK_TIMEOUT_MS);
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) ctx.getApplicationContext().getSystemService(android.content.Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        transferWifiLock = wm.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "LearnHarness:LanTransferWifi");
+                        transferWifiLock.setReferenceCounted(false);
+                        transferWifiLock.acquire();
+                    }
+                } catch (Throwable ignored) {}
+            }
+            transferLockCount++;
+        }
+    }
+
+    public static void releaseTransferLock() {
+        synchronized (TRANSFER_LOCK_GUARD) {
+            if (transferLockCount > 0) {
+                transferLockCount--;
+            }
+            if (transferLockCount == 0) {
+                releaseTransferLockImmediate();
+            }
+        }
+    }
+
+    private static void releaseTransferLockImmediate() {
+        synchronized (TRANSFER_LOCK_GUARD) {
+            transferLockCount = 0;
+            if (transferWakeLock != null) {
+                try {
+                    if (transferWakeLock.isHeld()) transferWakeLock.release();
+                } catch (Throwable ignored) {}
+                transferWakeLock = null;
+            }
+            if (transferWifiLock != null) {
+                try {
+                    if (transferWifiLock.isHeld()) transferWifiLock.release();
+                } catch (Throwable ignored) {}
+                transferWifiLock = null;
+            }
+        }
+    }
+
     private synchronized void startLanSyncService(int nodePort, String lanToken) {
         stopLanSyncService();
         lastLanSyncError = null;
         try {
             lanSyncService = new ai.learnharness.android.lan.LanSyncService(this, nodePort, lanToken);
-            lanSyncService.start(0);
+            try {
+                lanSyncService.start(DEFAULT_LAN_SYNC_PORT);
+            } catch (java.io.IOException bindError) {
+                android.util.Log.w(TAG, "Port " + DEFAULT_LAN_SYNC_PORT + " unavailable, falling back to ephemeral port", bindError);
+                try {
+                    lanSyncService.stop();
+                } catch (Throwable ignored) {}
+                lanSyncService = new ai.learnharness.android.lan.LanSyncService(this, nodePort, lanToken);
+                lanSyncService.start(0);
+            }
             activeLanSyncService = lanSyncService;
-            lanLoopbackBridge = new ai.learnharness.android.lan.LanLoopbackBridge(lanSyncService, lanToken);
+            lanLoopbackBridge = new ai.learnharness.android.lan.LanLoopbackBridge(this, lanSyncService, lanToken);
             lanLoopbackBridge.start();
         } catch (Throwable error) {
             android.util.Log.e(TAG, "Failed to start LanSyncService", error);
@@ -946,5 +1016,6 @@ public class RuntimeService extends Service {
             lanSyncService.stop();
             lanSyncService = null;
         }
+        releaseTransferLockImmediate();
     }
 }

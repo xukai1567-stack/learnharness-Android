@@ -14,3 +14,5 @@ export * from "./pdf-split.ts";
 export * from "./split-merge.ts";
 export * from "./split-runner.ts";
 export * from "./course-vision.ts";
+export * from "./lan-assets.ts";
+export * from "./lan-full-sync.ts";

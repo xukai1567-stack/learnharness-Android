@@ -150,6 +150,45 @@ export class LanBridgeClient {
 			body: JSON.stringify(req),
 		});
 	}
+
+	async health(): Promise<{ ok: boolean; peerKeyId?: string }> {
+		return this.requestJson<{ ok: boolean; peerKeyId?: string }>("/bridge/health", { method: "GET" });
+	}
+
+	async pairWithPeer(req: {
+		host: string;
+		port: number;
+		token: string;
+		peerKeyId: string;
+		displayName?: string;
+		certSha256?: string;
+	}): Promise<Record<string, unknown>> {
+		return this.requestJson<Record<string, unknown>>("/bridge/pair", {
+			method: "POST",
+			body: JSON.stringify(req),
+		});
+	}
+
+	async requestPeerJson<T = unknown>(req: {
+		host: string;
+		port: number;
+		peerKeyId: string;
+		path: string;
+		method?: string;
+		body?: unknown;
+	}): Promise<T> {
+		return this.requestJson<T>("/bridge/request", {
+			method: "POST",
+			body: JSON.stringify({
+				host: req.host,
+				port: req.port,
+				peerKeyId: req.peerKeyId,
+				path: req.path,
+				method: req.method ?? "GET",
+				...(req.body !== undefined ? { body: req.body } : {}),
+			}),
+		});
+	}
 }
 
 export function createLanBridgeClient(options: LanClientOptions = {}): LanBridgeClient {

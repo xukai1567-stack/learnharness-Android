@@ -1,5 +1,6 @@
 package ai.learnharness.android.lan;
 
+import android.content.Context;
 import android.os.Build;
 
 import org.json.JSONArray;
@@ -37,6 +38,7 @@ public final class LanLoopbackBridge {
         volatile String error = null;
     }
 
+    private final Context context;
     private final LanSyncService lanSyncService;
     private final LanSyncClient lanSyncClient;
     private final String loopbackToken;
@@ -49,12 +51,18 @@ public final class LanLoopbackBridge {
     private int boundPort = -1;
 
     public LanLoopbackBridge(LanSyncService lanSyncService, String loopbackToken) {
+        this(null, lanSyncService, loopbackToken);
+    }
+
+    public LanLoopbackBridge(Context context, LanSyncService lanSyncService, String loopbackToken) {
+        this.context = context != null ? context.getApplicationContext() : null;
         this.lanSyncService = lanSyncService;
         this.loopbackToken = loopbackToken;
         this.lanSyncClient = new LanSyncClient(
                 lanSyncService.getIdentityManager(),
                 lanSyncService.getPairingManager()
         );
+        this.lanSyncClient.setSelfPortProvider(lanSyncService::getBoundPort);
     }
 
     public synchronized void start() throws IOException {
@@ -167,6 +175,10 @@ public final class LanLoopbackBridge {
                 handleSelf(s.getOutputStream());
                 return;
             }
+            if ("POST".equalsIgnoreCase(method) && "/bridge/pair".equals(fullPath)) {
+                handlePair(body, s.getOutputStream());
+                return;
+            }
             if ("POST".equalsIgnoreCase(method) && "/bridge/ping".equals(fullPath)) {
                 handlePing(body, s.getOutputStream());
                 return;
@@ -246,6 +258,111 @@ public final class LanLoopbackBridge {
         return new String[]{host, Integer.toString(port)};
     }
 
+    private static final class EndpointCandidate {
+        final String host;
+        final int port;
+
+        EndpointCandidate(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+    }
+
+    @FunctionalInterface
+    private interface EndpointAction<T> {
+        T run(String host, int port) throws Exception;
+    }
+
+    private List<EndpointCandidate> buildEndpointCandidates(String host, int port, String peerKeyId) {
+        List<EndpointCandidate> candidates = new java.util.ArrayList<>();
+        if (host != null && !host.isEmpty() && port > 0) {
+            candidates.add(new EndpointCandidate(host, port));
+            if (port != ai.learnharness.android.RuntimeService.DEFAULT_LAN_SYNC_PORT) {
+                candidates.add(new EndpointCandidate(host, ai.learnharness.android.RuntimeService.DEFAULT_LAN_SYNC_PORT));
+            }
+        }
+        if (peerKeyId != null && !peerKeyId.isEmpty() && lanSyncService.getNsdManager() != null) {
+            LanNsdManager.DiscoveredPeer discovered = lanSyncService.getNsdManager().getDiscoveredPeers().get(peerKeyId);
+            if (discovered != null && discovered.host != null && !discovered.host.isEmpty() && discovered.port > 0) {
+                boolean duplicate = false;
+                for (EndpointCandidate c : candidates) {
+                    if (c.host.equals(discovered.host) && c.port == discovered.port) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    candidates.add(new EndpointCandidate(discovered.host, discovered.port));
+                }
+            }
+        }
+        return candidates;
+    }
+
+    private <T> T runWithEndpointFallback(String host, int port, String peerKeyId,
+                                          EndpointAction<T> action, EndpointCandidate[] resolvedOut) throws Exception {
+        List<EndpointCandidate> candidates = buildEndpointCandidates(host, port, peerKeyId);
+        if (candidates.isEmpty()) {
+            throw new IOException("no_known_endpoint");
+        }
+        Exception lastError = null;
+        for (EndpointCandidate candidate : candidates) {
+            try {
+                T result = action.run(candidate.host, candidate.port);
+                if (resolvedOut != null && resolvedOut.length > 0) {
+                    resolvedOut[0] = candidate;
+                }
+                return result;
+            } catch (IOException e) {
+                lastError = e;
+            }
+        }
+        throw lastError != null ? lastError : new IOException("endpoint_unreachable");
+    }
+
+    private void handlePair(JSONObject body, OutputStream out) throws Exception {
+        JSONObject source = body;
+        String qrJson = body.optString("qrJson", "").trim();
+        if (!qrJson.isEmpty()) {
+            source = new JSONObject(qrJson);
+        }
+        List<String> hosts = new java.util.ArrayList<>();
+        String primaryHost = source.optString("host", "").trim();
+        if (!primaryHost.isEmpty()) {
+            hosts.add(primaryHost);
+        }
+        JSONArray candidates = source.optJSONArray("candidates");
+        if (candidates != null) {
+            for (int i = 0; i < candidates.length(); i++) {
+                String c = candidates.optString(i, "").trim();
+                if (!c.isEmpty() && !hosts.contains(c)) {
+                    hosts.add(c);
+                }
+            }
+        }
+        int port = source.optInt("port", 0);
+        String peerKeyId = source.optString("peerKeyId", "").trim();
+        String token = source.optString("token", "").trim();
+        String selfDeviceName = body.optString("selfDeviceName", "").trim();
+        if (selfDeviceName.isEmpty()) {
+            selfDeviceName = LanSyncService.getDeviceName();
+        }
+        LanSyncClient.PairResult result = lanSyncClient.pairWithPeer(
+                hosts, port, peerKeyId, token, selfDeviceName, lanSyncService.getBoundPort());
+        JSONObject resp = new JSONObject();
+        resp.put("ok", result.paired);
+        resp.put("paired", result.paired);
+        resp.put("peerKeyId", result.peerKeyId != null ? result.peerKeyId : "");
+        resp.put("deviceName", result.deviceName != null ? result.deviceName : "");
+        resp.put("fingerprint", result.peerKeyId != null ? result.peerKeyId : "");
+        resp.put("host", result.host != null ? result.host : "");
+        resp.put("port", result.port);
+        if (!result.paired && result.error != null && !result.error.isEmpty()) {
+            resp.put("error", result.error);
+        }
+        writeJson(out, 200, resp.toString());
+    }
+
     private void handlePing(JSONObject body, OutputStream out) throws Exception {
         String peerKeyId = body.optString("peerKeyId", "");
         String[] hp = resolveHostPort(body, peerKeyId);
@@ -261,10 +378,16 @@ public final class LanLoopbackBridge {
         }
         long start = System.currentTimeMillis();
         try {
-            JSONObject resp = lanSyncClient.pingPeer(host, port, peerKeyId);
+            EndpointCandidate[] resolved = new EndpointCandidate[1];
+            JSONObject resp = runWithEndpointFallback(host, port, peerKeyId,
+                    (h, p) -> lanSyncClient.pingPeer(h, p, peerKeyId), resolved);
+            String resolvedHost = resolved[0] != null ? resolved[0].host : host;
+            int resolvedPort = resolved[0] != null ? resolved[0].port : port;
             resp.put("online", true);
-            resp.put("host", host);
-            resp.put("port", port);
+            resp.put("host", resolvedHost);
+            resp.put("port", resolvedPort);
+            resp.put("resolvedHost", resolvedHost);
+            resp.put("resolvedPort", resolvedPort);
             resp.put("rttMs", Math.max(1L, System.currentTimeMillis() - start));
             writeJson(out, 200, resp.toString());
         } catch (Exception e) {
@@ -288,7 +411,16 @@ public final class LanLoopbackBridge {
         if (path.isEmpty()) path = "/api/lan/internal/exchange";
         JSONObject payload = body.optJSONObject("body");
         if (payload == null) payload = body.optJSONObject("payload");
-        JSONObject resp = lanSyncClient.exchangeJson(host, port, peerKeyId, method, path, payload);
+        final String reqMethod = method;
+        final String reqPath = path;
+        final JSONObject reqPayload = payload;
+        EndpointCandidate[] resolved = new EndpointCandidate[1];
+        JSONObject resp = runWithEndpointFallback(host, port, peerKeyId,
+                (h, p) -> lanSyncClient.exchangeJson(h, p, peerKeyId, reqMethod, reqPath, reqPayload), resolved);
+        if (resolved[0] != null) {
+            resp.put("resolvedHost", resolved[0].host);
+            resp.put("resolvedPort", resolved[0].port);
+        }
         writeJson(out, 200, resp.toString());
     }
 
@@ -299,7 +431,13 @@ public final class LanLoopbackBridge {
         int port = Integer.parseInt(hp[1]);
         String docId = body.optString("docId", "");
         String path = "/api/lan/internal/manifest?docId=" + java.net.URLEncoder.encode(docId, StandardCharsets.UTF_8.name());
-        JSONObject resp = lanSyncClient.exchangeJson(host, port, peerKeyId, "GET", path, null);
+        EndpointCandidate[] resolved = new EndpointCandidate[1];
+        JSONObject resp = runWithEndpointFallback(host, port, peerKeyId,
+                (h, p) -> lanSyncClient.exchangeJson(h, p, peerKeyId, "GET", path, null), resolved);
+        if (resolved[0] != null) {
+            resp.put("resolvedHost", resolved[0].host);
+            resp.put("resolvedPort", resolved[0].port);
+        }
         writeJson(out, 200, resp.toString());
     }
 
@@ -308,21 +446,28 @@ public final class LanLoopbackBridge {
         String[] hp = resolveHostPort(body, peerKeyId);
         String host = hp[0];
         int port = Integer.parseInt(hp[1]);
-        String path = body.optString("path", "");
+        boolean singleChunk = body.optBoolean("singleChunk", false) || body.has("offset");
         long offset = Math.max(0L, body.optLong("offset", 0L));
-        if (path.isEmpty() && body.has("docId") && body.has("relPath")) {
-            String docId = java.net.URLEncoder.encode(body.optString("docId", ""), StandardCharsets.UTF_8.name());
-            String relPath = java.net.URLEncoder.encode(body.optString("relPath", ""), StandardCharsets.UTF_8.name());
-            long length = body.optLong("length", 1048576L);
-            path = "/lan/chunk?docId=" + docId + "&relPath=" + relPath + "&offset=" + offset + "&length=" + length;
+        String explicitPath = body.optString("path", "");
+        String docIdParam = body.optString("docId", "");
+        String relPathParam = body.optString("relPath", "");
+        String encodedDocId = java.net.URLEncoder.encode(docIdParam, StandardCharsets.UTF_8.name());
+        String encodedRelPath = java.net.URLEncoder.encode(relPathParam, StandardCharsets.UTF_8.name());
+        long requestedLength = body.optLong("length", 1048576L);
+        String singlePath = explicitPath;
+        if (singlePath.isEmpty() && body.has("docId") && body.has("relPath")) {
+            singlePath = "/lan/chunk?docId=" + encodedDocId + "&relPath=" + encodedRelPath
+                    + "&offset=" + offset + "&length=" + requestedLength;
         }
         String destPath = body.optString("destPath", "");
         if (destPath.isEmpty()) destPath = body.optString("targetPath", "");
         String transferId = body.optString("transferId", "");
         long totalBytes = body.optLong("totalBytes", -1L);
+        long expectedSize = body.optLong("expectedSize", totalBytes);
         String expectedSha256 = body.optString("expectedSha256", "").trim();
 
-        if (host.isEmpty() || port <= 0 || path.isEmpty() || destPath.isEmpty()) {
+        boolean hasDocRel = !docIdParam.isEmpty() && !relPathParam.isEmpty();
+        if (host.isEmpty() || port <= 0 || destPath.isEmpty() || (singleChunk ? singlePath.isEmpty() : (!hasDocRel && singlePath.isEmpty()))) {
             writeJson(out, 400, "{\"error\":\"missing_download_params\"}");
             return;
         }
@@ -343,32 +488,51 @@ public final class LanLoopbackBridge {
 
         final TransferState transferState = state;
         final MessageDigest sha256Digest = expectedSha256.isEmpty() ? null : MessageDigest.getInstance("SHA-256");
+        ai.learnharness.android.RuntimeService.acquireTransferLock(context);
         try (RandomAccessFile raf = new RandomAccessFile(dest, "rw")) {
-            raf.seek(offset);
-            OutputStream rafOut = new OutputStream() {
-                @Override
-                public void write(int b) throws IOException {
-                    raf.write(b);
-                    if (sha256Digest != null) {
-                        sha256Digest.update((byte) b);
-                    }
-                    if (transferState != null) {
-                        transferState.bytesTransferred += 1;
+            EndpointCandidate[] resolved = new EndpointCandidate[1];
+            long fileWritten = 0L;
+            if (singleChunk) {
+                raf.seek(offset);
+                OutputStream rafOut = createRafDigestStream(raf, sha256Digest, transferState);
+                final String reqPath = singlePath;
+                fileWritten = runWithEndpointFallback(host, port, peerKeyId,
+                        (h, p) -> lanSyncClient.downloadChunkToStream(h, p, peerKeyId, reqPath, rafOut), resolved);
+            } else {
+                raf.setLength(0L);
+                raf.seek(0L);
+                long baseBytes = transferState != null ? transferState.bytesTransferred : 0L;
+                if (expectedSize != 0L) {
+                    final long chunkSize = 1048576L;
+                    long chunkOffset = 0L;
+                    String activeHost = host;
+                    int activePort = port;
+                    while (true) {
+                        String chunkPath = hasDocRel
+                                ? "/lan/chunk?docId=" + encodedDocId + "&relPath=" + encodedRelPath
+                                        + "&offset=" + chunkOffset + "&length=" + chunkSize
+                                : singlePath;
+                        OutputStream rafOut = createRafDigestStream(raf, sha256Digest, null);
+                        long chunkWritten = runWithEndpointFallback(activeHost, activePort, peerKeyId,
+                                (h, p) -> lanSyncClient.downloadChunkToStream(h, p, peerKeyId, chunkPath, rafOut), resolved);
+                        if (resolved[0] != null) {
+                            activeHost = resolved[0].host;
+                            activePort = resolved[0].port;
+                        }
+                        fileWritten += chunkWritten;
+                        if (transferState != null) {
+                            transferState.bytesTransferred = baseBytes + fileWritten;
+                        }
+                        if (chunkWritten == 0L || (expectedSize > 0L && fileWritten >= expectedSize) || chunkWritten < chunkSize) {
+                            break;
+                        }
+                        chunkOffset += chunkWritten;
                     }
                 }
-
-                @Override
-                public void write(byte[] b, int off, int len) throws IOException {
-                    raf.write(b, off, len);
-                    if (sha256Digest != null) {
-                        sha256Digest.update(b, off, len);
-                    }
-                    if (transferState != null) {
-                        transferState.bytesTransferred += len;
-                    }
+                if (expectedSize >= 0L && fileWritten != expectedSize) {
+                    throw new IOException("Size mismatch: expected " + expectedSize + ", got " + fileWritten);
                 }
-            };
-            long written = lanSyncClient.downloadChunkToStream(host, port, peerKeyId, path, rafOut);
+            }
             if (sha256Digest != null) {
                 byte[] digest = sha256Digest.digest();
                 StringBuilder hex = new StringBuilder(digest.length * 2);
@@ -381,14 +545,18 @@ public final class LanLoopbackBridge {
                 }
             }
             if (state != null) {
-                state.bytesTransferred = written;
+                state.bytesTransferred = fileWritten;
                 state.status = "completed";
             }
+            String resolvedHost = resolved[0] != null ? resolved[0].host : host;
+            int resolvedPort = resolved[0] != null ? resolved[0].port : port;
             JSONObject resp = new JSONObject();
             resp.put("ok", true);
-            resp.put("bytesWritten", written);
-            resp.put("bytesTransferred", written);
+            resp.put("bytesWritten", fileWritten);
+            resp.put("bytesTransferred", fileWritten);
             resp.put("destPath", destPath);
+            resp.put("resolvedHost", resolvedHost);
+            resp.put("resolvedPort", resolvedPort);
             writeJson(out, 200, resp.toString());
         } catch (Exception e) {
             if (state != null) {
@@ -396,7 +564,36 @@ public final class LanLoopbackBridge {
                 state.error = e.getMessage();
             }
             throw e;
+        } finally {
+            ai.learnharness.android.RuntimeService.releaseTransferLock();
         }
+    }
+
+    private static OutputStream createRafDigestStream(RandomAccessFile raf, MessageDigest sha256Digest,
+                                                      TransferState transferState) {
+        return new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                raf.write(b);
+                if (sha256Digest != null) {
+                    sha256Digest.update((byte) b);
+                }
+                if (transferState != null) {
+                    transferState.bytesTransferred += 1;
+                }
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                raf.write(b, off, len);
+                if (sha256Digest != null) {
+                    sha256Digest.update(b, off, len);
+                }
+                if (transferState != null) {
+                    transferState.bytesTransferred += len;
+                }
+            }
+        };
     }
 
     private void handleTransferProgress(String fullPath, OutputStream out) throws Exception {

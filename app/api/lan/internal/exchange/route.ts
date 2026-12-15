@@ -1,61 +1,36 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import {
-	applyLanControlExchange,
-	buildLocalExchangePayload,
-	QdvlStore,
-	verifyLanInternalToken,
-	type LanControlExchangePayload,
+	applyFullLanExchange,
+	buildFullLanExchange,
+	getLibraryManager,
+	getQdvlStore,
+	type FullLanExchangePayload,
 } from "@/src/server";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-export async function POST(req: NextRequest) {
-	const auth = verifyLanInternalToken(req);
-	if (!auth.ok) {
-		return NextResponse.json({ error: auth.error }, { status: auth.status });
-	}
-	const payload = (await req.json().catch(() => null)) as LanControlExchangePayload | null;
-	if (!payload?.peerKeyId) {
-		return NextResponse.json({ error: "Invalid control exchange payload" }, { status: 400 });
-	}
-	const authenticatedPeerKeyId = req.headers.get("x-lan-peer-key-id")?.trim() || payload.peerKeyId;
-	const store = new QdvlStore();
+export async function POST(req: Request) {
 	try {
-		if (req.headers.get("x-lan-peer-key-id")?.trim()) {
-			const existingPeer = store.getLanPeer(authenticatedPeerKeyId);
-			if (!existingPeer) {
-				store.upsertLanPeer({
-					peerKeyId: authenticatedPeerKeyId,
-					displayName: "LAN Peer",
-					certSha256: authenticatedPeerKeyId,
-					paused: false,
-					revokedAt: null,
-					lastSeenAt: new Date().toISOString(),
-				});
-			}
-		}
-		const normalizedPayload: LanControlExchangePayload = {
-			...payload,
-			peerKeyId: authenticatedPeerKeyId,
-		};
-		const result = applyLanControlExchange(store, normalizedPayload);
-		const responsePayload = buildLocalExchangePayload(store, {
-			peerKeyId: authenticatedPeerKeyId,
+		const payload = (await req.json()) as FullLanExchangePayload;
+		const mgr = getLibraryManager();
+		const qdvlStore = getQdvlStore(mgr.rootDir);
+
+		applyFullLanExchange({
+			store: qdvlStore,
+			payload,
 		});
-		store.recordLanPeerSyncResult(
-			authenticatedPeerKeyId,
-			`pos:${result.appliedPositions},exams:${result.appliedExams},qdvl:${result.appliedQdvlEvents}`,
-		);
-		return NextResponse.json({
-			...result,
-			responsePayload,
+
+		const responsePayload = buildFullLanExchange({
+			store: qdvlStore,
+			peerKeyId: payload.peerKeyId,
 		});
+
+		return NextResponse.json(responsePayload);
 	} catch (err) {
 		return NextResponse.json(
 			{ error: err instanceof Error ? err.message : String(err) },
-			{ status: 403 },
+			{ status: 500 },
 		);
-	} finally {
-		store.close();
 	}
 }
